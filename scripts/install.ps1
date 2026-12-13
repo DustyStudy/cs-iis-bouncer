@@ -30,6 +30,15 @@ $TaskName   = 'CrowdSec hub upgrade'
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
 
+# A loaded module DLL cannot be overwritten: stop IIS while copying, start it again even on failure.
+$Dlls = 'System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" }
+$iisStopped = $false
+if ($Dlls | Where-Object { Test-Path $_ }) {
+    iisreset /stop | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
+    $iisStopped = $true
+}
+try {
 # 1. Binaries, next to IIS's own modules: 64-bit pools load System32\inetsrv, and WOW64 redirects
 #    32-bit pools to SysWOW64\inetsrv. One module entry then serves both, with no spaces in its path.
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
@@ -126,3 +135,6 @@ catch { Write-Warning "Nothing listens on $AppsecUrl. Set up the CrowdSec AppSec
 finally { $tcp.Dispose() }
 
 Write-Host "Done. IIS recycles app pools on config change; new worker processes load the module."
+} finally {
+    if ($iisStopped) { iisreset /start | Out-Null; Write-Host 'IIS started again' }
+}

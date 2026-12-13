@@ -25,13 +25,20 @@ if (Test-Path $AppCmd) {
 Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\crowdsec-iis-bouncer' -ErrorAction SilentlyContinue
 
-# Worker processes may hold the DLL for a moment after the config change.
+# A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
 $paths = @($InstallDir) + ('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
-foreach ($p in $paths) {
-    for ($i = 0; $i -lt 10 -and (Test-Path $p); $i++) {
-        try { Remove-Item -Recurse -Force $p } catch { Start-Sleep 2 }
+$iisStopped = $false
+if ((Test-Path $AppCmd) -and ($paths | Where-Object { Test-Path $_ })) {
+    iisreset /stop | Out-Null
+    $iisStopped = $LASTEXITCODE -eq 0
+}
+try {
+    foreach ($p in $paths) {
+        if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction Continue }
+        if (Test-Path $p) { Write-Warning "Could not delete $p (in use). Run iisreset /stop, delete it, then iisreset /start." }
     }
-    if (Test-Path $p) { Write-Warning "Could not delete $p (in use). Run iisreset, then delete it." }
+} finally {
+    if ($iisStopped) { iisreset /start | Out-Null; Write-Host 'IIS started again' }
 }
 
 if ($RemoveConfig) {
