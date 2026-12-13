@@ -52,10 +52,30 @@ foreach ($t in @(@{ arch = 'x64'; dir = 'System32' }, @{ arch = 'x86'; dir = 'Sy
 # 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
 #    ProgramData lets any local user create folders and files (CREATOR OWNER gets full control), so a
 #    user could pre-create the folder, the file or a link to steal the API key or plant a config.
-foreach ($p in (Split-Path $ConfigDir), $ConfigDir, $ConfigPath) {
-    $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-    if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$p is a reparse point (link or junction); remove it and rerun." }
+$trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # Administrators, SYSTEM, TrustedInstaller
+# Links: a reparse point (junction, symlink) or a file with more than one hard link (it would carry our
+# ACL and key to another name). Checked again after locking the folder and right before writing.
+function Assert-NoLink([string[]]$Paths) {
+    foreach ($p in $Paths) {
+        $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if (-not $i) { continue }
+        if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$p is a reparse point (link or junction); remove it and rerun." }
+        if (-not $i.PSIsContainer) {
+            $links = @(fsutil hardlink list $p | Where-Object { $_ })
+            if ($LASTEXITCODE -ne 0 -or $links.Count -ne 1) { throw "$p has $($links.Count) hard links (or fsutil failed); delete it and rerun." }
+        }
+    }
 }
+# A pre-existing folder owned by someone else may have been created by a user who still holds an open
+# handle with WRITE_DAC or DELETE on it; our ACL would not shut them out.
+function Assert-TrustedOwner([string]$Path, [string]$What) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin $trusted) { throw "untrusted pre-existing $What $Path (owner $owner); delete it and rerun." }
+}
+Assert-NoLink (Split-Path $ConfigDir), $ConfigDir, $ConfigPath
+Assert-TrustedOwner (Split-Path $ConfigDir) 'folder'
+Assert-TrustedOwner $ConfigDir 'folder'
 # Owner Administrators and a protected ACL holding only SYSTEM:F, Administrators:F, IIS_IUSRS:RX;
 # every other entry, explicit or inherited, is dropped.
 function Set-LockedAcl([string]$Path, [switch]$Directory) {
@@ -71,12 +91,11 @@ function Set-LockedAcl([string]$Path, [switch]$Directory) {
 }
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
 Set-LockedAcl $ConfigDir -Directory
+Assert-NoLink $ConfigDir, $ConfigPath
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
 $text = $null
 if (Test-Path -LiteralPath $ConfigPath) {
-    $owner = (Get-Acl -LiteralPath $ConfigPath).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1851280739-524433950'  # Administrators, SYSTEM, TrustedInstaller
-    if ($owner -notin $trusted) { throw "untrusted pre-existing config $ConfigPath (owner $owner); delete it and rerun." }
+    Assert-TrustedOwner $ConfigPath 'config'
     Write-Host "Keeping existing config $ConfigPath"
 } else {
     if ($ApiKeyFile) {
@@ -92,7 +111,7 @@ api_key: $key
 appsec_timeout_ms: 200
 # passthrough | ban : what to do when AppSec is down, times out or rejects the key
 appsec_failure_action: passthrough
-# true: only log what would be blocked (Event Log, source crowdsec-iis-bouncer)
+# true: only log what would be blocked (event log "CrowdSec IIS Bouncer")
 log_only: $logOnly
 # the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
@@ -101,6 +120,7 @@ max_body_bytes: 65536
 }
 # Always (re)apply owner and ACL before the key is written, also on a pre-existing file.
 Set-LockedAcl $ConfigPath
+Assert-NoLink $ConfigDir, $ConfigPath
 if ($text) {
     [IO.File]::WriteAllText($ConfigPath, $text)
     Write-Host "Wrote $ConfigPath (log_only: $logOnly)"
@@ -110,10 +130,15 @@ if ($text) {
     Write-Host "Set log_only: false in $ConfigPath"
 }
 
-# 3. Event Log source, with the .NET message DLL so events read as plain text.
-$evKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\crowdsec-iis-bouncer'
-New-Item -Force $evKey | Out-Null
-New-ItemProperty -Force $evKey -Name EventMessageFile -PropertyType ExpandString `
+# 3. Event Log source in its own log, so a flood of attacker-triggered events cannot wrap the shared
+#    Application log; with the .NET message DLL so events read as plain text. A source can live in one
+#    log only: drop the Application one from earlier installs.
+$evRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog'
+Remove-Item -Recurse -Force "$evRoot\Application\crowdsec-iis-bouncer" -ErrorAction SilentlyContinue
+$logKey = "$evRoot\CrowdSec IIS Bouncer"
+New-Item -Force "$logKey\crowdsec-iis-bouncer" | Out-Null
+New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value 20971520 | Out-Null  # 20 MB
+New-ItemProperty -Force "$logKey\crowdsec-iis-bouncer" -Name EventMessageFile -PropertyType ExpandString `
     -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
 
 # 4. IIS module, registered for all sites and locked so a site's web.config cannot <remove> it.

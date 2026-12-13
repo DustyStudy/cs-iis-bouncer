@@ -31,6 +31,14 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
 
+// Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
+std::string PercentEncodePath(const std::string& utf8);
+
+// IIS routes on http.sys's cooked path (%XX and %uXXXX decoded, '\' -> '/', dot segments removed),
+// while AppSec gets the raw one. True when the raw path (before '?'), %XX-decoded with '\' read as
+// '/', differs from the cooked path: then path-anchored rules must also see the cooked form.
+bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
+
 enum class Verdict { Allow, Block, Failure };
 // Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict.
 Verdict MapStatus(unsigned status);
