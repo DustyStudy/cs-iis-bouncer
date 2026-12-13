@@ -39,15 +39,35 @@ bool ParseUInt(const std::string& v, unsigned lo, unsigned hi, unsigned* out) {
     return true;
 }
 
-// Values go into an HTTP header block: drop anything that could end a header line.
-std::string NoCrlf(const std::string& s) {
+// C0 controls except tab, and DEL: they can end a header line, and Go's net/http (AppSec) rejects them.
+bool IsCtl(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return (u < 0x20 && c != '\t') || u == 0x7F;
+}
+
+bool HasCtl(const std::string& s) {
+    for (char c : s)
+        if (IsCtl(c)) return true;
+    return false;
+}
+
+// Values go into an HTTP header block: drop control bytes.
+std::string NoCtl(const std::string& s) {
     std::string out;
     for (char c : s)
-        if (c != '\r' && c != '\n' && c != '\0') out += c;
+        if (!IsCtl(c)) out += c;
     return out;
 }
 
-bool HasCtl(const std::string& s) { return s.find_first_of(std::string("\r\n\0", 3)) != std::string::npos; }
+// RFC 7230 token (tchar): what a header field name may contain.
+bool IsToken(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && std::string("!#$%&'*+-.^_`|~").find(c) == std::string::npos) return false;
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -101,8 +121,9 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
 std::string ToOriginForm(const std::string& raw) {
     if (raw.empty()) return "/";
     if (StartsWithI(raw, "http://") || StartsWithI(raw, "https://")) {
-        size_t slash = raw.find('/', raw.find("//") + 2);
-        return slash == std::string::npos ? "/" : raw.substr(slash);
+        size_t end = raw.find_first_of("/?#", raw.find("//") + 2);  // end of the authority
+        if (end == std::string::npos) return "/";
+        return raw[end] == '/' ? raw.substr(end) : "/" + raw.substr(end);
     }
     return raw;
 }
@@ -112,7 +133,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     auto add = [&b](const char* name, const std::string& value) {
         b += name;
         b += ": ";
-        b += NoCrlf(value);
+        b += NoCtl(value);
         b += "\r\n";
     };
     add("X-Crowdsec-Appsec-Ip", r.ip);
@@ -130,7 +151,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
                                        "proxy-connection"};
     for (const auto& h : original) {
         std::string name = Lower(h.first);
-        if (name.empty() || HasCtl(h.first) || HasCtl(h.second) || name.find(':') != std::string::npos) continue;
+        if (!IsToken(h.first) || HasCtl(h.second)) continue;
         if (StartsWithI(name, "x-crowdsec-appsec-")) continue;  // client must not set our verdict inputs
         bool skipped = false;
         for (const char* s : skip) skipped |= (name == s);

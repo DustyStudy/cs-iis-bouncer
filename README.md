@@ -27,11 +27,13 @@ Verdicts go to the Windows **Application** event log, source `crowdsec-iis-bounc
 |---|---|
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
-| 1002 | AppSec failure (logged at most once a minute) |
+| 1002 | AppSec failure (logged at most once a minute), or body inspection skipped because too many body reads were in progress |
 | 1003 | config problem (module disabled, all requests pass) |
 | 1004 | module started, with the active settings |
 
 Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
+Host and URI are cut at 512 bytes (marked `...`). Events 1000 and 1001 are limited to 20 a
+second; the next logged one says how many were dropped (`suppressed_since_last_log=N`).
 
 ## Install
 
@@ -79,8 +81,10 @@ CrowdSec bouncer entry).
 ## Configuration
 
 `C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines.
-The file holds the API key: install.ps1 makes it readable only by SYSTEM, Administrators and
-IIS_IUSRS. Changes apply when the app pools recycle.
+The file holds the API key: install.ps1 gives the folder and the file owner Administrators and
+an ACL with only SYSTEM, Administrators (full) and IIS_IUSRS (read). It refuses to run if the
+folder or file is a link, or if an existing config is owned by anyone else. Changes apply when
+the app pools recycle.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -103,12 +107,17 @@ IIS_IUSRS. Changes apply when the app pools recycle.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
 - The body read and the AppSec call are synchronous on the IIS thread. A client trickling a
-  body slowly holds a thread until IIS's entity-body timeout. If AppSec fails 5 times in a row,
-  it is skipped for 10 s and `appsec_failure_action` applies.
+  body slowly holds a thread until IIS's entity-body timeout. At most 32 body reads run at once;
+  past that, a request with a body gets 503 (with `log_only: true` it passes uninspected), and
+  event 1002 is logged at most once a minute.
+- Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
+  5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. Timeouts and
+  error statuses from AppSec fail only that request, so a client cannot trip the breaker.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
   through uninspected. Watch event 1002.
 - Responses served from the http.sys kernel cache (static files) never reach the module.
-- The module entry is not locked yet: a site's `web.config` can `<remove>` it.
+- The module entry is locked (`lockItem`) in `applicationHost.config`, so a site's
+  `web.config` cannot `<remove>` it. An administrator can still remove or unlock it.
 - Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.
   On shared hosting, any site's code can read the key.
 - The client IP is the TCP peer. Behind a load balancer or CDN, every request carries the

@@ -67,6 +67,10 @@ int main() {
     CHECK(ToOriginForm("/a/b?c") == "/a/b?c");
     CHECK(ToOriginForm("") == "/");
     CHECK(ToOriginForm("/(X(A))/x%E2%80%9D?q") == "/(X(A))/x%E2%80%9D?q");
+    CHECK(ToOriginForm("http://h?q=1") == "/?q=1");  // no path: the query must survive
+    CHECK(ToOriginForm("http://h?x=/a") == "/?x=/a");
+    CHECK(ToOriginForm("http://h") == "/");
+    CHECK(ToOriginForm("HTTP://h/p?q") == "/p?q");
 
     // AppSec header block.
     RequestInfo r;
@@ -110,6 +114,31 @@ int main() {
     r.uri = "/a\r\nX-Bad: 1";
     b = BuildAppsecHeaders(r, {}, "KEY");
     CHECK(!HasLine(b, "X-Bad:"));
+
+    // Other control bytes (0x01, 0x7F) make AppSec answer 400: strip them from our values,
+    // drop client headers that carry them, and drop header names that are not tokens.
+    r.uri = "/x";
+    r.user_agent = std::string("ua\x01") + "x\x7F" + "y";
+    b = BuildAppsecHeaders(r,
+                           {{"Ok", "fine"},
+                            {"Bad1", std::string("a\x01") + "b"},
+                            {"Bad2", "a\x7F"},
+                            {"Bad Name", "v"},
+                            {"Tab", "a\tb"}},
+                           "KEY");
+    CHECK(Has(b, "X-Crowdsec-Appsec-User-Agent: uaxy\r\n"));
+    CHECK(HasLine(b, "Ok: fine\r\n"));
+    CHECK(HasLine(b, "Tab: a\tb\r\n"));
+    CHECK(!HasLine(b, "Bad1:"));
+    CHECK(!HasLine(b, "Bad2:"));
+    CHECK(!Has(b, "Bad Name"));
+    for (char ch : b) CHECK(ch != '\x01' && ch != '\x7F');
+
+    // api_key with a control byte is rejected.
+    errs.clear();
+    c = ParseConfig("api_key: ab\x7F" "c\n", &errs);
+    CHECK(errs.size() == 1);
+    CHECK(c.api_key.empty());
 
     // Verdicts.
     CHECK(MapStatus(200) == Verdict::Allow);
