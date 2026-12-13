@@ -672,7 +672,7 @@ private:
         // From here the verdict is decided: a failure to build a log line must not turn a 403 into a pass.
         std::string detail;
         try {
-            detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
+            detail = " ip=" + ri.ip + " verb=" + Cap(ri.verb) + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
                      (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
                      " appsec_status=" + std::to_string(status) + " appsec_us=" + std::to_string(us) + bodyNote;
         } catch (...) {

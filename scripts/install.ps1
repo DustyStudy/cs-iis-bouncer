@@ -148,7 +148,8 @@ Assert-NoLink $ConfigDir, $ConfigPath
 # block below puts back whatever was changed (config bytes, Event Log keys, IIS config, DLLs, hub script).
 # A single token: an empty key (whitespace-only file) makes the module pass everything; a newline or '#' breaks the config.
 function Assert-ApiKey([string]$Key, [string]$From) {
-    if ($Key -notmatch '\A[A-Za-z0-9+/=_-]+\z') { throw "$From does not hold a single-line API key." }
+    # -c: with IgnoreCase, [A-Za-z] also matches U+212A (Kelvin) and U+0130.
+    if ($Key -cnotmatch '\A[A-Za-z0-9+/=_-]+\z') { throw "$From does not hold a single-line API key." }
 }
 # The values of one key in file order, parsed as logic.cpp's ParseConfig does (the module keeps the last valid one).
 # Key case folded for A-Z only, as ParseConfig: -match would also take U+212A (Kelvin) for k or U+017F for s.

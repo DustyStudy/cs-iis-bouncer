@@ -19,7 +19,7 @@
 #  7. install.ps1 pipes no config text or key into a cmdlet (Module Logging), rechecks the config folder's parent
 #     after creating it, and both scripts take ProgramData from HKLM ProfileList (as the module) and Windows from
 #     the system folder, not from the environment; Get-ConfigValue folds ASCII case only.
-#  8. install.ps1 refuses IIS Shared Configuration and keeps a larger Event Log MaxSize on a re-run.
+#  8. both scripts refuse IIS Shared Configuration before any appcmd call; install.ps1 keeps a larger Event Log MaxSize on a re-run.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -136,7 +136,8 @@ else {
     else { $fail++; "FAIL install.ps1 MaxSize after re-run: $($got -join ',')" }
 }
 if ($fns['Assert-ApiKey']) {
-    foreach ($e in @(@('abcDEF09+/=_-', $true), @('', $false), @('a b', $false), @("a`nb", $false), @('a#b', $false), @("ab`n", $false))) {
+    foreach ($e in @(@('abcDEF09+/=_-', $true), @('', $false), @('a b', $false), @("a`nb", $false), @('a#b', $false), @("ab`n", $false),
+                       @("abc$([char]0x212A)", $false), @("abc$([char]0x130)", $false))) {  # non-ASCII letters that fold to k / i
         $ok = $true
         try { Assert-ApiKey $e[0] 'test' } catch { $ok = $false }
         if ($ok -eq $e[1]) { "ok   Assert-ApiKey '$($e[0] -replace '\n', '\n')' -> $($e[1])" } else { $fail++; "FAIL Assert-ApiKey '$($e[0] -replace '\n', '\n')': expected $($e[1])" }
@@ -313,6 +314,16 @@ foreach ($c in $uCalls) {
     $inTry = $false
     for ($p = $c.Parent; $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.TryStatementAst]) { $inTry = $true } }
     if ($inTry) { "ok   uninstall.ps1 guards $($c.Extent.Text)" } else { $fail++; "FAIL uninstall.ps1: $($c.Extent.Text) is not in a try" }
+}
+# Under IIS Shared Configuration appcmd edits the farm-wide file: both scripts refuse it before any appcmd call.
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $fn = $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-SharedConfig' }, $true)
+    $guard = $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match '^Test-SharedConfig ' -and $n.Clauses[0].Item2.Extent.Text -match '^\{\s*(#[^\n]*\n\s*)*throw ' }, $true)
+    $first = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^(& \$AppCmd|Invoke-AppCmd|Remove-AppCmdEntry)\b' }, $true) | ForEach-Object { $_.Extent.StartOffset } | Sort-Object)[0]
+    if ($fn -and $fns['Test-SharedConfig'] -and $fn.Extent.Text -ceq $fns['Test-SharedConfig'].Extent.Text -and $guard -and $guard.Parent -eq $sAst.EndBlock -and $null -ne $first -and $guard.Extent.EndOffset -lt $first) {
+        "ok   $s refuses Shared Configuration before any appcmd call"
+    } else { $fail++; "FAIL $s must define install.ps1's Test-SharedConfig and throw on it at top level before any appcmd call" }
 }
 # Set-LockedAcl on the shared bouncers folder must not pass IIS_IUSRS read down to other bouncers' files.
 $lockFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-LockedAcl' }, $true)

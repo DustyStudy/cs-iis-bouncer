@@ -1,5 +1,5 @@
 # Verifies the hardening of the built DLLs with dumpbin; exits 1 if anything is missing.
-# /GS, /sdl and /Qspectre leave no marker in the PE file, so the build flags are checked instead (for /GS also
+# /GS, /sdl, /Qspectre and per-object /guard:cf leave no marker in the PE file, so the build flags are checked instead (for /GS also
 # any /GS- in build.cmd and per-function /GS, CFG and Spectre opt-outs in src); /WX keeps their warnings fatal.
 # x86 also needs a SafeSEH table.
 param([string]$OutDir = (Join-Path (Split-Path $PSScriptRoot) 'out'))
@@ -23,8 +23,17 @@ $allowedImports = 'WINHTTP.dll', 'WS2_32.dll', 'ADVAPI32.dll', 'KERNEL32.dll'
 $fail = 0
 # /GS leaves no reliable PE marker (the static CRT always provides a Security Cookie), so check the build flags.
 $cflags = Select-String -Path (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Pattern '^set CFLAGS=' | Select-Object -First 1
-if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -match '(?<=\s)/Qspectre(?=\s)' -and $cflags.Line -notmatch '/GS-') { 'ok   build.cmd sets /GS /sdl /Qspectre' }
-else { $fail++; 'FAIL build.cmd CFLAGS lack /GS, /sdl or /Qspectre, or set /GS-' }
+# The PE CFG/EHCONT markers come from the linker and the static CRT, so they stay set even when module.obj is compiled without /guard:cf.
+if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -match '(?<=\s)/Qspectre(?=\s)' -and $cflags.Line -match '(?<=\s)/guard:cf(?=\s)' -and $cflags.Line -notmatch '/GS-') { 'ok   build.cmd sets /GS /sdl /Qspectre /guard:cf' }
+else { $fail++; 'FAIL build.cmd CFLAGS lack /GS, /sdl, /Qspectre or /guard:cf, or set /GS-' }
+$buildCmd = Get-Content (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Raw
+# The flag check above reads one line, so any other CFLAGS reset or %CFLAGS:x=y% substitution could drop flags unseen.
+$resets = @([regex]::Matches($buildCmd, '(?im)^\s*set\s+"?CFLAGS=(?!%CFLAGS%\s)'))
+if ($resets.Count -eq 1 -and $buildCmd -notmatch '(?i)%CFLAGS:') { 'ok   build.cmd sets CFLAGS once and only appends to it' }
+else { $fail++; 'FAIL build.cmd resets CFLAGS more than once or edits it with %CFLAGS:...%' }
+# Anchored to the x64 block: its body lines are indented and its closing ')' is not.
+if ($buildCmd -match '(?m)^if "%1"=="x64" \((\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+set CFLAGS=%CFLAGS%[^\r\n]*[ \t]/guard:ehcont[ \t]*\r?$') { 'ok   build.cmd adds /guard:ehcont to x64 CFLAGS' }
+else { $fail++; 'FAIL build.cmd x64 CFLAGS lack /guard:ehcont' }
 # cl lets a later off flag win (on any set CFLAGS line), and source can opt functions out of /GS, CFG (image flags stay set) or /Qspectre, so look everywhere.
 $root = Split-Path $PSScriptRoot
 $gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern '/GS-|/sdl-|/Qspectre-|/guard:cf-|/guard:ehcont-') +

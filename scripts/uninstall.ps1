@@ -26,6 +26,16 @@ $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 
+# IIS Shared Configuration: appcmd edits the farm's shared applicationHost.config, so removing the registration
+# here would take the module off every node (same check as install.ps1).
+function Test-SharedConfig([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    ([xml][IO.File]::ReadAllText($Path)).configuration.configurationRedirection.enabled -eq 'true'
+}
+if (Test-SharedConfig (Join-Path $WinDir 'system32\inetsrv\config\redirection.config')) {
+    throw "IIS Shared Configuration is enabled; this script does not support it. Removing the $Name registration here would remove it from the shared applicationHost.config, for every farm node. To take only this node out: turn off Shared Configuration on it and run this script; do not turn it back on while the shared file lists $Name (this node's app pools would fail without the DLLs). To remove the bouncer from the whole farm: delete the $Name globalModules and modules entries from the shared applicationHost.config, then run this script on each node with Shared Configuration off."
+}
+
 $left = @()  # what could not be removed; listed at the end, with exit code 1
 if (Test-Path $AppCmd) {
     $sections = 'system.webServer/modules', 'system.webServer/globalModules'
