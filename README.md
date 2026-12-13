@@ -133,7 +133,17 @@ the app pools recycle.
   Request Timeout (with `log_only: true` it continues); either way event 1002 is logged, at most
   once a minute. A single read call can still block until
   the IIS/http.sys entity-body timeout (default 120 s), so a client trickling a body can hold a
-  slot and a thread that long (the real fix, async reads, is planned for v0.2).
+  slot and a thread that long.
+- **Slow uploads can stall the whole site, with or without this module.** Tested on IIS 10: three
+  or four connections that send part of a request body and then stop make every request to the
+  app pool wait up to the entity-body timeout (120 s), because the worker process keeps only a
+  few receives posted to http.sys and does not replace one while a request waits on its body.
+  ASP.NET reading the body (`Request.InputStream`) stalls the site the same way, so this is IIS
+  behavior, but the bouncer reads the body of every request, so any URL can be used, not only
+  pages that accept uploads. Reading the body asynchronously was tried and did not help. Put a
+  reverse proxy or load balancer with request-body timeouts in front of public sites. Lowering
+  the site's `connectionTimeout` (`system.applicationHost/sites/siteDefaults/limits`, default
+  120 s) may shorten the stall; that is not tested yet.
 - Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
   buffer that grows up to `max_body_bytes` only as data arrives.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
