@@ -136,16 +136,11 @@ the app pools recycle.
   once a minute. A single read call can still block until
   the IIS/http.sys entity-body timeout (default 120 s), so a client trickling a body can hold a
   slot and a thread that long.
-- **Slow uploads can stall the whole site, with or without this module.** Tested on IIS 10: three
-  or four connections that send part of a request body and then stop make every request to the
-  app pool wait up to the entity-body timeout (120 s), because the worker process keeps only a
-  few receives posted to http.sys and does not replace one while a request waits on its body.
-  ASP.NET reading the body (`Request.InputStream`) stalls the site the same way, so this is IIS
-  behavior, but the bouncer reads the body of every request, so any URL can be used, not only
-  pages that accept uploads. Reading the body asynchronously was tried and did not help. Put a
-  reverse proxy or load balancer with request-body timeouts in front of public sites. Lowering
-  the site's `connectionTimeout` (`system.applicationHost/sites/siteDefaults/limits`, default
-  120 s) may shorten the stall; that is not tested yet.
+- **Windows client editions (Windows 10/11) are for testing only.** Their IIS serves only a few
+  requests at once, so three or four uploads that send part of a body and then stop make every
+  request wait up to the entity-body timeout (120 s), with or without this module. Windows Server
+  has no such limit: on Server 2022, 30 stalled uploads from one address left the site answering
+  in 0.2 s (8 held, the rest got 503 from the per-client limit).
 - Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
   buffer that grows up to `max_body_bytes` only as data arrives.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
@@ -174,8 +169,16 @@ the app pools recycle.
 
 ## Tested
 
-Only on Windows 11 with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3 (64-bit app pool), on 2026-12-13.
-Windows Server 2012 / 2012 R2 and 32-bit app pools are untested.
+On 2026-12-13, with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
+
+- Windows 11, 64-bit and 32-bit app pools, HTTP/1.1 and HTTP/2.
+- Windows Server 2022 (AWS EC2, [proof/aws-windows](proof/aws-windows)), 64-bit app pool, HTTP/1.1
+  and HTTP/2 over TLS: the same blocks as on Windows 11, including a body that arrives after
+  10 s, path tricks (`\`, dot segments, leading `//`), `%u` in the query and non-ASCII header
+  bytes. http.sys itself rejects `%u` and control bytes in the path with 400 before any module runs.
+  `uninstall.ps1` removed the locked module registration and the DLL; the site kept serving.
+
+Windows Server 2012 / 2012 R2 are untested (AWS no longer offers images).
 
 | Check | `log_only: false` | `log_only: true` |
 |---|---|---|
