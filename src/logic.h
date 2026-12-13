@@ -62,6 +62,10 @@ bool UnsafeBodyEncoding(std::string_view body);
 // the compressed bytes, while ASP.NET Core's request decompression hands the app the inflated body.
 bool UnsafeContentEncoding(const Headers& headers);
 
+// True when the client sent any X-Crowdsec-Appsec-* header: BuildAppsecHeaders drops them (they would
+// spoof the verdict inputs), so AppSec never sees them while the application still does.
+bool SpoofedAppsecHeader(const Headers& headers);
+
 // True when contentType is multipart/* and Go's mime parser (AppSec) and ASP.NET might read it or
 // the body differently, so a form field could be hidden from AppSec or renamed: anything but exactly one
 // "boundary" parameter of RFC 2046 bchars (no leading or trailing space; an unquoted one ends at the end

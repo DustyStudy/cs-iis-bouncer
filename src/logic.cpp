@@ -418,6 +418,12 @@ bool UnsafeBodyEncoding(std::string_view body) {
     return e == std::string::npos || !SafeCharset(decl.substr(i + 1, e - i - 1));
 }
 
+bool SpoofedAppsecHeader(const Headers& headers) {
+    for (const auto& h : headers)
+        if (StartsWithI(h.first, "x-crowdsec-appsec-")) return true;
+    return false;
+}
+
 bool UnsafeContentEncoding(const Headers& headers) {
     for (const auto& h : headers) {
         if (Lower(h.first) != "content-encoding") continue;

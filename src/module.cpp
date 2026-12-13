@@ -626,6 +626,9 @@ private:
                                                         : std::string_view());
         // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
         bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
+        // Client X-Crowdsec-Appsec-* headers never reach AppSec (they would spoof its inputs) but do reach the app.
+        // Not part of the gate below: AppSec still inspects (and alerts on) the rest of the request.
+        bool badHeader = csb::SpoofedAppsecHeader(headers);
         bool localReject = badCharset || badMultipart || badEncoding;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated (the application keeps the original bytes).
@@ -658,6 +661,7 @@ private:
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }
+        localReject |= badHeader;
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&freq);
         long long us = (t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
@@ -689,6 +693,7 @@ private:
                                               " differently content_type=" + Cap(ct)
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
+                             : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
                              : localReject ? std::string(": appsec request rejected locally (invalid header)")
                                            : std::string()) +
                             detail +

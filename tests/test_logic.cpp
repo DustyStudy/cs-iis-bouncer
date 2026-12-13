@@ -341,6 +341,11 @@ int main() {
     CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity"}, {"Content-Encoding", "gzip"}}));
     CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity\v"}}));
 
+    // Client X-Crowdsec-Appsec-* headers are dropped from the AppSec call, so they are a detection.
+    CHECK(!SpoofedAppsecHeader({{"Accept", "*/*"}, {"X-Crowdsec-Appsec", "x"}, {"X-Crowdsec-Appsecx", "x"}}));
+    CHECK(SpoofedAppsecHeader({{"X-Crowdsec-Appsec-Note", "' UNION SELECT 1--"}}));
+    CHECK(SpoofedAppsecHeader({{"Accept", "*/*"}, {"x-crowdsec-appsec-ip", "1.2.3.4"}}));
+
     // Config: quoted values keep YAML's escaped quotes.
     {
         std::vector<std::string> qe;

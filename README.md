@@ -79,6 +79,11 @@ decompression (`UseRequestDecompression`) hands the application the inflated bod
 `log_only` is off, every compressed request body is blocked, including clients that gzip uploads
 on purpose (OTLP and telemetry exporters, some SDKs, bulk-indexing clients). Run with `log_only`
 first to see who sends them, and remove the module from sites that must accept them.
+A request carrying any `X-Crowdsec-Appsec-*` header is a detection too: the module sets those
+headers itself for AppSec, so a client's copy is never sent to AppSec but would still reach the
+application. AppSec still inspects the rest of the request (minus those headers), so its rules
+still alert on it. The event says `client sent an X-Crowdsec-Appsec-* header`. A proxy in front of IIS
+must not add such headers.
 
 ## Install
 

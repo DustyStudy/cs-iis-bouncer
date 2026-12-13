@@ -9,8 +9,10 @@ on:
 # Nothing by default; each job asks for the least it needs.
 permissions: {}
 
+# PRs share one group per PR so new pushes cancel old runs; pushes and tags get one group per
+# ref and commit, because a group keeps only one pending run and would drop a queued main commit.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || format('{0}@{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # harden-runner runs in audit mode: it records network egress for every job. Once the endpoints the
