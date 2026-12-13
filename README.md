@@ -6,7 +6,7 @@ A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It give
 classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
 virtual-patching rules.
 
-**Status: v0.1 prototype.** Read [Limits](#limits) before you rely on it.
+**Status: v0.2.0.** Security-reviewed and live-tested on Windows Server 2022 (see [Tested](#tested)). Read [Limits](#limits) before you rely on it.
 
 ## What it does
 

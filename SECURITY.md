@@ -19,7 +19,7 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 
 | Version | Supported |
 |---|---|
-| `main` (v0.1 prototype) | yes |
+| `v0.2.x` and `main` | yes |
 | anything older | no |
 
 ## Security model you should know about
