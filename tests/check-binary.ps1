@@ -31,6 +31,10 @@ $buildCmd = Get-Content (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Raw
 $resets = @([regex]::Matches($buildCmd, '(?im)^\s*set\s+"?CFLAGS=(?!%CFLAGS%\s)'))
 if ($resets.Count -eq 1 -and $buildCmd -notmatch '(?i)%CFLAGS:') { 'ok   build.cmd sets CFLAGS once and only appends to it' }
 else { $fail++; 'FAIL build.cmd resets CFLAGS more than once or edits it with %CFLAGS:...%' }
+# The flags only count if every compile uses them unedited (delayed expansion !CFLAGS:x=! included).
+$clLines = @([regex]::Matches($buildCmd, '(?im)^\s*cl(\.exe)?\s[^\r\n]*'))
+if ($clLines.Count -ge 2 -and -not ($clLines | Where-Object { $_.Value -notmatch '^\s*cl(\.exe)?\s+%CFLAGS%\s' }) -and $buildCmd -notmatch '(?i)!CFLAGS') { 'ok   every cl line starts with %CFLAGS%' }
+else { $fail++; 'FAIL a cl line in build.cmd does not start with %CFLAGS%, or build.cmd uses !CFLAGS' }
 # Anchored to the x64 block: its body lines are indented and its closing ')' is not.
 if ($buildCmd -match '(?m)^if "%1"=="x64" \((\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+set CFLAGS=%CFLAGS%[^\r\n]*[ \t]/guard:ehcont[ \t]*\r?$') { 'ok   build.cmd adds /guard:ehcont to x64 CFLAGS' }
 else { $fail++; 'FAIL build.cmd x64 CFLAGS lack /guard:ehcont' }
