@@ -42,3 +42,4 @@ else {
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'
+exit 0  # the argv printer leaves $LASTEXITCODE at 1; CI's wrapper would report that
