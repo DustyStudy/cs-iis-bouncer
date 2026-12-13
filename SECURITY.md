@@ -35,5 +35,5 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 - The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
 - Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
   (x64) and a static CRT, and CI checks those flags on every build. Published builds for `main`
-  come with a SHA256SUMS file and, once the repository is public, a GitHub build provenance
-  attestation (`gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer`).
+  come with a SHA256SUMS file and a GitHub build provenance attestation
+  (`gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer`).
