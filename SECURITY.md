@@ -1,0 +1,39 @@
+# Security policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub:
+**Security → Report a vulnerability** on this repository (private vulnerability reporting).
+Do not open a public issue for a vulnerability.
+
+Include what you found, how to reproduce it, and the version (commit) you tested. You will get an
+answer within 7 days. Fixes for confirmed issues are released as soon as they are ready, and you
+are credited in the advisory unless you ask not to be.
+
+In scope: the IIS module (`src/`), the install and uninstall scripts (`scripts/`) and the build
+and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
+[crowdsecurity/hub](https://github.com/crowdsecurity/hub); bugs in the AppSec engine belong to
+[crowdsecurity/crowdsec](https://github.com/crowdsecurity/crowdsec).
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| `main` (v0.1 prototype) | yes |
+| anything older | no |
+
+## Security model you should know about
+
+- **It fails open by default.** With the default `appsec_failure_action: passthrough`, requests go
+  through uninspected whenever the CrowdSec AppSec engine is down, slow (past
+  `appsec_timeout_ms`) or rejects the API key. Set `appsec_failure_action: ban` if you prefer
+  failing closed (an AppSec outage then blocks every request).
+- **It starts in `log_only: true`**: nothing is blocked until you turn that off.
+- It is a mitigation, not a patch. It cannot see attacks on http.sys itself, responses served from
+  the kernel cache, or anything past the first `max_body_bytes` of a request body. See the README's
+  Limits section.
+- The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
+- Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
+  (x64) and a static CRT, and CI checks those flags on every build. Published builds for `main`
+  come with a SHA256SUMS file and, once the repository is public, a GitHub build provenance
+  attestation (`gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer`).

@@ -3,9 +3,21 @@
 #  2. each Invoke-AppCmd call in install.ps1 reaches appcmd as exactly the intended tokens
 #     (regression check for PowerShell splitting '-section:x' into two arguments).
 # Needs python on PATH as a stand-in for appcmd.exe that prints the argv it receives.
+#  3. with -Lint: PSScriptAnalyzer over scripts\ and tests\; Error findings fail, warnings are listed.
+param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $fail = 0
+
+if ($Lint) {
+    if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+        Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force -Repository PSGallery
+    }
+    $findings = foreach ($d in 'scripts', 'tests') { Invoke-ScriptAnalyzer -Path (Join-Path $root $d) -Recurse }
+    foreach ($f in $findings) { '{0,-11} {1}:{2} {3}: {4}' -f $f.Severity, $f.ScriptName, $f.Line, $f.RuleName, $f.Message }
+    $errs = @($findings | Where-Object Severity -EQ 'Error')
+    if ($errs) { $fail += $errs.Count } else { "ok   PSScriptAnalyzer: no errors ($(@($findings).Count) warning/info findings listed above)" }
+}
 
 foreach ($f in Get-ChildItem (Join-Path $root 'scripts') -Filter *.ps1) {
     $errs = $null

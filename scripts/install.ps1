@@ -102,7 +102,8 @@ function Invoke-AppCmd {
     if ($LASTEXITCODE -ne 0) { throw "appcmd $($args -join ' ') failed ($LASTEXITCODE): $out" }
 }
 function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is not an error
-    try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null } catch {}  # 5.1 + Stop can throw on stderr
+    try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
+    catch { Write-Verbose "no $section entry '$n' to remove" }  # 5.1 + Stop throws on appcmd's stderr
 }
 foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype installs
     Remove-AppCmdEntry system.webServer/modules $n

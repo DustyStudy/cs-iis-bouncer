@@ -150,8 +150,19 @@ AppSec header building, verdict mapping) for each architecture.
 ```
 
 Checks that the install scripts parse and that `install.ps1` passes appcmd its arguments intact
-(needs `python` on PATH as a stand-in for appcmd). CI (`.github/workflows/ci.yml`) runs the build,
-the unit tests and this check under PowerShell 7 and 5.1 on every pull request.
+(needs `python` on PATH as a stand-in for appcmd); `-Lint` adds PSScriptAnalyzer.
+`.\tests\check-binary.ps1` verifies the DLL hardening (CFG, ASLR, DEP, CET, EH continuation,
+static CRT) with dumpbin.
+
+CI, all actions pinned to commit SHAs, with least-privilege tokens:
+
+| Workflow | Enforces |
+|---|---|
+| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` (public repo only) |
+| `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows (runs once the repo is public) |
+| `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes |
+
+Dependabot keeps the pinned actions current, waiting 7 days after each release.
 
 Integration tests (IIS + CrowdSec, see [Tested](#tested)) are manual: they need admin rights and
 a local CrowdSec AppSec engine.

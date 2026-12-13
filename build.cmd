@@ -15,8 +15,15 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" %1 >nul || exit /b 1
 set OUT=%ROOT%out\%1
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 rem _WIN32_WINNT 0x0603 = Windows 8.1 / Server 2012 R2: no newer Windows APIs get used by accident.
-set CFLAGS=/nologo /O2 /MT /EHsc /W4 /WX /std:c++17 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0603 /GS /guard:cf /Fo"%OUT%\obj\\"
-cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" /DYNAMICBASE /NXCOMPAT /guard:cf winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
+rem Hardening (checked by tests\check-binary.ps1): CFG, Spectre v1 mitigation, SDL checks; on x64 also
+rem EH continuation metadata, high-entropy ASLR and CET shadow-stack compatibility (x64-only features).
+set CFLAGS=/nologo /O2 /MT /EHsc /W4 /WX /std:c++17 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0603 /GS /sdl /guard:cf /Qspectre /Fo"%OUT%\obj\\"
+set LFLAGS=/DYNAMICBASE /NXCOMPAT /GUARD:CF
+if "%1"=="x64" (
+  set CFLAGS=%CFLAGS% /guard:ehcont
+  set LFLAGS=%LFLAGS% /HIGHENTROPYVA /CETCOMPAT /guard:ehcont
+)
+cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" %LFLAGS% winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
 cl %CFLAGS% "%ROOT%tests\test_logic.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_logic.exe" || exit /b 1
 echo [%1] unit tests:
 "%OUT%\test_logic.exe" || exit /b 1
