@@ -607,14 +607,19 @@ bool DecodeUtf8BWord(std::string_view w, std::string* out) {
 // the real parameter must be its first match (no '=' in N keeps a fake " filename=" out of the name value).
 bool CanonicalDisposition(std::string_view v, bool* isFile) {
     const size_t npos = std::string_view::npos;
-    if (Lower(std::string(v.substr(0, 9))) != "form-data") return false;
+    // Lowercase only: ASP.NET Core compares the type ordinally and drops a "Form-Data" part, Go keeps it.
+    if (v.substr(0, 9) != "form-data") return false;
     std::string name;
     std::string_view n, f, fs;
     bool q = false;
     size_t i = ReadParam(v, 9, false, &name, &n, &q);
-    // ASP.NET trims the name, Go does not.
+    // ASP.NET trims the name, Go does not. ASCII only: System.Web finds " filename=" with a linguistic
+    // (NLS) IndexOf, where U+FE66 matches '=', U+FB01 matches "fi" and many characters are ignored, so a
+    // non-ASCII name can hold a fake filename parameter (in any request encoding).
     if (i == npos || name != "name" || n.empty() || !CleanValue(n, q) || n.find('=') != npos || TrimChanges(n))
         return false;
+    for (char c : n)
+        if (static_cast<unsigned char>(c) >= 0x80) return false;
     *isFile = false;
     if (i == v.size()) return true;
     i = ReadParam(v, i, false, &name, &f, &q);

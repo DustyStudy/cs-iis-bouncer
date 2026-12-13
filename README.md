@@ -212,7 +212,7 @@ the app pools recycle.
     followed by CRLF (next part) or `--` (close). After the close only one optional CRLF. An
     empty form is the close alone (`--B--`), or Go's `CRLF--B--`.
   - Part headers are CRLF lines (at most 8 KB per part): exactly one `Content-Disposition:
-    form-data; name=N`, optionally followed by `; filename=F` and then (only after a non-empty F)
+    form-data; name=N` (`form-data` in lowercase: ASP.NET Core skips a `Form-Data` part, Go reads it), optionally followed by `; filename=F` and then (only after a non-empty F)
     `; filename*=utf-8''F` with F percent-encoded (.NET `HttpClient`), each `; ` with one space.
     For a non-ASCII file name .NET writes F as `=?utf-8?B?...?=`; that is accepted only when it
     decodes to exactly the `filename*` bytes;
@@ -221,7 +221,8 @@ the app pools recycle.
     Guzzle, Spring); at most one `Content-Transfer-Encoding: 8bit` or `binary` (Apache
     HttpClient).
   - N and F are double-quoted with no backslash or control byte, or unquoted tokens. N is not
-    empty, has no `=` and no leading or trailing whitespace (ASP.NET trims it, Go does not). F has
+    empty, is all ASCII (System.Web finds `filename=` with a linguistic match in which U+FE66 counts
+    as `=` and U+FB01 as `fi`, so a non-ASCII name could hold a fake filename), has no `=` and no leading or trailing whitespace (ASP.NET trims it, Go does not). F has
     no `=?` (ASP.NET Core decodes an RFC 2047 `=?utf-8?B?...?=` filename, Go does not), except the
     .NET form above. A quoted N or F does not end in a byte 0x80 or above (System.Web decodes part headers with the request
     encoding, and in shift_jis, gbk, big5 or euc-kr such a byte can swallow the closing quote).
@@ -238,8 +239,14 @@ the app pools recycle.
   body was cut at `max_body_bytes` (or its read timed out or failed): then only the inspected
   prefix is judged.
   Known legitimate senders that are blocked: any client (every browser included) whose field name
-  or file name ends in a non-ASCII character, for example `<input name="имя">` or a Japanese file
-  name with no ASCII extension (the last UTF-8 byte is also a shift_jis, gbk or big5 lead byte);
+  has a non-ASCII character, for example `<input name="имя">`, or whose file name ends in one, for
+  example a Japanese file name with no ASCII extension (the last UTF-8 byte is also a shift_jis, gbk
+  or big5 lead byte); uploads from a shift_jis, big5 or gbk page whose field or file name has a
+  character with trail byte 0x5C (for example `表` or `ソ` in shift_jis), and browser uploads of a
+  macOS or Linux file whose name contains `\` (Go reads a backslash as an escape, System.Web does
+  not); Jersey (JAX-RS) file parts (`filename`, `modification-date` and `size` come before `name`);
+  a form field (no file name) that starts with a UTF-8 byte-order mark, such as an Excel "CSV UTF-8"
+  file sent with `curl -F 'csv=<file.csv'` or Python `files={'csv': (None, f)}`;
   Internet Explorer and IE mode (the client path in `filename` has backslashes); Go
   `mime/multipart`, Ruby `Net::HTTP` and Python `urllib3`/`requests` when a name contains `"` or `\` (they escape it with a
   backslash, which System.Web reads differently); and Apache HttpClient text parts with non-ASCII

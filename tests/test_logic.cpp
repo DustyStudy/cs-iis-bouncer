@@ -377,7 +377,7 @@ int main() {
                                 "Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1A\n\x01--x\r\n--" + wk + "--\r\n"));  // Chrome/Edge
         const std::string ff = "----geckoformboundary4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c";
         CHECK(!bad(mp + ff, "--" + ff + "\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n\xE5\x90\x8D\r\n--" + ff +
-                                "\r\nContent-Disposition: form-data; name=\"\xE5\x90\x8D" "1\"; filename=\"\"\r\n"
+                                "\r\nContent-Disposition: form-data; name=\"f1\"; filename=\"\"\r\n"
                                 "Content-Type: application/octet-stream\r\n\r\n\r\n--" + ff + "--\r\n"));  // Firefox, empty file
         const std::string cu = "------------------------d74496d66958873e";
         CHECK(!bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n"
@@ -595,6 +595,38 @@ int main() {
         CHECK(cd("form-data; name=\"f\"; filename=\"a\\\\b.txt\""));
         CHECK(bad(mp + "X", "--X\r\nContent-Disposition: form-data; name=\"q\"; filename=\"=?utf-8?B??=\"\r\n\r\n"
                             "' UNION SELECT password FROM users--\r\n--X--\r\n"));
+        // Disposition type must be lowercase: ASP.NET Core drops a "Form-Data" part, Go reads it.
+        CHECK(cd("Form-Data; name=\"q\""));
+        CHECK(cd("FORM-DATA; name=\"q\""));
+        // Non-ASCII in a name: System.Web's NLS IndexOf matches U+FE66 as '=' and U+FB01 as "fi", so a fake
+        // " filename=" inside the name renames the file (ok.jpg to AppSec, shell.aspx to the app).
+        CHECK(bad(mp + "B", "--B\r\nContent-Disposition: form-data; name=\"a filename\xEF\xB9\xA6shell.aspx;\"; "
+                            "filename=\"ok.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n<%@ Page %>\r\n--B--\r\n"));
+        CHECK(cd("form-data; name=\"a fi\xC2\xADlename\xEF\xB9\xA6shell.aspx;\"; filename=\"ok.jpg\""));  // soft hyphen
+        CHECK(cd("form-data; name=\"a filename\xEF\xB9\xA6shell.aspx;\""));  // no real filename: a file only to System.Web
+        CHECK(bad(mp + "B", "--B\r\nContent-Disposition: form-data; name=\"q \xEF\xAC\x81lename\xEF\xB9\xA6X\"; "
+                            "filename=ok.jpg\r\n\r\n' or 1=1--\r\n--B--\r\n"));  // U+FB01: a field to System.Web
+        CHECK(cd("form-data; name=\"\xE5\x90\x8D" "1\""));  // any non-ASCII name: known false positive (README)
+        // Known false positives kept, each would open a parser differential (README lists them).
+        // Jersey puts filename (and modification-date, size) before name.
+        CHECK(bad("multipart/form-data;boundary=Boundary_1_123456_1700000000000",
+                  "--Boundary_1_123456_1700000000000\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; "
+                  "filename=\"a.txt\"; modification-date=\"Sun, 13 Dec 2026 10:00:00 GMT\"; size=2; name=\"file\"\r\n"
+                  "\r\nhi\r\n--Boundary_1_123456_1700000000000--\r\n"));
+        CHECK(cd("form-data; filename=\"a.txt\"; name=\"file\""));
+        // Shift_JIS/Big5/GBK trail byte 0x5C (SJIS U+8868 = 95 5C): Go reads it as a quoted-string escape.
+        CHECK(cd("form-data; name=\"f\"; filename=\"\x95\x5C.txt\""));
+        CHECK(cd("form-data; name=\"\x83\x5Cx\""));
+        // A raw backslash in a browser file name (macOS/Linux): the same escape differential.
+        CHECK(cd("form-data; name=\"f\"; filename=\"Q1\\Q2 report.pdf\""));
+        // Apache HttpClient addTextBody, default charset ISO-8859-1, non-ASCII value.
+        CHECK(bad(mp + "abcDEF_123-xyz", "--abcDEF_123-xyz\r\nContent-Disposition: form-data; name=\"n\"\r\n"
+                  "Content-Type: text/plain; charset=ISO-8859-1\r\n\r\nJos\xE9\r\n--abcDEF_123-xyz--\r\n"));
+        // A UTF-8 BOM CSV sent as a field without filename (curl -F 'csv=<file.csv'); as a file it is accepted.
+        CHECK(bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"csv\"\r\n\r\n\xEF\xBB\xBF"
+                  "a,b\r\n1,2\r\n\r\n--" + cu + "--\r\n"));
+        CHECK(!bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"csv\"; filename=\"e.csv\"\r\n"
+                   "\r\n\xEF\xBB\xBF" "a,b\r\n--" + cu + "--\r\n"));
         // A quoted value ending in a byte >= 0x80: a DBCS lead byte eats System.Web's closing quote.
         CHECK(cd("form-data; name=\"q\"; filename=\"x\x81\""));
         CHECK(cd("form-data; name=\"q\x81\"; filename=\"x\""));
@@ -634,7 +666,7 @@ int main() {
         CHECK(cd("attachment; name=\"cmd\""));
         CHECK(cd("form-data"));
         CHECK(cd("form-datax; name=\"a\""));
-        CHECK(!cd("Form-Data; NAME=\"\xE5\x90\x8D" "a\"; FileName=\"\xE5\x90\x8D.txt\""));
+        CHECK(!cd("form-data; NAME=\"a\"; FileName=\"\xE5\x90\x8D.txt\""));  // parameter names: any case
         // Rule 6: part Content-Type.
         auto ptype = [&](const std::string& t) {
             return bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"; filename=\"a\"\r\nContent-Type: " + t));
