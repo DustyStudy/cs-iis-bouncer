@@ -1,0 +1,21 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build x64/x86 and run unit tests
+        shell: cmd
+        run: build.cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crowdsec-iis-bouncer
+          path: |
+            out/x64/crowdsec-iis-bouncer.dll
+            out/x86/crowdsec-iis-bouncer.dll

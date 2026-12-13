@@ -1,0 +1,123 @@
+# crowdsec-iis-bouncer
+
+A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It gives IIS and
+classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
+virtual-patching rules.
+
+**Status: v0.1 prototype.** Read [Limits](#limits) before you rely on it.
+
+## What it does
+
+A native IIS module (C++, no .NET dependency) hooks `RQ_BEGIN_REQUEST` at priority `FIRST`,
+so it runs before URL Rewrite, authentication and ASP.NET. For each request it calls the
+local CrowdSec AppSec engine
+([protocol](https://docs.crowdsec.net/docs/appsec/protocol)) with the client IP, raw URI,
+host, verb, user agent, HTTP version, the client's headers and (up to `max_body_bytes`) the
+request body.
+
+| AppSec answer | Result |
+|---|---|
+| 200 | request continues |
+| 403 | `log_only: true`: logged, request continues. `log_only: false`: client gets 403 |
+| 401, 500, timeout, unreachable | `appsec_failure_action` (default `passthrough`) |
+
+Verdicts go to the Windows **Application** event log, source `crowdsec-iis-bouncer`:
+
+| Event ID | Meaning |
+|---|---|
+| 1000 | blocked |
+| 1001 | detected in `log_only` mode, not blocked |
+| 1002 | AppSec failure (logged at most once a minute) |
+| 1003 | config problem (module disabled, all requests pass) |
+| 1004 | module started, with the active settings |
+
+Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
+
+## Install
+
+Needs: IIS 7.5+ (Windows Server 2012 R2 or newer), CrowdSec for Windows with the AppSec
+component.
+
+1. Install CrowdSec ([Windows MSI](https://docs.crowdsec.net/u/getting_started/installation/windows)),
+   then the virtual-patching rules and an AppSec listener:
+
+   ```powershell
+   & "$env:ProgramFiles\CrowdSec\cscli.exe" collections install crowdsecurity/appsec-virtual-patching
+   ```
+
+   Append to `C:\ProgramData\CrowdSec\config\acquis.yaml`, then `Restart-Service crowdsec`:
+
+   ```yaml
+   ---
+   source: appsec
+   listen_addr: 127.0.0.1:7422
+   appsec_config: crowdsecurity/virtual-patching
+   labels:
+     type: appsec
+   ```
+
+2. Build (`build.cmd`, needs Visual Studio Build Tools with C++) or take `out\x64` and
+   `out\x86` from a release / CI artifact.
+3. In an **elevated** PowerShell:
+
+   ```powershell
+   .\scripts\install.ps1
+   ```
+
+   This creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`), writes the
+   config in log-only mode, registers the module for all sites (x64 and x86 app pools),
+   and adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`,
+   `cscli hub upgrade`, restart CrowdSec), because CrowdSec on Windows does not update its
+   rules by itself. Options: `-ApiKeyFile <file>` to use an existing key, `-Enforce` to start
+   in blocking mode.
+4. Watch event 1001 for a few days. When nothing legitimate shows up, set `log_only: false`
+   and recycle the app pools.
+
+Uninstall: `.\scripts\uninstall.ps1` (add `-RemoveConfig` to delete the config and the
+CrowdSec bouncer entry).
+
+## Configuration
+
+`C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines.
+The file holds the API key: install.ps1 makes it readable only by SYSTEM, Administrators and
+IIS_IUSRS. Changes apply when the app pools recycle.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint |
+| `api_key` | (none, required) | bouncer key from `cscli bouncers add` |
+| `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000) |
+| `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails |
+| `log_only` | `true` | `true` logs verdicts only; `false` blocks |
+| `max_body_bytes` | `65536` | bodies with a Content-Length up to this are inspected |
+
+## Limits
+
+- **Mitigation only. Patch anyway.** This buys time; it does not fix the vulnerable code.
+- **It cannot protect against http.sys bugs** (for example IIS2Bleed, CVE-2026-145705):
+  http.sys parses the request in the kernel before any IIS module runs.
+- **Coverage is whatever the CrowdSec hub has rules for.** Today there are no hub rules for
+  CVE-2026-105519, recent SharePoint bugs, Sitecore CVE-2025-53690 or ViewState abuse.
+- The CrowdSec NemesIIS rule misses a double-encoded variant. Keep IIS request filtering's
+  `allowDoubleEscaping="false"` (the default).
+- Bodies are inspected only with a Content-Length of at most `max_body_bytes`. Chunked and
+  larger bodies are not sent to AppSec (headers and URI still are).
+- The client IP is the TCP peer. Behind a load balancer or CDN, every request carries the
+  proxy's IP (no `X-Forwarded-For` support yet).
+- Only `ban` is enforced; `captcha` and `challenge` verdicts are answered with 403.
+- No LAPI decision stream (IP bans from other CrowdSec scenarios), no metrics push, no MSI.
+- Windows Server 2012 / 2012 R2 are untested until someone runs it there. The DLLs use the
+  static CRT and only Windows 8.1-era APIs, so they need no VC++ redistributable.
+
+## Build and test
+
+```powershell
+.\build.cmd
+```
+
+Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and runs `test_logic.exe` (config parsing,
+AppSec header building, verdict mapping) for each architecture.
+
+## License
+
+MIT. Prior art: the IIS module of [ModSecurity v2](https://github.com/owasp-modsecurity/ModSecurity/tree/v2/master/iis).

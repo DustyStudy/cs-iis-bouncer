@@ -1,0 +1,23 @@
+@echo off
+rem Builds x64 and x86 DLLs (static CRT) and runs the unit tests. Output: out\x64, out\x86.
+setlocal
+set ROOT=%~dp0
+for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSDIR=%%i
+if not defined VSDIR (echo Visual Studio C++ build tools not found & exit /b 1)
+call :build x64 || exit /b 1
+call :build x86 || exit /b 1
+echo Build OK
+exit /b 0
+
+:build
+setlocal
+call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" %1 >nul || exit /b 1
+set OUT=%ROOT%out\%1
+if not exist "%OUT%\obj" mkdir "%OUT%\obj"
+rem _WIN32_WINNT 0x0603 = Windows 8.1 / Server 2012 R2: no newer Windows APIs get used by accident.
+set CFLAGS=/nologo /O2 /MT /EHsc /W4 /WX /std:c++17 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0603 /GS /guard:cf /Fo"%OUT%\obj\\"
+cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" /DYNAMICBASE /NXCOMPAT /guard:cf winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
+cl %CFLAGS% "%ROOT%tests\test_logic.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_logic.exe" || exit /b 1
+echo [%1] unit tests:
+"%OUT%\test_logic.exe" || exit /b 1
+endlocal & exit /b 0

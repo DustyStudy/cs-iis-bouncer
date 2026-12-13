@@ -1,0 +1,108 @@
+#Requires -RunAsAdministrator
+<#
+.SYNOPSIS
+  Installs the CrowdSec AppSec bouncer module into IIS (run elevated).
+.DESCRIPTION
+  Copies the x64/x86 DLLs, writes the config (log_only: true unless -Enforce), registers the
+  Event Log source, adds the native module to IIS for every site, and creates a daily task
+  that updates the CrowdSec hub (Windows has no hub auto-update).
+.PARAMETER ApiKeyFile
+  File holding a bouncer API key. If omitted, one is created with 'cscli bouncers add'.
+.PARAMETER Enforce
+  Block requests (log_only: false). Default is log only.
+#>
+param(
+    [string]$ApiKeyFile,
+    [string]$AppsecUrl = 'http://127.0.0.1:7422/',
+    [switch]$Enforce,
+    [string]$SourceDir = (Join-Path $PSScriptRoot '..\out')
+)
+$ErrorActionPreference = 'Stop'
+
+$Name       = 'CrowdSecAppSecBouncer'
+$InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
+$ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
+$ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
+$AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
+$Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
+$TaskName   = 'CrowdSec hub upgrade'
+
+if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
+if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
+
+# 1. Binaries
+foreach ($arch in 'x64', 'x86') {
+    $src = Join-Path $SourceDir "$arch\crowdsec-iis-bouncer.dll"
+    if (-not (Test-Path $src)) { throw "Missing $src. Run build.cmd first." }
+    New-Item -ItemType Directory -Force (Join-Path $InstallDir $arch) | Out-Null
+    Copy-Item $src (Join-Path $InstallDir $arch) -Force
+}
+
+# 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
+New-Item -ItemType Directory -Force $ConfigDir | Out-Null
+if (Test-Path $ConfigPath) {
+    Write-Host "Keeping existing config $ConfigPath"
+} else {
+    if ($ApiKeyFile) {
+        $key = (Get-Content -Raw $ApiKeyFile).Trim()
+    } else {
+        $key = (& $Cscli bouncers add crowdsec-iis-bouncer -o raw | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $key) { throw "cscli bouncers add failed. Pass -ApiKeyFile instead." }
+    }
+    $logOnly = if ($Enforce) { 'false' } else { 'true' }
+    $text = @"
+# CrowdSec IIS AppSec bouncer. Recycle the app pools (or iisreset) after editing.
+appsec_url: $AppsecUrl
+api_key: $key
+appsec_timeout_ms: 200
+# passthrough | ban : what to do when AppSec is down, times out or rejects the key
+appsec_failure_action: passthrough
+# true: only log what would be blocked (Event Log, source crowdsec-iis-bouncer)
+log_only: $logOnly
+# request bodies up to this size are inspected; larger or chunked bodies are not
+max_body_bytes: 65536
+"@
+    New-Item -ItemType File -Force $ConfigPath | Out-Null
+    & icacls $ConfigPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-568:R' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $ConfigPath" }
+    [IO.File]::WriteAllText($ConfigPath, $text)
+    Write-Host "Wrote $ConfigPath (log_only: $logOnly)"
+}
+
+# 3. Event Log source, with the .NET message DLL so events read as plain text.
+$evKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\crowdsec-iis-bouncer'
+New-Item -Force $evKey | Out-Null
+New-ItemProperty -Force $evKey -Name EventMessageFile -PropertyType ExpandString `
+    -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
+
+# 4. IIS module: 64-bit pools load the x64 DLL, 32-bit pools the x86 one.
+function Invoke-AppCmd { & $AppCmd @args | Out-Null; $LASTEXITCODE }
+foreach ($m in @(@{ n = $Name; arch = 'x64'; pc = 'bitness64' }, @{ n = "${Name}32"; arch = 'x86'; pc = 'bitness32' })) {
+    $img = Join-Path $InstallDir "$($m.arch)\crowdsec-iis-bouncer.dll"
+    Invoke-AppCmd set config -section:system.webServer/modules "/-[name='$($m.n)']" /commit:apphost | Out-Null
+    Invoke-AppCmd set config -section:system.webServer/globalModules "/-[name='$($m.n)']" /commit:apphost | Out-Null
+    if (Invoke-AppCmd set config -section:system.webServer/globalModules "/+[name='$($m.n)',image='$img',preCondition='$($m.pc)']" /commit:apphost) { throw "appcmd globalModules failed for $($m.n)" }
+    if (Invoke-AppCmd set config -section:system.webServer/modules "/+[name='$($m.n)',preCondition='$($m.pc)']" /commit:apphost) { throw "appcmd modules failed for $($m.n)" }
+    Write-Host "Registered IIS module $($m.n) ($($m.pc))"
+}
+
+# 5. Daily hub update so new virtual-patching rules arrive without manual work.
+$hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
+@"
+& '$Cscli' hub update
+& '$Cscli' hub upgrade
+Restart-Service crowdsec
+"@ | Set-Content -Encoding UTF8 $hubScript
+$action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
+$trigger = New-ScheduledTaskTrigger -Daily -At 3am
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+Write-Host "Scheduled task '$TaskName' runs daily at 03:00"
+
+# 6. Is AppSec listening?
+$u = [Uri]$AppsecUrl
+$tcp = New-Object Net.Sockets.TcpClient
+try { $tcp.Connect($u.Host, $u.Port); Write-Host "AppSec reachable at $AppsecUrl" }
+catch { Write-Warning "Nothing listens on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
+finally { $tcp.Dispose() }
+
+Write-Host "Done. IIS recycles app pools on config change; new worker processes load the module."

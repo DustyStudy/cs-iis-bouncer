@@ -1,0 +1,3 @@
+LIBRARY crowdsec-iis-bouncer
+EXPORTS
+    RegisterModule
