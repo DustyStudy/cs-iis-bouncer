@@ -1,0 +1,124 @@
+// Unit tests for src/logic.cpp. Build and run with build.cmd; exits non-zero on failure.
+#include <cstdio>
+
+#include "../src/logic.h"
+
+using namespace csb;
+
+static int g_fails = 0;
+#define CHECK(c)                                                          \
+    do {                                                                  \
+        if (!(c)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);      \
+            ++g_fails;                                                    \
+        }                                                                 \
+    } while (0)
+
+static bool Has(const std::string& s, const std::string& sub) { return s.find(sub) != std::string::npos; }
+// True when some header line starts with name (so "X-Crowdsec-Appsec-Host:" does not count as "Host:").
+static bool HasLine(const std::string& block, const std::string& name) {
+    return block.compare(0, name.size(), name) == 0 || Has(block, "\r\n" + name);
+}
+
+int main() {
+    // Config: full file with BOM, CRLF, quotes and a trailing comment.
+    std::vector<std::string> errs;
+    Config c = ParseConfig(
+        "\xEF\xBB\xBF# comment\r\n"
+        "appsec_url: http://127.0.0.1:7422/\r\n"
+        "api_key: \"abc123\"\r\n"
+        "appsec_timeout_ms: 350\r\n"
+        "appsec_failure_action: ban\r\n"
+        "log_only: false  # enforce\r\n"
+        "max_body_bytes: 1024\r\n",
+        &errs);
+    CHECK(errs.empty());
+    CHECK(c.appsec_url == "http://127.0.0.1:7422/");
+    CHECK(c.api_key == "abc123");
+    CHECK(c.appsec_timeout_ms == 350);
+    CHECK(c.failure_blocks);
+    CHECK(!c.log_only);
+    CHECK(c.max_body_bytes == 1024);
+
+    // Config: defaults are safe (log only, passthrough on failure).
+    errs.clear();
+    c = ParseConfig("", &errs);
+    CHECK(errs.empty());
+    CHECK(c.log_only);
+    CHECK(!c.failure_blocks);
+    CHECK(c.appsec_timeout_ms == 200);
+    CHECK(c.max_body_bytes == 65536);
+    CHECK(c.api_key.empty());
+
+    // Config: bad values are reported and leave defaults in place.
+    errs.clear();
+    c = ParseConfig("log_only: maybe\nappsec_timeout_ms: abc\nfoo: bar\nappsec_failure_action: explode\n"
+                    "appsec_url: ftp://x\nnocolon\nappsec_timeout_ms: 5\n",
+                    &errs);
+    CHECK(errs.size() == 7);
+    CHECK(c.log_only);
+    CHECK(c.appsec_timeout_ms == 200);
+    CHECK(!c.failure_blocks);
+    CHECK(c.appsec_url == "http://127.0.0.1:7422/");
+
+    // Origin form (engine 1.8.3 mishandles absolute-form URIs, crowdsec#4903).
+    CHECK(ToOriginForm("http://example.com/a?b=1") == "/a?b=1");
+    CHECK(ToOriginForm("HTTPS://example.com") == "/");
+    CHECK(ToOriginForm("/a/b?c") == "/a/b?c");
+    CHECK(ToOriginForm("") == "/");
+    CHECK(ToOriginForm("/(X(A))/x%E2%80%9D?q") == "/(X(A))/x%E2%80%9D?q");
+
+    // AppSec header block.
+    RequestInfo r;
+    r.ip = "192.0.2.10";
+    r.uri = "/x?y=1";
+    r.host = "test.local";
+    r.verb = "GET";
+    r.user_agent = "Mozilla/5.0";
+    r.http_version = 11;
+    Headers h = {{"Host", "test.local"},
+                 {"Accept", "*/*"},
+                 {"X-Crowdsec-Appsec-Ip", "1.2.3.4"},
+                 {"x-crowdsec-appsec-api-key", "spoofed"},
+                 {"Content-Length", "5"},
+                 {"Connection", "keep-alive"},
+                 {"Transfer-Encoding", "chunked"},
+                 {"User-Agent", "Mozilla/5.0"},
+                 {"Cookie", "a=b"},
+                 {"Evil", "x\r\nX-Injected: 1"}};
+    std::string b = BuildAppsecHeaders(r, h, "KEY");
+    CHECK(Has(b, "X-Crowdsec-Appsec-Ip: 192.0.2.10\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x?y=1\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Host: test.local\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Verb: GET\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Api-Key: KEY\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-User-Agent: Mozilla/5.0\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Http-Version: 11\r\n"));
+    CHECK(HasLine(b, "Accept: */*\r\n"));
+    CHECK(HasLine(b, "Cookie: a=b\r\n"));
+    CHECK(!Has(b, "1.2.3.4"));
+    CHECK(!Has(b, "spoofed"));
+    CHECK(!HasLine(b, "Host:"));
+    CHECK(!HasLine(b, "User-Agent:"));
+    CHECK(!HasLine(b, "Content-Length:"));
+    CHECK(!HasLine(b, "Connection:"));
+    CHECK(!HasLine(b, "Transfer-Encoding:"));
+    CHECK(!Has(b, "X-Injected"));
+    CHECK(b.size() >= 2 && b.compare(b.size() - 2, 2, "\r\n") == 0);
+
+    // CR/LF in request fields cannot inject header lines.
+    r.uri = "/a\r\nX-Bad: 1";
+    b = BuildAppsecHeaders(r, {}, "KEY");
+    CHECK(!HasLine(b, "X-Bad:"));
+
+    // Verdicts.
+    CHECK(MapStatus(200) == Verdict::Allow);
+    CHECK(MapStatus(403) == Verdict::Block);
+    CHECK(MapStatus(401) == Verdict::Failure);
+    CHECK(MapStatus(500) == Verdict::Failure);
+    CHECK(MapStatus(0) == Verdict::Failure);
+    CHECK(MapStatus(404) == Verdict::Failure);
+
+    std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
+    return g_fails ? 1 : 0;
+}

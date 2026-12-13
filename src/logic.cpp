@@ -1,0 +1,149 @@
+#include "logic.h"
+
+#include <cstdlib>
+#include <sstream>
+
+namespace csb {
+namespace {
+
+std::string Trim(const std::string& s) {
+    const char* ws = " \t\r\n";
+    size_t b = s.find_first_not_of(ws);
+    if (b == std::string::npos) return "";
+    return s.substr(b, s.find_last_not_of(ws) - b + 1);
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+bool StartsWithI(const std::string& s, const char* prefix) {
+    std::string p(prefix);
+    return s.size() >= p.size() && Lower(s.substr(0, p.size())) == p;
+}
+
+bool ParseBool(const std::string& v, bool* out) {
+    std::string l = Lower(v);
+    if (l == "true" || l == "yes" || l == "1") { *out = true; return true; }
+    if (l == "false" || l == "no" || l == "0") { *out = false; return true; }
+    return false;
+}
+
+bool ParseUInt(const std::string& v, unsigned lo, unsigned hi, unsigned* out) {
+    if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos || v.size() > 9) return false;
+    unsigned long n = std::strtoul(v.c_str(), nullptr, 10);
+    if (n < lo || n > hi) return false;
+    *out = static_cast<unsigned>(n);
+    return true;
+}
+
+// Values go into an HTTP header block: drop anything that could end a header line.
+std::string NoCrlf(const std::string& s) {
+    std::string out;
+    for (char c : s)
+        if (c != '\r' && c != '\n' && c != '\0') out += c;
+    return out;
+}
+
+bool HasCtl(const std::string& s) { return s.find_first_of(std::string("\r\n\0", 3)) != std::string::npos; }
+
+}  // namespace
+
+Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) {
+    Config c;
+    std::string text = textIn;
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    std::istringstream in(text);
+    std::string line;
+    int n = 0;
+    auto err = [&](const std::string& m) { if (errors) errors->push_back("line " + std::to_string(n) + ": " + m); };
+    while (std::getline(in, line)) {
+        ++n;
+        line = Trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) { err("expected 'key: value'"); continue; }
+        std::string key = Lower(Trim(line.substr(0, colon)));
+        std::string val = Trim(line.substr(colon + 1));
+        if (val.size() >= 2 && (val[0] == '"' || val[0] == '\'') && val.back() == val[0]) {
+            val = val.substr(1, val.size() - 2);
+        } else {
+            size_t hash = val.find(" #");
+            if (hash != std::string::npos) val = Trim(val.substr(0, hash));
+        }
+
+        if (key == "appsec_url") {
+            if (StartsWithI(val, "http://") || StartsWithI(val, "https://")) c.appsec_url = val;
+            else err("appsec_url must start with http:// or https://");
+        } else if (key == "api_key") {
+            if (HasCtl(val)) err("api_key contains control characters");
+            else c.api_key = val;
+        } else if (key == "appsec_timeout_ms") {
+            if (!ParseUInt(val, 10, 60000, &c.appsec_timeout_ms)) err("appsec_timeout_ms must be 10-60000");
+        } else if (key == "appsec_failure_action") {
+            std::string l = Lower(val);
+            if (l == "passthrough") c.failure_blocks = false;
+            else if (l == "ban") c.failure_blocks = true;
+            else err("appsec_failure_action must be passthrough or ban");
+        } else if (key == "log_only") {
+            if (!ParseBool(val, &c.log_only)) err("log_only must be true or false");
+        } else if (key == "max_body_bytes") {
+            if (!ParseUInt(val, 0, 16 * 1024 * 1024, &c.max_body_bytes)) err("max_body_bytes must be 0-16777216");
+        } else {
+            err("unknown key '" + key + "'");
+        }
+    }
+    return c;
+}
+
+std::string ToOriginForm(const std::string& raw) {
+    if (raw.empty()) return "/";
+    if (StartsWithI(raw, "http://") || StartsWithI(raw, "https://")) {
+        size_t slash = raw.find('/', raw.find("//") + 2);
+        return slash == std::string::npos ? "/" : raw.substr(slash);
+    }
+    return raw;
+}
+
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey) {
+    std::string b;
+    auto add = [&b](const char* name, const std::string& value) {
+        b += name;
+        b += ": ";
+        b += NoCrlf(value);
+        b += "\r\n";
+    };
+    add("X-Crowdsec-Appsec-Ip", r.ip);
+    add("X-Crowdsec-Appsec-Uri", r.uri);
+    add("X-Crowdsec-Appsec-Host", r.host);
+    add("X-Crowdsec-Appsec-Verb", r.verb);
+    add("X-Crowdsec-Appsec-Api-Key", apiKey);
+    add("X-Crowdsec-Appsec-User-Agent", r.user_agent);
+    add("X-Crowdsec-Appsec-Http-Version", std::to_string(r.http_version));
+
+    // Host and User-Agent travel in the X-Crowdsec-Appsec-* headers; WinHTTP sets its own
+    // Host/Content-Length; hop-by-hop headers must not reach the AppSec connection.
+    static const char* const skip[] = {"host", "user-agent", "content-length", "connection", "keep-alive",
+                                       "transfer-encoding", "te", "trailer", "upgrade", "expect",
+                                       "proxy-connection"};
+    for (const auto& h : original) {
+        std::string name = Lower(h.first);
+        if (name.empty() || HasCtl(h.first) || HasCtl(h.second) || name.find(':') != std::string::npos) continue;
+        if (StartsWithI(name, "x-crowdsec-appsec-")) continue;  // client must not set our verdict inputs
+        bool skipped = false;
+        for (const char* s : skip) skipped |= (name == s);
+        if (skipped) continue;
+        b += h.first + ": " + h.second + "\r\n";
+    }
+    return b;
+}
+
+Verdict MapStatus(unsigned status) {
+    if (status == 200) return Verdict::Allow;
+    if (status == 403) return Verdict::Block;
+    return Verdict::Failure;  // 401 bad key, 500 engine error, 0 timeout/unreachable, anything unexpected
+}
+
+}  // namespace csb
