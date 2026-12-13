@@ -21,19 +21,24 @@ request body.
 | 403 | `log_only: true`: logged, request continues. `log_only: false`: client gets 403 |
 | 401, 500, timeout, unreachable | `appsec_failure_action` (default `passthrough`) |
 
-Verdicts go to the Windows **Application** event log, source `crowdsec-iis-bouncer`:
+Verdicts go to their own Windows event log, **CrowdSec IIS Bouncer** (Event Viewer: Applications
+and Services Logs; 20 MB, oldest events overwritten), source `crowdsec-iis-bouncer`. A separate log
+means an attack flood cannot wrap the shared Application log. Read it with
+`Get-WinEvent -LogName 'CrowdSec IIS Bouncer'`.
 
 | Event ID | Meaning |
 |---|---|
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
-| 1002 | AppSec failure (logged at most once a minute), or body inspection skipped because too many body reads were in progress |
+| 1002 | AppSec failure or a bouncer failure (no memory, body read over 10 s, internal error), logged at most once a minute; or body inspection skipped because too many body reads were in progress |
 | 1003 | config problem (module disabled, all requests pass) |
 | 1004 | module started, with the active settings |
 
 Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
-Host and URI are cut at 512 bytes (marked `...`). Events 1000 and 1001 are limited to 20 a
-second; the next logged one says how many were dropped (`suppressed_since_last_log=N`).
+Host and URI are cut at 512 bytes (marked `...`). Events 1000 and 1001 are limited to bursts of
+20 and 5 a second sustained (20 per 4 s); the next logged one says how many were dropped
+(`suppressed_since_last_log=N`). When IIS's decoded path differs from the raw one (for example
+`%u002E`, `\`, `..`), AppSec is asked a second time with the decoded path, shown as `cooked_uri`.
 
 ## Install
 
@@ -83,7 +88,9 @@ CrowdSec bouncer entry).
 `C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines.
 The file holds the API key: install.ps1 gives the folder and the file owner Administrators and
 an ACL with only SYSTEM, Administrators (full) and IIS_IUSRS (read). It refuses to run if the
-folder or file is a link, or if an existing config is owned by anyone else. Changes apply when
+folder or file is a link (checked again after locking the folder and before writing), if the file
+has more than one hard link, or if `C:\ProgramData\CrowdSec`, the `bouncers` folder or an existing
+config is owned by anyone other than Administrators, SYSTEM or TrustedInstaller. Changes apply when
 the app pools recycle.
 
 | Key | Default | Meaning |
@@ -106,13 +113,23 @@ the app pools recycle.
   `allowDoubleEscaping="false"` (the default).
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
-- The body read and the AppSec call are synchronous on the IIS thread. A client trickling a
-  body slowly holds a thread until IIS's entity-body timeout. At most 32 body reads run at once;
-  past that, a request with a body gets 503 (with `log_only: true` it passes uninspected), and
-  event 1002 is logged at most once a minute.
+- The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
+  at once, and at most 8 from one client IP; past either limit, a request with a body gets 503
+  (with `log_only: true` it passes uninspected), and event 1002 is logged at most once a minute.
+  Many clients behind one proxy or NAT address share that per-IP limit.
+- Reading one body may take at most 10 s; after that the request gets `appsec_failure_action`
+  (event 1002). A single read call can still block until IIS's entity-body timeout, so a client
+  trickling a body holds a thread a little longer than 10 s (the real fix, async reads, is planned
+  for v0.2).
+- Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
+  buffer that grows up to `max_body_bytes` only as data arrives.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
   5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. Timeouts and
-  error statuses from AppSec fail only that request, so a client cannot trip the breaker.
+  error statuses from AppSec fail only that request. Connection errors do not count while any
+  AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
+  local ports and make connects fail; so a client cannot trip the breaker with timeouts.
+- Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when
+  it blocks), not a silent pass.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
   through uninspected. Watch event 1002.
 - Responses served from the http.sys kernel cache (static files) never reach the module.

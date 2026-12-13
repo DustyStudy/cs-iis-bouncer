@@ -59,6 +59,13 @@ std::string NoCtl(const std::string& s) {
     return out;
 }
 
+int HexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 // RFC 7230 token (tchar): what a header field name may contain.
 bool IsToken(const std::string& s) {
     if (s.empty()) return false;
@@ -151,14 +158,48 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
                                        "proxy-connection"};
     for (const auto& h : original) {
         std::string name = Lower(h.first);
-        if (!IsToken(h.first) || HasCtl(h.second)) continue;
+        if (!IsToken(h.first)) continue;
         if (StartsWithI(name, "x-crowdsec-appsec-")) continue;  // client must not set our verdict inputs
         bool skipped = false;
         for (const char* s : skip) skipped |= (name == s);
         if (skipped) continue;
-        b += h.first + ": " + h.second + "\r\n";
+        // Never drop a header for its value: IIS and ASP.NET still use it (ASP.NET prefix-matches
+        // Content-Type), so AppSec must see it too, minus the control bytes AppSec would reject.
+        b += h.first + ": " + NoCtl(h.second) + "\r\n";
     }
     return b;
+}
+
+std::string PercentEncodePath(const std::string& utf8) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (char c : utf8) {
+        unsigned char u = static_cast<unsigned char>(c);
+        bool keep = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '-' ||
+                    u == '.' || u == '_' || u == '~' || u == '/';
+        if (keep) {
+            out += c;
+        } else {
+            out += '%';
+            out += hex[u >> 4];
+            out += hex[u & 0x0F];
+        }
+    }
+    return out;
+}
+
+bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8) {
+    std::string d;
+    for (size_t i = 0; i < rawPath.size(); ++i) {
+        char c = rawPath[i];
+        if (c == '%' && i + 2 < rawPath.size() && HexVal(rawPath[i + 1]) >= 0 && HexVal(rawPath[i + 2]) >= 0) {
+            d += static_cast<char>(HexVal(rawPath[i + 1]) * 16 + HexVal(rawPath[i + 2]));
+            i += 2;
+        } else {
+            d += c == '\\' ? '/' : c;
+        }
+    }
+    return d != cookedUtf8;
 }
 
 Verdict MapStatus(unsigned status) {

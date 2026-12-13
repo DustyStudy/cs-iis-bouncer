@@ -23,7 +23,10 @@ if (Test-Path $AppCmd) {
 }
 
 Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\crowdsec-iis-bouncer' -ErrorAction SilentlyContinue
+# The bouncer's own log (its .evtx file stays in winevt\Logs) and the Application source of older installs.
+foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
+    Remove-Item -Recurse -Force "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k" -ErrorAction SilentlyContinue
+}
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
 $paths = @($InstallDir) + ('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })

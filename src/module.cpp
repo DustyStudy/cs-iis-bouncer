@@ -10,6 +10,7 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <unordered_map>
 
 #include "logic.h"
 
@@ -32,9 +33,20 @@ volatile LONG64 g_lastFailureLog = 0;
 volatile LONG g_failuresSinceLog = 0;
 volatile LONG g_consecutiveFailures = 0;
 volatile LONG64 g_skipUntil = 0;
-// Synchronous body reads in progress; each holds an IIS thread, so cap them process-wide.
+// Tick of the last AppSec timeout (0 = none yet). Timed-out requests abandon their keep-alive
+// connections, so a timeout flood can use up loopback ports and make connects fail: connect errors
+// then say nothing about the engine and must not trip the breaker.
+volatile LONG64 g_lastTimeout = 0;
+const LONG64 kTimeoutQuietMs = 150000;  // longer than the default 120 s TIME_WAIT
+// Synchronous body reads in progress; each holds an IIS thread, so cap them process-wide and per
+// client IP (one client must not take every slot).
 const LONG kMaxBodyReads = 32;
+const int kMaxBodyReadsPerIp = 8;
 volatile LONG g_bodyReads = 0;
+SRWLOCK g_ipLock = SRWLOCK_INIT;
+std::unordered_map<std::string, int> g_ipBodyReads;  // guarded by g_ipLock
+const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
+const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
 
 // 64-bit globals: a plain read can tear on x86.
 LONG64 Load64(volatile LONG64* p) { return InterlockedCompareExchange64(p, 0, 0); }
@@ -66,11 +78,36 @@ std::string Suppressed(LONG n) { return n ? " suppressed_since_last_log=" + std:
 // Client-controlled strings in event text are capped so one request cannot fill a 4000-byte event.
 std::string Cap(const std::string& s) { return s.size() > 512 ? s.substr(0, 512) + "..." : s; }
 
-// Holds one of the kMaxBodyReads slots while it lives; taken is false when all are in use.
+struct SrwExclusive {
+    SRWLOCK* lock;
+    explicit SrwExclusive(SRWLOCK* l) : lock(l) { AcquireSRWLockExclusive(lock); }
+    ~SrwExclusive() { ReleaseSRWLockExclusive(lock); }
+    SrwExclusive(const SrwExclusive&) = delete;
+    SrwExclusive& operator=(const SrwExclusive&) = delete;
+};
+
+// Holds a process-wide and a per-IP body-read slot while it lives; taken is false when either
+// limit is reached (ipFull says which).
 struct BodyReadSlot {
-    bool taken;
-    BodyReadSlot() : taken(InterlockedIncrement(&g_bodyReads) <= kMaxBodyReads) {}
-    ~BodyReadSlot() { InterlockedDecrement(&g_bodyReads); }
+    std::string ip;
+    bool taken = false;
+    bool ipFull = false;
+    explicit BodyReadSlot(const std::string& clientIp) : ip(clientIp) {
+        int n = 0;
+        {
+            SrwExclusive guard(&g_ipLock);
+            n = ++g_ipBodyReads[ip];  // the only call that can throw; nothing is counted if it does
+        }
+        LONG all = InterlockedIncrement(&g_bodyReads);
+        ipFull = n > kMaxBodyReadsPerIp;
+        taken = !ipFull && all <= kMaxBodyReads;
+    }
+    ~BodyReadSlot() {
+        InterlockedDecrement(&g_bodyReads);
+        SrwExclusive guard(&g_ipLock);
+        auto it = g_ipBodyReads.find(ip);
+        if (it != g_ipBodyReads.end() && --it->second <= 0) g_ipBodyReads.erase(it);
+    }
     BodyReadSlot(const BodyReadSlot&) = delete;
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
 };
@@ -197,6 +234,21 @@ std::string RoutedHost(const HTTP_REQUEST* raw) {
     return n > 0 ? std::string(buf, n) : Known(raw, HttpHeaderHost);
 }
 
+// The path IIS routes on, in UTF-8: http.sys has already decoded and canonicalized it. Empty if absent.
+std::string CookedPath(const HTTP_REQUEST* raw) {
+    const HTTP_COOKED_URL& cu = raw->CookedUrl;
+    if (!cu.pAbsPath) return std::string();
+    const wchar_t* end = cu.pAbsPath + cu.AbsPathLength / sizeof(wchar_t);  // lengths are in bytes
+    if (cu.pQueryString && cu.pQueryString >= cu.pAbsPath && cu.pQueryString < end) end = cu.pQueryString;
+    int chars = static_cast<int>(end - cu.pAbsPath);
+    if (chars <= 0) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, cu.pAbsPath, chars, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, cu.pAbsPath, chars, &out[0], n, nullptr, nullptr) != n) return std::string();
+    return out;
+}
+
 // Sends the request to AppSec; returns its HTTP status, or 0 on timeout / transport error with the
 // WinHTTP error in *err.
 unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen, DWORD* err) {
@@ -241,6 +293,40 @@ bool EngineUnreachable(DWORD err) {
     }
 }
 
+// CallAppsec plus circuit-breaker bookkeeping: after 5 "cannot reach the engine" errors in a row,
+// AppSec is skipped for 10 s so a dead engine does not cost every request a connect attempt.
+unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen) {
+    DWORD err = 0;
+    unsigned status = CallAppsec(headers, body, bodyLen, &err);
+    LONG64 now = static_cast<LONG64>(GetTickCount64());
+    if (status == 0 && err == ERROR_WINHTTP_TIMEOUT) {
+        InterlockedExchange64(&g_lastTimeout, now);
+    } else if (status == 0 && EngineUnreachable(err)) {
+        LONG64 lastTimeout = Load64(&g_lastTimeout);
+        bool recentTimeout = lastTimeout != 0 && now - lastTimeout < kTimeoutQuietMs;
+        if (!recentTimeout && InterlockedIncrement(&g_consecutiveFailures) >= 5) {
+            InterlockedExchange(&g_consecutiveFailures, 0);
+            InterlockedExchange64(&g_skipUntil, now + 10000);
+        }
+    } else if (status != 0) {  // the engine answered, so it is reachable
+        InterlockedExchange(&g_consecutiveFailures, 0);
+    }
+    return status;
+}
+
+// A dead engine fails every request: log at most once a minute, with the count since the last log.
+void LogFailure(bool block, const char* what, const std::string& detail) {
+    LONG64 now = static_cast<LONG64>(GetTickCount64());
+    LONG failures = InterlockedIncrement(&g_failuresSinceLog);
+    LONG64 last = Load64(&g_lastFailureLog);
+    if (now - last > 60000 && InterlockedCompareExchange64(&g_lastFailureLog, now, last) == last) {
+        InterlockedExchangeAdd(&g_failuresSinceLog, -failures);
+        Log(EVENTLOG_ERROR_TYPE, kEvFailure,
+            std::string(what) + ", request " + (block ? "blocked" : "passed") +
+                " failures_since_last_log=" + std::to_string(failures) + detail);
+    }
+}
+
 // Answers with a short plain-text status and ends the request.
 REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const char* reason, const char* body) {
     IHttpResponse* resp = ctx->GetResponse();
@@ -259,14 +345,26 @@ REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const cha
     return RQ_NOTIFICATION_FINISH_REQUEST;
 }
 
+// The bouncer itself failed (no memory, body read too slow, exception): apply appsec_failure_action,
+// as for an AppSec failure, since passing would be a bypass a client could trigger. Never throws.
+REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, const std::string& detail) {
+    bool block = g_cfg.failure_blocks && !g_cfg.log_only;
+    try {
+        LogFailure(block, what, detail);
+        if (block) return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
+    } catch (...) {
+    }
+    return block ? RQ_NOTIFICATION_FINISH_REQUEST : RQ_NOTIFICATION_CONTINUE;
+}
+
 class BouncerModule : public CHttpModule {
 public:
     REQUEST_NOTIFICATION_STATUS OnBeginRequest(IHttpContext* ctx, IHttpEventProvider*) override {
         if (!g_enabled) return RQ_NOTIFICATION_CONTINUE;
         try {
             return Check(ctx);
-        } catch (...) {  // never take the site down because of the bouncer
-            return RQ_NOTIFICATION_CONTINUE;
+        } catch (...) {  // the failure action, never an unhandled exception in the worker process
+            return ApplyFailure(ctx, "unexpected error in the bouncer", std::string());
         }
     }
 
@@ -297,7 +395,8 @@ private:
         // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
         // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
         // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread (at most
-        // kMaxBodyReads of them; past that, requests with a body get 503); go async in v0.2.
+        // kMaxBodyReads of them, kMaxBodyReadsPerIp per client IP, for at most kBodyReadMs plus one
+        // ReadEntityBody call, which can block until IIS's entity-body timeout); go async in v0.2.
         void* body = nullptr;
         DWORD bodyLen = 0;
         const char* bodyNote = "";
@@ -308,7 +407,7 @@ private:
         bool hasBody = contentLength > 0 || chunked || raw->EntityChunkCount > 0 ||
                        (raw->Flags & HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS) != 0;
         if (g_cfg.max_body_bytes && hasBody) {
-            BodyReadSlot slot;
+            BodyReadSlot slot(ri.ip);
             if (!slot.taken) {
                 // Never let the request skip inspection: that would be a bypass anyone can trigger.
                 LONG dropped = 0;
@@ -316,19 +415,41 @@ private:
                 std::string what = g_cfg.log_only ? "passed (log_only)" : "answered 503";
                 if (logIt)
                     Log(EVENTLOG_WARNING_TYPE, kEvFailure,
-                        "body inspection skipped: too many concurrent body reads; request " + what + " ip=" + ri.ip +
+                        std::string("body inspection skipped: too many concurrent body reads") +
+                            (slot.ipFull ? " from this IP" : "") + "; request " + what + " ip=" + ri.ip +
                             " uri=" + Cap(ri.uri) + Suppressed(dropped));
                 if (g_cfg.log_only) return RQ_NOTIFICATION_CONTINUE;
                 return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
             }
             DWORD cap = g_cfg.max_body_bytes;
-            if (contentLength > 0 && !chunked && contentLength < cap) cap = contentLength;
-            body = ctx->AllocateRequestMemory(cap);
-            if (!body) return RQ_NOTIFICATION_CONTINUE;
+            bool knownLength = contentLength > 0 && !chunked;
+            if (knownLength && contentLength < cap) cap = contentLength;
+            // Unknown length (chunked, HTTP/2 without Content-Length): start small and double as the
+            // body arrives, so a request that sends nothing does not cost max_body_bytes.
+            DWORD size = (knownLength || cap < kBodyStart) ? cap : kBodyStart;
+            body = ctx->AllocateRequestMemory(size);
+            if (!body) return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri.ip + " uri=" + Cap(ri.uri));
+            const char* readFailure = nullptr;
+            ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
             while (bodyLen < cap) {
+                if (GetTickCount64() > deadline) {  // a trickled body must not hold a slot for ever
+                    readFailure = "body read took longer than 10 s";
+                    break;
+                }
+                if (bodyLen == size) {
+                    DWORD bigger = size > cap / 2 ? cap : size * 2;
+                    void* grown = ctx->AllocateRequestMemory(bigger);
+                    if (!grown) {
+                        readFailure = "cannot grow the body buffer";
+                        break;
+                    }
+                    memcpy(grown, body, bodyLen);
+                    body = grown;
+                    size = bigger;
+                }
                 DWORD got = 0;
                 BOOL pending = FALSE;
-                HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, cap - bodyLen, FALSE, &got, &pending);
+                HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, size - bodyLen, FALSE, &got, &pending);
                 if (FAILED(hr) || got == 0) break;
                 bodyLen += got;
             }
@@ -337,25 +458,31 @@ private:
             if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
                 Log(EVENTLOG_ERROR_TYPE, kEvFailure, "InsertEntityBody failed; request body lost for uri=" + Cap(ri.uri));
             }
+            if (readFailure)
+                return ApplyFailure(ctx, readFailure,
+                                    " ip=" + ri.ip + " uri=" + Cap(ri.uri) + " body=read-stopped-at-" +
+                                        std::to_string(bodyLen) + "-bytes");
         }
 
         LARGE_INTEGER t0, t1, freq;
         QueryPerformanceCounter(&t0);
         LONG64 now = static_cast<LONG64>(GetTickCount64());
         unsigned status = 0;
-        // Circuit breaker: after 5 "cannot reach the engine" errors in a row, skip AppSec for 10 s so a dead
-        // engine does not cost every request a connect attempt. Skipped requests get the failure action.
-        // Timeouts and error statuses never trip it: a client could cause those on purpose.
+        std::string cookedUri;
+        // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (now >= Load64(&g_skipUntil)) {
-            DWORD err = 0;
-            status = CallAppsec(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen, &err);
-            if (status == 0 && EngineUnreachable(err)) {
-                if (InterlockedIncrement(&g_consecutiveFailures) >= 5) {
-                    InterlockedExchange(&g_consecutiveFailures, 0);
-                    InterlockedExchange64(&g_skipUntil, now + 10000);
-                }
-            } else if (status != 0) {  // the engine answered, so it is reachable
-                InterlockedExchange(&g_consecutiveFailures, 0);
+            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen);
+            // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
+            // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
+            // sends the cooked path (plus the raw query); either call answering 403 blocks, and a
+            // failure of the second call is a failure like any other.
+            size_t q = ri.uri.find('?');
+            std::string cooked = CookedPath(raw);
+            if (status == 200 && !cooked.empty() && csb::NeedsCookedCheck(ri.uri.substr(0, q), cooked)) {
+                csb::RequestInfo rc = ri;
+                rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
+                cookedUri = rc.uri;
+                status = CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), body, bodyLen);
             }
         }
         QueryPerformanceCounter(&t1);
@@ -366,26 +493,19 @@ private:
         if (v == csb::Verdict::Allow) return RQ_NOTIFICATION_CONTINUE;
 
         std::string detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
+                             (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
                              " appsec_status=" + std::to_string(status) + " appsec_us=" + std::to_string(us) + bodyNote;
         bool block;
         if (v == csb::Verdict::Block) {
             block = !g_cfg.log_only;
-            // An attack flood must not flood the event log: at most 20 of these a second.
+            // An attack flood must not wrap the event log: bursts of 20, at most 5 a second sustained.
             LONG dropped = 0;
-            if (ShouldLog(&g_verdictLog, now, 1000, 20, &dropped))
+            if (ShouldLog(&g_verdictLog, now, 4000, 20, &dropped))
                 Log(EVENTLOG_WARNING_TYPE, block ? kEvBlocked : kEvDetected,
                     std::string(block ? "blocked" : "detected (log_only, not blocked)") + detail + Suppressed(dropped));
         } else {
             block = g_cfg.failure_blocks && !g_cfg.log_only;
-            // A dead engine fails every request: log at most once a minute, with the count since the last log.
-            LONG failures = InterlockedIncrement(&g_failuresSinceLog);
-            LONG64 last = Load64(&g_lastFailureLog);
-            if (now - last > 60000 && InterlockedCompareExchange64(&g_lastFailureLog, now, last) == last) {
-                InterlockedExchangeAdd(&g_failuresSinceLog, -failures);
-                Log(EVENTLOG_ERROR_TYPE, kEvFailure,
-                    std::string("appsec failure, request ") + (block ? "blocked" : "passed") +
-                        " failures_since_last_log=" + std::to_string(failures) + detail);
-            }
+            LogFailure(block, "appsec failure", detail);
         }
         if (!block) return RQ_NOTIFICATION_CONTINUE;
         return SendStatus(ctx, 403, "Forbidden", "Forbidden\r\n");

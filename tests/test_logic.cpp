@@ -107,7 +107,8 @@ int main() {
     CHECK(!HasLine(b, "Content-Length:"));
     CHECK(!HasLine(b, "Connection:"));
     CHECK(!HasLine(b, "Transfer-Encoding:"));
-    CHECK(!Has(b, "X-Injected"));
+    CHECK(HasLine(b, "Evil: xX-Injected: 1\r\n"));  // CR/LF stripped: one line, no injected header
+    CHECK(!HasLine(b, "X-Injected:"));
     CHECK(b.size() >= 2 && b.compare(b.size() - 2, 2, "\r\n") == 0);
 
     // CR/LF in request fields cannot inject header lines.
@@ -115,22 +116,26 @@ int main() {
     b = BuildAppsecHeaders(r, {}, "KEY");
     CHECK(!HasLine(b, "X-Bad:"));
 
-    // Other control bytes (0x01, 0x7F) make AppSec answer 400: strip them from our values,
-    // drop client headers that carry them, and drop header names that are not tokens.
+    // Other control bytes (0x01, 0x7F) make AppSec answer 400: strip them from every value (a header
+    // is never dropped for its value: IIS and ASP.NET still use it), and drop names that are not tokens.
     r.uri = "/x";
     r.user_agent = std::string("ua\x01") + "x\x7F" + "y";
     b = BuildAppsecHeaders(r,
                            {{"Ok", "fine"},
                             {"Bad1", std::string("a\x01") + "b"},
                             {"Bad2", "a\x7F"},
+                            {"Content-Type", "application/x-www-form-urlencoded\x01"},
+                            {"Cookie", "a=b\x7F"},
                             {"Bad Name", "v"},
                             {"Tab", "a\tb"}},
                            "KEY");
     CHECK(Has(b, "X-Crowdsec-Appsec-User-Agent: uaxy\r\n"));
     CHECK(HasLine(b, "Ok: fine\r\n"));
     CHECK(HasLine(b, "Tab: a\tb\r\n"));
-    CHECK(!HasLine(b, "Bad1:"));
-    CHECK(!HasLine(b, "Bad2:"));
+    CHECK(HasLine(b, "Bad1: ab\r\n"));
+    CHECK(HasLine(b, "Bad2: a\r\n"));
+    CHECK(HasLine(b, "Content-Type: application/x-www-form-urlencoded\r\n"));
+    CHECK(HasLine(b, "Cookie: a=b\r\n"));
     CHECK(!Has(b, "Bad Name"));
     for (char ch : b) CHECK(ch != '\x01' && ch != '\x7F');
 
@@ -139,6 +144,21 @@ int main() {
     c = ParseConfig("api_key: ab\x7F" "c\n", &errs);
     CHECK(errs.size() == 1);
     CHECK(c.api_key.empty());
+
+    // Cooked path: percent-encoding for the second AppSec call.
+    CHECK(PercentEncodePath("/Telerik.Web.UI.WebResource.axd") == "/Telerik.Web.UI.WebResource.axd");
+    CHECK(PercentEncodePath("/a b/\xC3\xA9") == "/a%20b/%C3%A9");
+    CHECK(PercentEncodePath("/x%y?z") == "/x%25y%3Fz");
+    CHECK(PercentEncodePath("") == "");
+
+    // Cooked path: a second call only when http.sys's path differs from the plainly decoded raw one.
+    CHECK(NeedsCookedCheck("/Telerik.Web.UI.WebResource%u002Eaxd", "/Telerik.Web.UI.WebResource.axd"));
+    CHECK(NeedsCookedCheck("/api\\..\\x/handler.axd", "/x/handler.axd"));
+    CHECK(NeedsCookedCheck("/a/./b", "/a/b"));
+    CHECK(!NeedsCookedCheck("/a/b.aspx", "/a/b.aspx"));
+    CHECK(!NeedsCookedCheck("/a%2Fb%41%c3%a9", "/a/bA\xC3\xA9"));
+    CHECK(!NeedsCookedCheck("/a\\b", "/a/b"));
+    CHECK(!NeedsCookedCheck("/%zz%4", "/%zz%4"));  // malformed escapes stay literal
 
     // Verdicts.
     CHECK(MapStatus(200) == Verdict::Allow);
