@@ -176,6 +176,7 @@ On 2026-12-13, with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
   and HTTP/2 over TLS: the same blocks as on Windows 11, including a body that arrives after
   10 s, path tricks (`\`, dot segments, leading `//`), `%u` in the query and non-ASCII header
   bytes. http.sys itself rejects `%u` and control bytes in the path with 400 before any module runs.
+  `uninstall.ps1` removed the locked module registration and the DLL; the site kept serving.
 
 Windows Server 2012 / 2012 R2 are untested (AWS no longer offers images).
 
