@@ -90,6 +90,10 @@ function Set-LockedAcl([string]$Path, [switch]$Directory) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
+# Again: a user may have created the folder since the first check. Ours is owned by Administrators.
+Assert-TrustedOwner $ConfigDir 'folder'
+# Links are checked right before each Set-LockedAcl: Set-Acl follows a link swapped in after an earlier check.
+Assert-NoLink $ConfigDir
 Set-LockedAcl $ConfigDir -Directory
 Assert-NoLink $ConfigDir, $ConfigPath
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
@@ -117,8 +121,10 @@ log_only: $logOnly
 max_body_bytes: 65536
 "@
     New-Item -ItemType File -Force $ConfigPath | Out-Null
+    Assert-TrustedOwner $ConfigPath 'config'
 }
 # Always (re)apply owner and ACL before the key is written, also on a pre-existing file.
+Assert-NoLink $ConfigDir, $ConfigPath
 Set-LockedAcl $ConfigPath
 Assert-NoLink $ConfigDir, $ConfigPath
 if ($text) {
@@ -138,6 +144,15 @@ Remove-Item -Recurse -Force "$evRoot\Application\crowdsec-iis-bouncer" -ErrorAct
 $logKey = "$evRoot\CrowdSec IIS Bouncer"
 New-Item -Force "$logKey\crowdsec-iis-bouncer" | Out-Null
 New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value 20971520 | Out-Null  # 20 MB
+# Events hold client URIs: only admins and Event Log Readers may read the log (the default lets
+# interactive and batch users read it). Rights: 0x1 read, 0x2 write, 0x4 clear.
+$sd = 'O:BAG:SYD:' +
+    '(A;;0xf0007;;;SY)' +         # SYSTEM: full
+    '(A;;0x7;;;BA)' +             # Administrators: read, write, clear
+    '(A;;0x1;;;S-1-5-32-573)' +   # Event Log Readers: read
+    '(A;;0x2;;;S-1-5-32-568)' +   # IIS_IUSRS: write (the app pools log through the module)
+    '(A;;0x2;;;SU)'               # SERVICE: write
+New-ItemProperty -Force $logKey -Name CustomSD -PropertyType String -Value $sd | Out-Null
 New-ItemProperty -Force "$logKey\crowdsec-iis-bouncer" -Name EventMessageFile -PropertyType ExpandString `
     -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
 

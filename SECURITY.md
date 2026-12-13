@@ -29,8 +29,8 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   `appsec_timeout_ms`) or rejects the API key. Set `appsec_failure_action: ban` if you prefer
   failing closed (an AppSec outage then blocks every request).
 - **It starts in `log_only: true`**: nothing is blocked until you turn that off.
-- When 32 request bodies (or 8 from the same client IP) are already being read, further requests
-  with a body get 503 (in `log_only` mode they pass uninspected).
+- When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read,
+  further requests with a body get 503 (in `log_only` mode they pass uninspected).
 - It is a mitigation, not a patch. It cannot see attacks on http.sys itself, responses served from
   the kernel cache, or anything past the first `max_body_bytes` of a request body. See the README's
   Limits section.
