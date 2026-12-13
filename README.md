@@ -323,6 +323,29 @@ On 2026-12-13, with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
   10 s, path tricks (`\`, dot segments, leading `//`), `%u` in the query and non-ASCII header
   bytes. http.sys itself rejects `%u` and control bytes in the path with 400 before any module runs.
   `uninstall.ps1` removed the locked module registration and the DLL; the site kept serving.
+- Retest on a fresh Windows Server 2022 instance after the security review rounds, using the CI build
+  of commit `3791acd`. Over TLS from outside:
+  - **Passed:** a plain GET, a form POST, a browser-shaped multipart upload and an empty multipart
+    form (200).
+  - **Blocked (403):**
+    - the CVE-2019-7276 body rule, sent urlencoded, `%u`-encoded and as multipart;
+    - non-canonical multipart: a preamble, `filename*`, LF-only line endings, a part charset, a
+      non-ASCII field name and `multipart/mixed`;
+    - an `ibm037` charset, a UTF-16 BOM body, a gzip-encoded body and a client
+      `X-Crowdsec-Appsec-Ip` header.
+  - **Stalled body:** the client sent 3 bytes and stopped. The URI was still inspected and blocked
+    (event 1000, `body=read-stopped-at-3-bytes`). IIS dropped the connection after 120 s without
+    sending a response.
+
+  On the server:
+  - **Re-running `install.ps1 -Enforce`** over the existing install: exit 0, with nothing changed.
+  - **A failure forced inside the install transaction:** exit 1 and a clean rollback. The DLL,
+    config, module registration and scheduled task were byte-identical afterwards, and blocking
+    kept working.
+  - **`uninstall.ps1`:** removed the registration, both DLLs, the `.bak` files, the IIS config
+    backups, the task, the Event Log and the install folder. It kept the config and the bouncer key.
+  - **`uninstall.ps1 -RemoveConfig`:** then removed the config and the bouncer key. No w3wp still
+    held the DLL, and IIS kept serving throughout.
 
 Windows Server 2012 / 2012 R2 are untested (AWS no longer offers images).
 
