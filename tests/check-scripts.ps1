@@ -16,6 +16,9 @@
 #     Windows, a differing .bak and a kept config without a usable api_key; uninstall.ps1 deletes in the config
 #     folder only when it and its parent are real admin-owned folders, and with -RemoveConfig keeps the config
 #     while the module is registered and deletes it only if it is a regular file.
+#  7. install.ps1 pipes no config text or key into a cmdlet (Module Logging), rechecks the config folder's parent
+#     after creating it, and both scripts take ProgramData from HKLM ProfileList (as the module) and Windows from
+#     the system folder, not from the environment; Get-ConfigValue folds ASCII case only.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -120,6 +123,9 @@ if ($fns['Get-ConfigValue']) {
     $ok = $true
     try { Assert-ApiKey $got[-1] 'test' } catch { $ok = $false }
     if ($got.Count -eq 2 -and -not $ok) { 'ok   a trailing blank api_key line fails Assert-ApiKey' } else { $fail++; "FAIL trailing blank api_key accepted: $($got -join '|')" }
+    # ParseConfig folds A-Z only: a key spelled with U+212A (Kelvin) or U+017F (long s) is unknown to the module.
+    $got = @(Get-ConfigValue "api_$([char]0x212A)ey: k1" 'api_key') + @(Get-ConfigValue "app$([char]0x17F)ec_url: http://x/" 'appsec_url') + @(Get-ConfigValue 'Api_Key: k2' 'api_key')
+    if (($got -join '|') -ceq 'k2') { 'ok   Get-ConfigValue folds ASCII case only' } else { $fail++; "FAIL Get-ConfigValue non-ASCII key names: $($got -join '|')" }
     # ParseConfig strips one BOM: install.ps1 must strip exactly one too (an ordinal check, also on PS 5.1) and refuse a second.
     $bomAst = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StatementAst] -and $x.Extent.Text -match '^(\$prevText = \[Text\.Encoding\]|if \(\$prevText\.Length)' }, $true))
     $bomCases = @(
@@ -189,6 +195,34 @@ if ($fns['Write-ConfigFile']) {
 $iText = Get-Content -Raw (Join-Path $root 'scripts\install.ps1')
 if ($iText -match '\[IO\.File\]::WriteAll\w+\(\$ConfigPath' -or $iText -match 'New-Item[^\r\n]*\$ConfigPath\b') { $fail++; 'FAIL install.ps1 must create the config with New-LockedFile and write it with Write-ConfigFile' }
 else { 'ok   install.ps1 creates the config only with New-LockedFile' }
+# Module Logging (event 4103) records what a cmdlet pipeline receives: none may carry config text or the key.
+$leaks = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.PipelineAst] -and $n.PipelineElements.Count -gt 1 -and
+    $n.PipelineElements[0].Extent.Text -match '\$ConfigPath\)|\$(key|fileKey|cfgKey|prevText|prevConfig|text)\b' }, $true) | ForEach-Object { $_.Extent.Text })
+if (-not $leaks) { 'ok   install.ps1 pipes no config text or key into a cmdlet' } else { $fail++; "FAIL install.ps1 pipes config text or the key (Module Logging records it): $($leaks -join ' ;; ')" }
+# The parent of the bouncers folder may have been created by a user after the first owner check: checked again after New-Item.
+$ni = $iText.IndexOf('New-Item -ItemType Directory -Force $ConfigDir')
+$po = $iText.LastIndexOf("Assert-TrustedOwner (Split-Path `$ConfigDir) 'folder'")
+if ($ni -ge 0 -and $po -gt $ni -and $iText.LastIndexOf('Assert-NoLink (Split-Path $ConfigDir)') -gt $ni) { 'ok   install.ps1 checks the config folder''s parent again after creating it' }
+else { $fail++; 'FAIL install.ps1 must check the owner and links of the config folder''s parent after New-Item' }
+# Both scripts find ProgramData and Windows as the module and IIS do, not from a changeable environment.
+$savedPd = $env:ProgramData
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $defs = @($sAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$WinDir', '$ProgramData' })
+    $env:ProgramData = 'Z:\elsewhere'
+    $WinDir = $ProgramData = $null
+    try { foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) } } finally { $env:ProgramData = $savedPd }
+    $sText = $sAst.Extent.Text
+    if ($defs.Count -eq 2 -and $ProgramData -match '^[A-Za-z]:\\' -and $ProgramData -ne 'Z:\elsewhere' -and $WinDir -eq (Split-Path ([Environment]::SystemDirectory)) -and
+        $sText -notmatch '\$env:ProgramData' -and $sText -notmatch 'Join-Path \$env:windir' -and $sText -match "\`$ConfigDir  = Join-Path \`$ProgramData ") { "ok   $s takes ProgramData ($ProgramData) from HKLM, not the environment" }
+    else { $fail++; "FAIL $s must build its paths from HKLM ProfileList ProgramData and the system Windows folder (got '$ProgramData', '$WinDir', $($defs.Count) defs)" }
+    # `Join-Path $WinDir"x"` parses as one argument, so Join-Path prompts for ChildPath: every call needs Path and ChildPath.
+    $badJoins = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Join-Path' }, $true) |
+        Where-Object { @($_.CommandElements | Select-Object -Skip 1 | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }).Count -ne 2 } |
+        ForEach-Object { $_.Extent.Text })
+    if (-not $badJoins) { "ok   $s passes Path and ChildPath to every Join-Path" } else { $fail++; "FAIL $s has Join-Path calls without exactly 2 arguments: $($badJoins -join ' ;; ')" }
+}
+Remove-Variable WinDir, ProgramData -ErrorAction SilentlyContinue
 if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
 else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
 

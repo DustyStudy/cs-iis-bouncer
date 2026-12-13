@@ -30,11 +30,18 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 $osArch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
 if ($osArch -ne 'AMD64') { throw "This module supports x64 (AMD64) Windows only; this OS is $osArch." }
 
+# Windows and ProgramData as IIS and the module find them, not from this process's environment, which the admin's
+# HKCU\Environment or a deployment agent can change: the config and DLLs would go where the module never looks.
+$WinDir = Split-Path ([Environment]::SystemDirectory)
+# As module.cpp ConfigPath: HKLM ProfileList, %SystemDrive% is the Windows drive.
+$ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
+if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
+
 $Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
-$ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
+$ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
-$AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
+$AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 $TaskName   = 'CrowdSec hub upgrade'
 
@@ -56,7 +63,7 @@ function Assert-PeDll([string]$Path, [int]$Machine) {
 $Targets = @(@{ arch = 'x64'; dir = 'System32'; machine = 0x8664 }, @{ arch = 'x86'; dir = 'SysWOW64'; machine = 0x14C })
 foreach ($t in $Targets) {
     $t.src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
-    $t.dst = Join-Path $env:windir "$($t.dir)\inetsrv\crowdsec-iis-bouncer.dll"
+    $t.dst = Join-Path $WinDir "$($t.dir)\inetsrv\crowdsec-iis-bouncer.dll"
     Assert-PeDll $t.src $t.machine
     # A .bak that differs from the installed DLL is either an incomplete rollback's restore source or the old DLL
     # left by an install that committed but skipped cleanup (IIS did not start, or it was interrupted). The
@@ -116,7 +123,9 @@ function Get-LockedAcl([switch]$Directory) {
 }
 $dirExisted = Test-Path -LiteralPath $ConfigDir
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
-# Again: a user may have created the folder since the first check. Ours is owned by Administrators.
+# Again: a user may have created the folder, or its missing parent, since the first check. Ours are owned by Administrators.
+Assert-NoLink (Split-Path $ConfigDir)
+Assert-TrustedOwner (Split-Path $ConfigDir) 'folder'
 Assert-TrustedOwner $ConfigDir 'folder'
 # Links are checked right before each Set-LockedAcl: Set-Acl follows a link swapped in after an earlier check.
 Assert-NoLink $ConfigDir
@@ -132,9 +141,11 @@ function Assert-ApiKey([string]$Key, [string]$From) {
     if ($Key -notmatch '\A[A-Za-z0-9+/=_-]+\z') { throw "$From does not hold a single-line API key." }
 }
 # The values of one key in file order, parsed as logic.cpp's ParseConfig does (the module keeps the last valid one).
+# Key case folded for A-Z only, as ParseConfig: -match would also take U+212A (Kelvin) for k or U+017F for s.
 function Get-ConfigValue([string]$Text, [string]$Key) {
+    $k = [regex]::Replace($Key, '[a-z]', { param($m) "[$($m.Value.ToUpperInvariant())$($m.Value)]" })
     foreach ($l in $Text -split '\r\n|\r|\n') {
-        if ($l -notmatch "^[ \t]*$Key[ \t]*:(.*)$") { continue }
+        if ($l -cnotmatch "^[ \t]*$k[ \t]*:(.*)$") { continue }
         $v = $Matches[1].Trim(" `t")
         if ($v -match "^'((?:[^']|'')*)'[ \t]*(#.*)?$") { $v = $Matches[1] -replace "''", "'" }
         elseif ($v -match '^"((?:[^"\\]|\\.)*)"[ \t]*(#.*)?$') { $v = $Matches[1] -replace '\\(["\\])', '$1' }
@@ -177,7 +188,8 @@ if ($configExisted) {
     if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { $prevText = $prevText.Substring(1) }
     # A second BOM hides the first line from the module, and the -Enforce rewrite (ReadAllText, no-BOM write) would unhide it.
     if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { throw "$ConfigPath (kept) starts with two BOMs, so the module ignores its first line. Remove one and rerun." }
-    $urls = @(Get-ConfigValue $prevText 'appsec_url' | Where-Object { $_ -match '^https?://' })
+    # No cmdlet pipelines over config text: with Module Logging on, event 4103 records their input (the api_key line).
+    $urls = @(@(Get-ConfigValue $prevText 'appsec_url') -match '^https?://')
     $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
     $cfgKey = @(Get-ConfigValue $prevText 'api_key')
     # The module uses the last api_key line; none (misspelled, bad quoting, a UTF-16 file) or a blank one makes it pass everything.
@@ -294,7 +306,8 @@ max_body_bytes: 65536
         Write-ConfigFile $ConfigPath $utf8.GetBytes((ConvertTo-LogOnlyFalse ([IO.File]::ReadAllText($ConfigPath))))
     }
     if ($text -or $Enforce) {
-        $lines = @([IO.File]::ReadAllLines($ConfigPath) | Where-Object { $_ -match '^[ \t]*log_only[ \t]*:' })
+        # An operator, not Where-Object: Module Logging (event 4103) would record every line piped in, api_key too.
+        $lines = @([IO.File]::ReadAllLines($ConfigPath) -match '^[ \t]*log_only[ \t]*:')
         if ($lines.Count -ne 1 -or $lines[0] -notmatch "^[ \t]*log_only[ \t]*:[ \t]*$logOnly[ \t]*$") {
             throw "$ConfigPath does not hold exactly one 'log_only: $logOnly' line after writing it."
         }
@@ -357,7 +370,7 @@ max_body_bytes: 65536
     Invoke-AppCmd set config /section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
     Invoke-AppCmd set config /section:system.webServer/modules "/+[name='$Name']" /commit:apphost
     # appcmd cannot set lockItem; Microsoft.Web.Administration can. Uninstall still removes it at apphost.
-    Add-Type -Path (Join-Path $env:windir 'system32\inetsrv\Microsoft.Web.Administration.dll')
+    Add-Type -Path (Join-Path $WinDir 'system32\inetsrv\Microsoft.Web.Administration.dll')
     $sm = New-Object Microsoft.Web.Administration.ServerManager
     try {
         $mods = $sm.GetApplicationHostConfiguration().GetSection('system.webServer/modules').GetCollection()

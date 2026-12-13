@@ -221,7 +221,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
 namespace {
 
 // Value of the 4 hex digits at s[i], or -1.
-long Hex4(const std::string& s, size_t i) {
+long Hex4(std::string_view s, size_t i) {
     if (i + 4 > s.size()) return -1;
     long v = 0;
     for (size_t k = i; k < i + 4; ++k) {
@@ -261,8 +261,15 @@ void AppendPctUtf8(std::string* out, unsigned long cp) {
 
 }  // namespace
 
-std::string EscapeStrayPercent(const std::string& uri, bool escapeHash) {
+std::string EscapeStrayPercent(std::string_view uri, bool escapeHash) {
+    // Reserve an upper bound (at most 3x) up front: growing by += would hold old and new buffers at once.
+    size_t extra = 0;
+    for (size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%') extra += i + 1 < uri.size() && uri[i + 1] == 'u' ? 3 : 2;  // %uXXXX: 6 -> 9 bytes
+        else if (uri[i] == '#' && escapeHash) extra += 2;
+    }
     std::string out;
+    out.reserve(uri.size() + extra);
     for (size_t i = 0; i < uri.size(); ++i) {
         char c = uri[i];
         if (c == '#' && escapeHash) {  // Go would put the rest in Fragment, which AppSec does not inspect
@@ -526,8 +533,9 @@ size_t AspNetAttr(const std::string& lower, const std::string& attr) {
 
 // A part's Content-Disposition line: Go treats a part as a file (its value not in ARGS_POST) when it
 // finds a filename, ASP.NET only for a quoted filename="..." (RFC 2231 filename* is unknown to it). Both
-// must also read the same field name.
-bool UnsafeDisposition(const std::string& line) {
+// must also read the same field name. *isFile: ASP.NET Core takes the part as a file only when the
+// filename is not empty (filename="" is a form field it decodes with the part charset).
+bool UnsafeDisposition(const std::string& line, bool* isFile) {
     const size_t n = sizeof("content-disposition") - 1;
     if (line.size() <= n || line[n] != ':') return true;
     for (char ch : line) {
@@ -546,6 +554,7 @@ bool UnsafeDisposition(const std::string& line) {
         if (p.name == "filename") file = &p;
     }
     if (!name || (file && !file->quoted)) return true;
+    *isFile = file && !file->value.empty();
     // ASP.NET reads an unquoted value up to a space or ',' and trims a quoted one; Go does neither.
     if (name->quoted ? TrimChanges(name->value) : (name->end < line.size() && line[name->end] != ' ')) return true;
     // ASP.NET finds name and filename by text search, quoted values included: the first match must be the
@@ -611,6 +620,7 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body) {
         else if (nl.size() == 2 && body[start - 2] != '\r')
             return true;  // a delimiter to ASP.NET, content to Go in CRLF mode
         int dispositions = 0;
+        bool file = false, badCharset = false, ended = false;
         size_t ls = after + want.size();
         while (ls < body.size()) {
             size_t le = body.find('\n', ls);
@@ -618,15 +628,27 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body) {
             std::string line(body.substr(ls, le - ls));
             ls = le + 1;
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) break;
+            if (line.empty()) {
+                ended = true;
+                break;
+            }
             // Go folds a line starting with whitespace into the one before and rejects a name that is not
             // a token; ASP.NET does neither. Go decodes Content-Transfer-Encoding: quoted-printable (a raw
             // control byte is then a read error that hides every later field); ASP.NET ignores it.
             size_t colon = TokenEnd(line, 0);
-            if (colon == 0 || colon == line.size() || line[colon] != ':' ||
-                Lower(line.substr(0, colon)) == "content-transfer-encoding")
-                return true;
-            if (StartsWithI(line, "content-disposition") && (++dispositions > 1 || UnsafeDisposition(line)))
+            std::string hname = colon == 0 || colon == line.size() ? std::string() : Lower(line.substr(0, colon));
+            if (hname.empty() || line[colon] != ':' || hname == "content-transfer-encoding") return true;
+            if (StartsWithI(line, "content-disposition")) {
+                if (++dispositions > 1 || UnsafeDisposition(line, &file)) return true;
+            }
+            if (hname == "content-type") badCharset |= UnsafeBodyCharset(line.substr(colon + 1));
+        }
+        // ASP.NET Core decodes a form field (not a file) with the part's own charset, or with the charset
+        // of a UTF-16/32 byte-order mark at the start of its value; AppSec reads the raw bytes.
+        if (ended && !file) {
+            std::string_view v = body.substr(ls);
+            if (badCharset || v.substr(0, 2) == "\xFF\xFE" || v.substr(0, 2) == "\xFE\xFF" ||
+                v.substr(0, 4) == std::string_view("\0\0\xFE\xFF", 4))
                 return true;
         }
         if (ls > pos) pos = ls;  // each header block is read once, so this stays linear

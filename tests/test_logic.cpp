@@ -254,6 +254,13 @@ int main() {
     CHECK(EscapeStrayPercent("q=%u003Cx%u003E#a", false) == "q=%3Cx%3E#a");
     CHECK(EscapeStrayPercent("id=1%u0027%20OR", false) == "id=1%27%20OR");
     CHECK(EscapeStrayPercent("a#b") == "a%23b");
+    {  // the output is reserved up front: at most 3x the input, never regrown
+        std::string pct(1000, '%');
+        std::string out = EscapeStrayPercent(pct, false);
+        CHECK(out.size() == 3000 && out.capacity() < 3100);
+        out = EscapeStrayPercent(std::string(1000, '%') + "u0800", false);
+        CHECK(out.capacity() < 3100);
+    }
     CHECK(IsFormUrlencoded(" Application/X-WWW-Form-Urlencoded; charset=utf-8"));
     CHECK(IsFormUrlencoded("application/x-www-form-urlencodedXYZ"));  // ASP.NET prefix-matches
     CHECK(!IsFormUrlencoded("multipart/form-data; boundary=x"));
@@ -438,6 +445,24 @@ int main() {
         CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1-"));
         CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1\r"));
         CHECK(!UnsafeMultipart(mp + "b1", field + "epilogue\r\n--b1 \r\n"));  // after the close: both stop
+        // ASP.NET Core decodes a form field with the part's charset or a UTF-16/32 BOM; a file it keeps raw.
+        const std::string utf16 = std::string("\xFF\xFE'\0 \0O\0R\0", 10);
+        auto withCt = [](const std::string& ct, const std::string& value, const std::string& file) {
+            return "--b1\r\nContent-Disposition: form-data; name=\"q\"" + file + "\r\n" + ct + "\r\n" + value +
+                   "\r\n--b1--\r\n";
+        };
+        CHECK(UnsafeMultipart(mp + "b1", withCt("Content-Type: text/plain; charset=utf-16le\r\n", utf16.substr(2), "")));
+        CHECK(UnsafeMultipart(mp + "b1", withCt("content-type: text/plain;charset=\"ibm037\"\r\n", "x", "")));
+        CHECK(!UnsafeMultipart(mp + "b1", withCt("Content-Type: text/plain; charset=utf-8\r\n", "x", "")));
+        CHECK(!UnsafeMultipart(mp + "b1", withCt("Content-Type: text/plain; charset=utf-16\r\n", "x", "; filename=\"a\"")));
+        CHECK(UnsafeMultipart(mp + "b1", withCt("", utf16, "")));
+        CHECK(UnsafeMultipart(mp + "b1", withCt("", "\xFE\xFF", "")));
+        CHECK(UnsafeMultipart(mp + "b1", withCt("", std::string("\0\0\xFE\xFF", 4), "")));
+        CHECK(!UnsafeMultipart(mp + "b1", withCt("", utf16, "; filename=\"a.txt\"")));
+        CHECK(!UnsafeMultipart(mp + "b1", withCt("", "\xEF\xBB\xBFx", "")));  // UTF-8 BOM: still UTF-8
+        // filename="" is a form field to ASP.NET Core, so its charset and BOM still count.
+        CHECK(UnsafeMultipart(mp + "b1", withCt("Content-Type: text/plain; charset=utf-16\r\n", "x", "; filename=\"\"")));
+        CHECK(UnsafeMultipart(mp + "b1", withCt("", utf16, "; filename=\"\"")));
         // ASP.NET trims the boundary.
         CHECK(UnsafeMultipart(mp + "\" x\"", "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\ny\r\n--x--\r\n"));
     }

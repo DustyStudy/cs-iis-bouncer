@@ -14,11 +14,16 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
     throw "Run this in 64-bit PowerShell (from a 32-bit host: $env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe)."
 }
 
+# Windows and ProgramData as IIS and the module find them (see install.ps1), not from this process's environment.
+$WinDir = Split-Path ([Environment]::SystemDirectory)
+$ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
+if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path." }
+
 $Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
-$ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
+$ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
-$AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
+$AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 
 $left = @()  # what could not be removed; listed at the end, with exit code 1
@@ -54,7 +59,7 @@ foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
 }
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
-$dlls = @('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+$dlls = @('System32', 'SysWOW64' | ForEach-Object { Join-Path $WinDir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
 # A globalModules entry naming a deleted DLL fails every app pool (503): keep the DLLs, and IIS running, until it is gone.
 $delDlls = @(if (-not $registered) { $dlls })
 if ($registered) { $left += @($dlls | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { "$_ (kept: the module is still registered in IIS)" }) }
@@ -86,7 +91,7 @@ foreach ($d in (Split-Path $ConfigDir), $ConfigDir) {
 $regs = @(if ($cfgDirOk) { Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName } })
 $paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) +
-    @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
+    @(Get-ChildItem -LiteralPath (Join-Path $WinDir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
 $iisStopped = $false
 # Only services running now must be running again afterwards: an admin may have stopped one on purpose.

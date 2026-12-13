@@ -332,6 +332,7 @@ void CALLBACK OnConnectStatus(HINTERNET, DWORD_PTR context, DWORD status, LPVOID
 // WinHTTP error in *err.
 unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen, DWORD* err) {
     *err = 0;
+    std::wstring wh = Widen(headers);  // before the handle opens: a throw here must not leak it
     HINTERNET h = WinHttpOpenRequest(g_connect, bodyLen ? L"POST" : L"GET", g_path.c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                      g_secure ? WINHTTP_FLAG_SECURE : 0);
@@ -360,7 +361,6 @@ unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen,
     DWORD_PTR statusContext = reinterpret_cast<DWORD_PTR>(&connectStatus);
     if (WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &statusContext, sizeof(statusContext)))
         WinHttpSetStatusCallback(h, OnConnectStatus, WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER, 0);
-    std::wstring wh = Widen(headers);
     DWORD status = 0, size = sizeof(status);
     bool ok = WinHttpSendRequest(h, wh.c_str(), static_cast<DWORD>(wh.size()), const_cast<void*>(body), bodyLen,
                                  bodyLen, 0) &&
@@ -522,12 +522,15 @@ private:
                 // Never let the request skip inspection: that would be a bypass anyone can trigger.
                 LONG dropped = 0;
                 bool logIt = ShouldLog(&g_busyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped);
-                std::string what = g_cfg.log_only ? "passed (log_only)" : "answered 503";
-                if (logIt)
-                    Log(EVENTLOG_WARNING_TYPE, kEvFailure,
-                        std::string("body inspection skipped: too many concurrent body reads") +
-                            (slot.ipFull ? " from this IP" : "") + "; request " + what + " ip=" + ri.ip +
-                            " uri=" + Cap(ri.uri) + Suppressed(dropped));
+                try {  // the 503 must happen even if building the log line fails
+                    std::string what = g_cfg.log_only ? "passed (log_only)" : "answered 503";
+                    if (logIt)
+                        Log(EVENTLOG_WARNING_TYPE, kEvFailure,
+                            std::string("body inspection skipped: too many concurrent body reads") +
+                                (slot.ipFull ? " from this IP" : "") + "; request " + what + " ip=" + ri.ip +
+                                " uri=" + Cap(ri.uri) + Suppressed(dropped));
+                } catch (...) {
+                }
                 if (g_cfg.log_only) return RQ_NOTIFICATION_CONTINUE;
                 return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
             }
@@ -630,7 +633,7 @@ private:
         DWORD inspectLen = bodyLen;
         std::string form;
         if (bodyLen && csb::IsFormUrlencoded(ct)) {
-            form = csb::EscapeStrayPercent(std::string(static_cast<const char*>(body), bodyLen), false);
+            form = csb::EscapeStrayPercent(std::string_view(static_cast<const char*>(body), bodyLen), false);
             inspect = form.data();
             inspectLen = static_cast<DWORD>(form.size());
         }
@@ -662,31 +665,42 @@ private:
         csb::Verdict v = localReject ? csb::Verdict::Block : csb::MapStatus(status);
         if (v == csb::Verdict::Allow && !readFailure) return Pass(ctx, readTimedOut, ri, bodyNote);
 
-        std::string detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
-                             (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
-                             " appsec_status=" + std::to_string(status) + " appsec_us=" + std::to_string(us) + bodyNote;
+        // From here the verdict is decided: a failure to build a log line must not turn a 403 into a pass.
+        std::string detail;
+        try {
+            detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
+                     (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
+                     " appsec_status=" + std::to_string(status) + " appsec_us=" + std::to_string(us) + bodyNote;
+        } catch (...) {
+        }
         if (readFailure && v != csb::Verdict::Block) return ApplyFailure(ctx, readFailure, detail);
         bool block;
         if (v == csb::Verdict::Block) {
             block = !g_cfg.log_only;
             // An attack flood must not wrap the event log: bursts of 20, at most 5 a second sustained.
             LONG dropped = 0;
-            if (ShouldLog(&g_verdictLog, now, 4000, 20, &dropped))
-                Log(EVENTLOG_WARNING_TYPE, block ? kEvBlocked : kEvDetected,
-                    std::string(block ? "blocked" : "detected (log_only, not blocked)") +
-                        (badCharset ? ": charset AppSec cannot read (Content-Type, x-up-devcap-post-charset or body BOM/XML encoding)"
-                                      " content_type=" + Cap(ct)
-                         : badMultipart ? ": multipart Content-Type or part header that AppSec and ASP.NET may read"
-                                          " differently content_type=" + Cap(ct)
-                         : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
-                                             Cap(Known(raw, HttpHeaderContentEncoding))
-                         : localReject ? std::string(": appsec request rejected locally (invalid header)")
-                                       : std::string()) +
-                        detail +
-                        Suppressed(dropped));
+            try {  // the 403 must happen even if building the log line fails
+                if (ShouldLog(&g_verdictLog, now, 4000, 20, &dropped))
+                    Log(EVENTLOG_WARNING_TYPE, block ? kEvBlocked : kEvDetected,
+                        std::string(block ? "blocked" : "detected (log_only, not blocked)") +
+                            (badCharset ? ": charset AppSec cannot read (Content-Type, x-up-devcap-post-charset or body BOM/XML encoding)"
+                                          " content_type=" + Cap(ct)
+                             : badMultipart ? ": multipart Content-Type or part header that AppSec and ASP.NET may read"
+                                              " differently content_type=" + Cap(ct)
+                             : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
+                                                 Cap(Known(raw, HttpHeaderContentEncoding))
+                             : localReject ? std::string(": appsec request rejected locally (invalid header)")
+                                           : std::string()) +
+                            detail +
+                            Suppressed(dropped));
+            } catch (...) {
+            }
         } else {
             block = g_cfg.failure_blocks && !g_cfg.log_only;
-            LogFailure(block, "appsec failure", detail);
+            try {  // a throw here would skip Pass() and its 408 for a timed-out body
+                LogFailure(block, "appsec failure", detail);
+            } catch (...) {
+            }
         }
         if (!block) return Pass(ctx, readTimedOut, ri, bodyNote);
         return SendStatus(ctx, 403, "Forbidden", "Forbidden\r\n");
@@ -699,11 +713,14 @@ private:
                                             const std::string& bodyNote) {
         if (!readTimedOut) return RQ_NOTIFICATION_CONTINUE;
         LONG dropped = 0;
-        if (ShouldLog(&g_slowBodyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
-            Log(EVENTLOG_WARNING_TYPE, kEvFailure,
-                std::string("body read timed out; partial body inspected; request ") +
-                    (g_cfg.log_only ? "passed (log_only)" : "answered 408") + " ip=" + ri.ip +
-                    " uri=" + Cap(ri.uri) + bodyNote + Suppressed(dropped));
+        try {  // the 408 must happen even if building the log line fails
+            if (ShouldLog(&g_slowBodyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
+                Log(EVENTLOG_WARNING_TYPE, kEvFailure,
+                    std::string("body read timed out; partial body inspected; request ") +
+                        (g_cfg.log_only ? "passed (log_only)" : "answered 408") + " ip=" + ri.ip +
+                        " uri=" + Cap(ri.uri) + bodyNote + Suppressed(dropped));
+        } catch (...) {
+        }
         if (g_cfg.log_only) return RQ_NOTIFICATION_CONTINUE;
         return SendStatus(ctx, 408, "Request Timeout", "Request Timeout\r\n");
     }

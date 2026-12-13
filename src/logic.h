@@ -38,7 +38,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
 // "%uXXXX" (a UTF-16 unit or surrogate pair, as ASP.NET decodes it) becomes the %XX-encoded UTF-8
 // bytes, any other stray '%' becomes "%25", and '#' becomes "%23" (unless escapeHash is false, as for
 // a form body, which ASP.NET's Request.Form decodes the same way, %uXXXX included).
-std::string EscapeStrayPercent(const std::string& uri, bool escapeHash = true);
+std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
 
 // True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
 bool IsFormUrlencoded(const std::string& contentType);

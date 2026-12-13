@@ -53,6 +53,8 @@ jobs:
           persist-credentials: false
       # advanced-security: false prints findings and fails the job instead of uploading SARIF
       # (code scanning is not available while the repository is private).
+      # No container: at this SHA the action pip-installs zizmor with --require-hashes from its own
+      # bundled lock (support/locks/zizmor-<version>.txt), so `version` resolves to hash-pinned wheels.
       - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false

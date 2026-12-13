@@ -178,8 +178,10 @@ the app pools recycle.
   briefly coexist, so a read can peak at about 2x `max_body_bytes`; once read, the body is kept in
   request memory (its own size) until the request ends. A form body's inspection copy (see
   Bodies above) adds up to 3x more while AppSec is asked, so a form request peaks at about 4x.
-- A charset declared inside a multipart part's own headers is not checked; only the request's
-  `Content-Type` charset is.
+- A multipart form field (a part with no `filename` or `filename=""`) whose own `Content-Type` names a charset
+  outside the list above, or whose value starts with a UTF-16 or UTF-32 byte-order mark, is a
+  detection: ASP.NET Core decodes the field with it, AppSec reads the raw bytes. File parts are not
+  checked (ASP.NET Core hands them to the application undecoded).
 - Multipart bodies: AppSec (Go) and ASP.NET parse them differently, so a body they could split into
   different form fields or give a field different names is a detection (blocked unless
   `log_only`): a `multipart/` Content-Type without exactly one `boundary` parameter of 1-70 RFC 2046
