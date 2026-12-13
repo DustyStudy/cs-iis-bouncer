@@ -172,7 +172,11 @@ $prevConfig = $null
 if ($configExisted) {
     Assert-TrustedOwner $ConfigPath 'config'
     $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
-    $prevText = [Text.Encoding]::UTF8.GetString($prevConfig).TrimStart([char]0xFEFF)
+    $prevText = [Text.Encoding]::UTF8.GetString($prevConfig)
+    # One BOM only, as ParseConfig. Index check, not StartsWith: on PS 5.1 that is culture-sensitive and always true for U+FEFF.
+    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { $prevText = $prevText.Substring(1) }
+    # A second BOM hides the first line from the module, and the -Enforce rewrite (ReadAllText, no-BOM write) would unhide it.
+    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { throw "$ConfigPath (kept) starts with two BOMs, so the module ignores its first line. Remove one and rerun." }
     $urls = @(Get-ConfigValue $prevText 'appsec_url' | Where-Object { $_ -match '^https?://' })
     $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
     $cfgKey = @(Get-ConfigValue $prevText 'api_key')
@@ -208,7 +212,8 @@ $utf8 = New-Object Text.UTF8Encoding $false  # as File.WriteAllText
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
 # The module reads 'key: value' lines, key trimmed and case-insensitive; a missing log_only means true.
 function ConvertTo-LogOnlyFalse([string]$Text) {
-    $re = '(?im)^[ \t]*log_only[ \t]*:[^\r\n]*'
+    # A line starts after CR or LF, as in ParseConfig: (?m)^ would miss one after a lone CR.
+    $re = '(?i)(?<=^|[\r\n])[ \t]*log_only[ \t]*:[^\r\n]*'
     $n = [regex]::Matches($Text, $re).Count
     if ($n -gt 1) { throw "$ConfigPath has $n log_only lines; keep one and rerun." }
     if ($n -eq 1) { return [regex]::Replace($Text, $re, 'log_only: false') }
@@ -275,9 +280,9 @@ log_only: $logOnly
 # the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
 "@
-        $configTouched = $true
         Assert-NoLink $ConfigDir
         New-LockedFile $ConfigPath $utf8.GetBytes($text)
+        $configTouched = $true  # only now: whatever else is at the path (CreateNew failed) is not ours to delete
     }
     # Always (re)apply owner and ACL, also on a pre-existing file. A handle opened on a kept config before
     # this already had access to the same key; the -Enforce edit below adds nothing it could not read.
@@ -434,7 +439,13 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
         if ($configTouched) {
             try {
                 if ($configExisted) { Write-ConfigFile $ConfigPath $prevConfig }
-                elseif (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force }
+                else {
+                    # Only a regular file: a folder or link a user put there during the install is not ours (and
+                    # Remove-Item on it prompts for a recursive delete, or throws).
+                    $i = Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
+                    if ($i -and ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint))) { $failed += "$ConfigPath is not a regular file (not created by this install): not deleted" }
+                    elseif ($i) { [IO.File]::Delete($ConfigPath) }
+                }
             } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
         }
         if ($bouncerAdded) {  # its key was only in the config, which is gone again

@@ -59,12 +59,19 @@ with `%uXXXX` and stray `%` translated the same way (`#` is left alone), because
 becomes `%25`, so that copy can be up to 3x the inspected body: AppSec's own request body limit
 must allow 3x `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
 A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`
-names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (for example
-`ibm037`, `utf-16`, `utf-7`), names `charset` more than once, or holds a byte outside printable
+names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (or the aliases
+`utf8`, `ascii`, `latin1`, `cp1252`; any other label, such as `ibm037`, `utf-16`, `utf-7`, `UTF_8`), names `charset` more than once, or holds a byte outside printable
 ASCII, is treated as a detection without asking AppSec. So is any request, body or not, whose
 `x-up-devcap-post-charset` header names a charset outside that list or is sent twice (ASP.NET
 prefers that header for `UP...` user agents). ASP.NET would decode the body and the query string
-with that charset, which AppSec cannot read. The event says `charset AppSec cannot read`.
+with that charset, which AppSec cannot read. So is a request whose inspected body starts with a
+UTF-16 or UTF-32 byte-order mark, with a `<` next to a NUL in its first 4 bytes (XML's UTF-16/UCS-4
+auto-detect; no declaration needed), or with an XML declaration whose `encoding=` is outside that
+list (or with no `?>` in its first 512 bytes, for example a body cut short by `max_body_bytes` or the
+body deadline): .NET's `StreamReader` and `XmlReader` decode such a body even with no charset in
+`Content-Type`. So a valid XML body declared as `Shift_JIS`, `ISO-8859-15` or any other label is
+blocked (unless `log_only`). A UTF-8
+byte-order mark is fine. The event says `charset AppSec cannot read`.
 A request with a body and a `Content-Encoding` other than `identity` (`gzip`, `br`, `deflate`...)
 is a detection too: AppSec would see only compressed bytes, while ASP.NET Core's request
 decompression (`UseRequestDecompression`) hands the application the inflated body. The event says
@@ -118,7 +125,10 @@ CrowdSec bouncer entry).
 
 ## Configuration
 
-`C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines.
+`C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines. The module
+finds ProgramData in HKLM (ProfileList), not in the worker's `%ProgramData%`, which an app pool
+identity can change for its own profile; if that lookup fails, init fails (event 1003, then 1002
+per request).
 The file holds the API key: install.ps1 gives the file owner Administrators and an ACL with only
 SYSTEM, Administrators (full) and IIS_IUSRS (read). The `bouncers` folder gets the same only when
 install.ps1 creates it; a folder that already exists (usually created by CrowdSec) keeps its own
@@ -172,7 +182,7 @@ the app pools recycle.
   `Content-Type` charset is.
 - Multipart bodies: AppSec (Go) and ASP.NET parse them differently, so a body they could split into
   different form fields or give a field different names is a detection (blocked unless
-  `log_only`): a `multipart/` Content-Type without exactly one `boundary` parameter of RFC 2046
+  `log_only`): a `multipart/` Content-Type without exactly one `boundary` parameter of 1-70 RFC 2046
   characters (no leading or trailing space; an unquoted one must end the header or be followed by
   a space), any parameter syntax Go rejects (duplicates, `name*`, backslash in quotes), a line
   starting with the delimiter that is not exactly the delimiter or close delimiter followed by the

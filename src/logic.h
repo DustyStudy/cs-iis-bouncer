@@ -52,6 +52,12 @@ bool UnsafeBodyCharset(const std::string& contentType);
 // ASP.NET prefers it to the Content-Type charset, for the body and the query string, body or not.
 bool UnsafeDevcapCharset(const Headers& headers);
 
+// True when the inspected body starts with a UTF-16/UTF-32 byte-order mark or XML's UTF-16/UTF-32
+// auto-detect pattern ("<\0?\0"...), or with an XML declaration whose encoding= is outside the
+// UnsafeBodyCharset list (or unreadable): .NET's StreamReader and XmlReader decode such a body with no
+// charset in Content-Type, AppSec reads raw bytes. A UTF-8 byte-order mark is fine.
+bool UnsafeBodyEncoding(std::string_view body);
+
 // True when a Content-Encoding header names anything but identity (gzip, br, deflate...): AppSec reads
 // the compressed bytes, while ASP.NET Core's request decompression hands the app the inflated body.
 bool UnsafeContentEncoding(const Headers& headers);

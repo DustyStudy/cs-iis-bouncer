@@ -17,7 +17,7 @@
 
 namespace {
 
-const wchar_t kConfigPath[] = L"%ProgramData%\\CrowdSec\\bouncers\\crowdsec-iis-bouncer.yaml";
+const wchar_t kConfigRelPath[] = L"\\CrowdSec\\bouncers\\crowdsec-iis-bouncer.yaml";
 const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v0.1";
 const wchar_t kEventSource[] = L"crowdsec-iis-bouncer";
 
@@ -138,16 +138,40 @@ void Log(WORD type, DWORD id, std::string msg) {
     ReportEventW(g_eventSource, type, 0, id, nullptr, 1, 0, strings, nullptr);
 }
 
+// ProgramData from HKLM, not from w3wp's environment: with the app pool profile loaded, that block takes
+// the pool identity's HKCU\Environment, which the identity itself can write (ProgramData=C:\nowhere).
+bool ConfigPath(std::wstring* out) {
+    wchar_t v[MAX_PATH];
+    DWORD size = sizeof(v);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+                     L"ProgramData", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, v,
+                     &size) != ERROR_SUCCESS)
+        return false;
+    std::wstring dir = v;
+    const std::wstring sysDrive = L"%SystemDrive%";
+    if (dir.size() >= sysDrive.size() &&
+        CompareStringOrdinal(dir.c_str(), static_cast<int>(sysDrive.size()), sysDrive.c_str(),
+                             static_cast<int>(sysDrive.size()), TRUE) == CSTR_EQUAL) {
+        wchar_t win[MAX_PATH];
+        UINT n = GetSystemWindowsDirectoryW(win, MAX_PATH);
+        if (n < 2 || n >= MAX_PATH || win[1] != L':') return false;
+        dir.replace(0, sysDrive.size(), win, 2);
+    }
+    if (dir.size() < 3 || dir[1] != L':' || dir[2] != L'\\' || dir.find(L'%') != std::wstring::npos) return false;
+    *out = dir + kConfigRelPath;
+    return true;
+}
+
 // False with *err set on failure. Read sharing only: while a writer (install.ps1, an editor) holds the file
 // the open fails with ERROR_SHARING_VIOLATION (Init retries) instead of reading a half-written config.
 bool ReadConfigFile(std::string* out, DWORD* err) {
     *err = ERROR_SUCCESS;
-    wchar_t path[MAX_PATH];
-    if (!ExpandEnvironmentStringsW(kConfigPath, path, MAX_PATH)) {
-        *err = GetLastError();
+    std::wstring path;
+    if (!ConfigPath(&path)) {
+        *err = ERROR_BAD_PATHNAME;  // not "file not found": an init failure, not "not configured"
         return false;
     }
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         *err = GetLastError();
         return false;
@@ -588,7 +612,10 @@ private:
         // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
         // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
         // bytes and would see nothing, so a charset it cannot read is a detection.
-        bool badCharset = (hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers);
+        // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
+        bool badCharset = (hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
+                          (bodyLen && csb::UnsafeBodyEncoding(
+                                          std::string_view(static_cast<const char*>(body), bodyLen)));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
         // files; a multipart body they might read differently is a detection.
         bool badMultipart =
@@ -647,7 +674,7 @@ private:
             if (ShouldLog(&g_verdictLog, now, 4000, 20, &dropped))
                 Log(EVENTLOG_WARNING_TYPE, block ? kEvBlocked : kEvDetected,
                     std::string(block ? "blocked" : "detected (log_only, not blocked)") +
-                        (badCharset ? ": charset AppSec cannot read (Content-Type or x-up-devcap-post-charset)"
+                        (badCharset ? ": charset AppSec cannot read (Content-Type, x-up-devcap-post-charset or body BOM/XML encoding)"
                                       " content_type=" + Cap(ct)
                          : badMultipart ? ": multipart Content-Type or part header that AppSec and ASP.NET may read"
                                           " differently content_type=" + Cap(ct)

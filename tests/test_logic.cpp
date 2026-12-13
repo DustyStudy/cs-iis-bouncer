@@ -288,6 +288,41 @@ int main() {
     CHECK(UnsafeDevcapCharset({{"X-UP-DEVCAP-POST-CHARSET", ""}}));
     CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "utf-8"}, {"x-up-devcap-post-charset", "utf-8"}}));
 
+    // A body that names its own charset: UTF-16/32 byte-order marks, XML auto-detect, XML encoding=.
+    {
+        using sv = std::string_view;
+        CHECK(!UnsafeBodyEncoding(sv()));
+        CHECK(!UnsafeBodyEncoding(sv("{\"q\":1}")));
+        CHECK(!UnsafeBodyEncoding(sv("\xEF\xBB\xBF{\"q\":1}")));  // UTF-8 BOM is fine
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\"?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding='UTF-8'?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("\xEF\xBB\xBF<?xml version=\"1.0\" encoding = \"windows-1252\"?>")));
+        CHECK(!UnsafeBodyEncoding(sv("<a>\0</a>", 8)));
+        CHECK(UnsafeBodyEncoding(sv("\xFF\xFE{\0\"\0", 6)));        // UTF-16LE BOM
+        CHECK(UnsafeBodyEncoding(sv("\xFE\xFF\0{", 4)));            // UTF-16BE BOM
+        CHECK(UnsafeBodyEncoding(sv("\xFF\xFE\0\0{\0\0\0", 8)));    // UTF-32LE BOM
+        CHECK(UnsafeBodyEncoding(sv("\0\0\xFE\xFF\0\0\0{", 8)));    // UTF-32BE BOM
+        CHECK(UnsafeBodyEncoding(sv("\xFF\xFE", 2)));
+        CHECK(UnsafeBodyEncoding(sv("<\0?\0x\0", 6)));              // XML UTF-16LE, no BOM
+        CHECK(UnsafeBodyEncoding(sv("\0<\0?\0x", 6)));              // XML UTF-16BE
+        CHECK(UnsafeBodyEncoding(sv("\0\0\0<\0\0\0?", 8)));         // XML UTF-32BE
+        CHECK(UnsafeBodyEncoding(sv("<\0\0\0?\0\0\0", 8)));         // XML UTF-32LE
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"ibm037\"?>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" ENCODING=\"utf-16\"?>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=utf-7?>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"utf-8")));  // cut before "?>"
+        CHECK(UnsafeBodyEncoding(sv("<\0a\0", 4)));                 // UTF-16LE, no declaration
+        CHECK(UnsafeBodyEncoding(sv("\0<\0a", 4)));                 // UTF-16BE
+        CHECK(UnsafeBodyEncoding(sv("\0\0<\0", 4)));                // UCS-4 2143
+        CHECK(UnsafeBodyEncoding(sv("\0<\0\0", 4)));                // UCS-4 3412
+        CHECK(!UnsafeBodyEncoding(sv("\0\0\1\0", 4)));              // ICO header: a bare 00 00 is fine
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"utf8\"?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"Latin1\"?><a/>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"shift_jis\"?><a/>")));
+        std::string padded = "<?xml version=\"1.0\"" + std::string(600, ' ') + "encoding=\"utf-8\"?>";
+        CHECK(UnsafeBodyEncoding(padded));                          // no "?>" in the first 512 bytes
+    }
+
     // Content-Encoding: AppSec would read the compressed bytes; only identity (or nothing) is safe.
     CHECK(!UnsafeContentEncoding({{"Content-Type", "text/plain"}}));
     CHECK(!UnsafeContentEncoding({{"Content-Encoding", ""}}));
@@ -328,6 +363,8 @@ int main() {
         CHECK(UnsafeMultipart(mp + "x,y", ""));
         CHECK(UnsafeMultipart("multipart/form-data", ""));
         CHECK(UnsafeMultipart(mp, ""));
+        CHECK(!UnsafeMultipart(mp + std::string(70, '-'), ""));   // RFC 2046: 1-70 characters
+        CHECK(UnsafeMultipart(mp + std::string(70, '-') + "x", ""));
         CHECK(UnsafeMultipart(mp + "\"a\\b\"", ""));
         CHECK(UnsafeMultipart(mp + "\"a@b\"", ""));                 // not a bchar
         CHECK(UnsafeMultipart("multipart/form-data; boundary*=utf-8''x", ""));

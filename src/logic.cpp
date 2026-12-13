@@ -341,7 +341,9 @@ bool IsFormUrlencoded(const std::string& contentType) {
 
 namespace {
 bool SafeCharset(const std::string& lower) {
-    return lower == "utf-8" || lower == "us-ascii" || lower == "iso-8859-1" || lower == "windows-1252";
+    // Aliases .NET's Encoding.GetEncoding also accepts; every name here is an ASCII superset.
+    return lower == "utf-8" || lower == "us-ascii" || lower == "iso-8859-1" || lower == "windows-1252" ||
+           lower == "utf8" || lower == "ascii" || lower == "latin1" || lower == "cp1252";
 }
 }  // namespace
 
@@ -382,6 +384,31 @@ bool UnsafeDevcapCharset(const Headers& headers) {
         unsafe |= !SafeCharset(Lower(Trim(h.second)));
     }
     return found > 1 || unsafe;
+}
+
+bool UnsafeBodyEncoding(std::string_view body) {
+    // UTF-16/32 byte-order marks and the prefixes XmlReader's DetectEncoding switches to UTF-16/UCS-4 on:
+    // a '<' next to a NUL is enough, no declaration needed. A bare 00 00 is not flagged (ICO, MP4...).
+    static const std::string_view kPrefixes[] = {
+        {"\xFF\xFE", 2},     {"\xFE\xFF", 2},     {"<\0", 2},             {"\0<", 2},
+        {"\0\0\xFE\xFF", 4}, {"\0\0\xFF\xFE", 4}, {"\0\0<\0", 4},         {"\0\0\0<", 4}};
+    for (std::string_view p : kPrefixes)
+        if (body.substr(0, p.size()) == p) return true;
+    // An XML declaration's encoding= switches XmlReader to that charset after the declaration.
+    if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);
+    if (body.substr(0, 5) != "<?xml") return false;
+    // A real declaration is short; no "?>" in the window (padded, cut short or malformed) is not judged safe.
+    size_t end = body.substr(0, 512).find("?>");
+    if (end == std::string_view::npos) return true;
+    std::string decl = Lower(std::string(body.substr(0, end)));
+    size_t i = decl.find("encoding");
+    if (i == std::string::npos) return false;
+    i = decl.find_first_not_of(" \t\r\n", i + 8);
+    if (i == std::string::npos || decl[i] != '=') return true;
+    i = decl.find_first_not_of(" \t\r\n", i + 1);
+    if (i == std::string::npos || (decl[i] != '"' && decl[i] != '\'')) return true;
+    size_t e = decl.find(decl[i], i + 1);
+    return e == std::string::npos || !SafeCharset(decl.substr(i + 1, e - i - 1));
 }
 
 bool UnsafeContentEncoding(const Headers& headers) {
@@ -544,6 +571,9 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body) {
     const Param* b = nullptr;
     for (const Param& p : ps)
         if (p.name == "boundary") b = &p;
+    // RFC 2046 caps a boundary at 70 characters; a longer one only makes the delimiter search below cost
+    // body size x boundary length.
+    if (b && b->value.size() > 70) return true;
     // ASP.NET searches the header for the text "boundary", quoted values included: the first one must be
     // the parameter Go reads. ASP.NET also trims the value, so it may not start or end with a space.
     if (!b || Lower(ct).find("boundary") != b->start || b->value.empty() || b->value.front() == ' ' ||

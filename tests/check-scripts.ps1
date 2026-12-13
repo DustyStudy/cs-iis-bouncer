@@ -80,7 +80,8 @@ if ($fns['ConvertTo-LogOnlyFalse']) {
         @("a: 1`r`nlog_only: true`r`nb: 2`r`n", "a: 1`r`nlog_only: false`r`nb: 2`r`n"),
         @("a: 1`r`n  LOG_ONLY : yes`r`n", "a: 1`r`nlog_only: false`r`n"),
         @("a: 1`r`n# log_only: true`r`n", "a: 1`r`n# log_only: true`r`nlog_only: false`r`n"),
-        @("a: 1`r`n`r`n", "a: 1`r`nlog_only: false`r`n"))
+        @("a: 1`r`n`r`n", "a: 1`r`nlog_only: false`r`n"),
+        @("api_key: k`rlog_only: true`r`n", "api_key: k`rlog_only: false`r`n"))  # a lone CR ends a line in ParseConfig
     foreach ($c in $cases) {
         $got = ConvertTo-LogOnlyFalse $c[0]
         if ($got -ceq $c[1]) { "ok   log_only $($c[0] -replace '\r\n', '\n')" } else { $fail++; "FAIL log_only $($c[0] -replace '\r\n', '\n') got: $($got -replace '\r\n', '\n')" }
@@ -119,6 +120,18 @@ if ($fns['Get-ConfigValue']) {
     $ok = $true
     try { Assert-ApiKey $got[-1] 'test' } catch { $ok = $false }
     if ($got.Count -eq 2 -and -not $ok) { 'ok   a trailing blank api_key line fails Assert-ApiKey' } else { $fail++; "FAIL trailing blank api_key accepted: $($got -join '|')" }
+    # ParseConfig strips one BOM: install.ps1 must strip exactly one too (an ordinal check, also on PS 5.1) and refuse a second.
+    $bomAst = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StatementAst] -and $x.Extent.Text -match '^(\$prevText = \[Text\.Encoding\]|if \(\$prevText\.Length)' }, $true))
+    $bomCases = @(
+        @{ Name = 'no-BOM'; Bom = @(); Want = 'k1' },
+        @{ Name = 'single-BOM'; Bom = @(0xEF, 0xBB, 0xBF); Want = 'k1' },
+        @{ Name = 'double-BOM'; Bom = @(0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF); Want = 'refused' }
+    )
+    foreach ($c in $bomCases) {
+        $prevConfig = [byte[]]($c.Bom + [Text.Encoding]::ASCII.GetBytes("api_key: k1`r`n"))
+        $got = try { foreach ($b in $bomAst) { . ([scriptblock]::Create($b.Extent.Text)) }; @(Get-ConfigValue $prevText 'api_key') -join '|' } catch { 'refused' }
+        if ($bomAst.Count -eq 3 -and $got -ceq $c.Want) { "ok   a $($c.Name) kept config gives '$($c.Want)'" } else { $fail++; "FAIL $($c.Name) config: got '$got' (want '$($c.Want)', $($bomAst.Count) statements)" }
+    }
 }
 if ($fns['Get-AppsecStatus']) {
     # A stand-in AppSec that answers 401 (key rejected) and hands back the request it got.
@@ -283,6 +296,11 @@ else { $fail++; 'FAIL install.ps1 must refuse a differing .bak before deleting i
 # A kept config's last api_key is checked like a new one.
 if ($iText -match 'Assert-ApiKey \$cfgKey\[-1\]' -and $iText -match 'if \(-not \$cfgKey\) \{ throw') { 'ok   install.ps1 checks a kept config''s api_key' }
 else { $fail++; 'FAIL install.ps1 must check the kept config''s last api_key' }
+# The rollback deletes a new config only once this run created it, and never a folder or link a user put there.
+$nl = $iText.IndexOf('New-LockedFile $ConfigPath')
+$ct = $iText.IndexOf('$configTouched = $true')
+if ($nl -ge 0 -and $ct -gt $nl -and $iText -notmatch 'Remove-Item -LiteralPath \$ConfigPath' -and $iText -match '\[IO\.File\]::Delete\(\$ConfigPath\)') { 'ok   install.ps1 rollback deletes only a config file it created' }
+else { $fail++; 'FAIL install.ps1: set $configTouched after New-LockedFile, delete the config with [IO.File]::Delete only' }
 # uninstall.ps1 deletes in the config folder only when it and its parent are real admin-owned folders.
 $tf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TrustedFolder' }, $true)
 $tr = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
