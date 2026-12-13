@@ -157,8 +157,34 @@ int main() {
     CHECK(NeedsCookedCheck("/a/./b", "/a/b"));
     CHECK(!NeedsCookedCheck("/a/b.aspx", "/a/b.aspx"));
     CHECK(!NeedsCookedCheck("/a%2Fb%41%c3%a9", "/a/bA\xC3\xA9"));
-    CHECK(!NeedsCookedCheck("/a\\b", "/a/b"));
+    CHECK(NeedsCookedCheck("/a\\b", "/a/b"));  // AppSec must also see the '/' form http.sys routes on
     CHECK(!NeedsCookedCheck("/%zz%4", "/%zz%4"));  // malformed escapes stay literal
+
+    // A '%' without two hex digits after it is escaped, so AppSec's URL parser accepts the URI.
+    CHECK(EscapeStrayPercent("/x%u002Eaxd") == "/x%25u002Eaxd");
+    CHECK(EscapeStrayPercent("/a%2Fb") == "/a%2Fb");
+    CHECK(EscapeStrayPercent("/a%") == "/a%25");
+    CHECK(EscapeStrayPercent("/a%4") == "/a%254");
+    CHECK(EscapeStrayPercent("/a?q=%zz&r=%41") == "/a?q=%25zz&r=%41");
+    r.uri = "/x%u002Eaxd?q=%u0027";
+    b = BuildAppsecHeaders(r, {}, "KEY");
+    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x%25u002Eaxd?q=%25u0027\r\n"));
+    // Cooked call: a well-formed path plus the raw query, which is escaped too.
+    r.uri = PercentEncodePath("/x.axd") + "?q=%u0027";
+    b = BuildAppsecHeaders(r, {}, "KEY");
+    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x.axd?q=%25u0027\r\n"));
+
+    // Bytes >= 0x80 go as %XX: WinHTTP fails on chars the ANSI code page cannot hold.
+    r.uri = "/\xE2\x82\xAC%";
+    r.host = "h\xFF";
+    r.user_agent = "q\x85q";
+    b = BuildAppsecHeaders(r, {{"Cookie", "a=\x80\xE2\x82\xAC"}, {"X-Any", "q\x85q"}}, "KEY");
+    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /%E2%82%AC%25\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Host: h%FF\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-User-Agent: q%85q\r\n"));
+    CHECK(HasLine(b, "Cookie: a=%80%E2%82%AC\r\n"));
+    CHECK(HasLine(b, "X-Any: q%85q\r\n"));
+    for (char ch : b) CHECK(static_cast<unsigned char>(ch) < 0x80);
 
     // Verdicts.
     CHECK(MapStatus(200) == Verdict::Allow);

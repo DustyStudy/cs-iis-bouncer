@@ -51,11 +51,23 @@ bool HasCtl(const std::string& s) {
     return false;
 }
 
-// Values go into an HTTP header block: drop control bytes.
-std::string NoCtl(const std::string& s) {
+// Values go into an HTTP header block: drop control bytes, and send bytes >= 0x80 as %XX so the
+// block is 7-bit ASCII (WinHTTP narrows it through the ANSI code page and fails the whole request
+// on a char that code page cannot hold, which a client could use to skip inspection).
+std::string HeaderValue(const std::string& s) {
+    static const char hex[] = "0123456789ABCDEF";
     std::string out;
-    for (char c : s)
-        if (!IsCtl(c)) out += c;
+    for (char c : s) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (IsCtl(c)) continue;
+        if (u >= 0x80) {
+            out += '%';
+            out += hex[u >> 4];
+            out += hex[u & 0x0F];
+        } else {
+            out += c;
+        }
+    }
     return out;
 }
 
@@ -140,11 +152,11 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     auto add = [&b](const char* name, const std::string& value) {
         b += name;
         b += ": ";
-        b += NoCtl(value);
+        b += HeaderValue(value);
         b += "\r\n";
     };
     add("X-Crowdsec-Appsec-Ip", r.ip);
-    add("X-Crowdsec-Appsec-Uri", r.uri);
+    add("X-Crowdsec-Appsec-Uri", EscapeStrayPercent(r.uri));
     add("X-Crowdsec-Appsec-Host", r.host);
     add("X-Crowdsec-Appsec-Verb", r.verb);
     add("X-Crowdsec-Appsec-Api-Key", apiKey);
@@ -165,9 +177,18 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         if (skipped) continue;
         // Never drop a header for its value: IIS and ASP.NET still use it (ASP.NET prefix-matches
         // Content-Type), so AppSec must see it too, minus the control bytes AppSec would reject.
-        b += h.first + ": " + NoCtl(h.second) + "\r\n";
+        b += h.first + ": " + HeaderValue(h.second) + "\r\n";
     }
     return b;
+}
+
+std::string EscapeStrayPercent(const std::string& uri) {
+    std::string out;
+    for (size_t i = 0; i < uri.size(); ++i) {
+        bool escape = uri[i] == '%' && (i + 2 >= uri.size() || HexVal(uri[i + 1]) < 0 || HexVal(uri[i + 2]) < 0);
+        out += escape ? std::string("%25") : std::string(1, uri[i]);
+    }
+    return out;
 }
 
 std::string PercentEncodePath(const std::string& utf8) {
@@ -196,7 +217,7 @@ bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8)
             d += static_cast<char>(HexVal(rawPath[i + 1]) * 16 + HexVal(rawPath[i + 2]));
             i += 2;
         } else {
-            d += c == '\\' ? '/' : c;
+            d += c;  // a backslash stays: http.sys reads it as '/', so it needs the cooked check
         }
     }
     return d != cookedUtf8;

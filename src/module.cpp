@@ -39,7 +39,7 @@ volatile LONG64 g_skipUntil = 0;
 volatile LONG64 g_lastTimeout = 0;
 const LONG64 kTimeoutQuietMs = 150000;  // longer than the default 120 s TIME_WAIT
 // Synchronous body reads in progress; each holds an IIS thread, so cap them process-wide and per
-// client IP (one client must not take every slot).
+// client (one client must not take every slot).
 const LONG kMaxBodyReads = 32;
 const int kMaxBodyReadsPerIp = 8;
 volatile LONG g_bodyReads = 0;
@@ -86,24 +86,27 @@ struct SrwExclusive {
     SrwExclusive& operator=(const SrwExclusive&) = delete;
 };
 
-// Holds a process-wide and a per-IP body-read slot while it lives; taken is false when either
-// limit is reached (ipFull says which).
+// Holds a process-wide and a per-client body-read slot while it lives; taken is false when either
+// limit is reached (ipFull says which). The process-wide count only includes requests that passed
+// the per-client check, so one client over its cap does not use up the shared slots.
 struct BodyReadSlot {
     std::string ip;
     bool taken = false;
     bool ipFull = false;
-    explicit BodyReadSlot(const std::string& clientIp) : ip(clientIp) {
+    bool counted = false;  // g_bodyReads was incremented
+    explicit BodyReadSlot(const std::string& clientKey) : ip(clientKey) {
         int n = 0;
         {
             SrwExclusive guard(&g_ipLock);
             n = ++g_ipBodyReads[ip];  // the only call that can throw; nothing is counted if it does
         }
-        LONG all = InterlockedIncrement(&g_bodyReads);
         ipFull = n > kMaxBodyReadsPerIp;
-        taken = !ipFull && all <= kMaxBodyReads;
+        if (ipFull) return;
+        counted = true;
+        taken = InterlockedIncrement(&g_bodyReads) <= kMaxBodyReads;
     }
     ~BodyReadSlot() {
-        InterlockedDecrement(&g_bodyReads);
+        if (counted) InterlockedDecrement(&g_bodyReads);
         SrwExclusive guard(&g_ipLock);
         auto it = g_ipBodyReads.find(ip);
         if (it != g_ipBodyReads.end() && --it->second <= 0) g_ipBodyReads.erase(it);
@@ -112,8 +115,9 @@ struct BodyReadSlot {
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
 };
 
-// Byte-for-byte widening: raw request bytes must reach AppSec unchanged, not re-encoded.
-// shortcut: WinHTTP narrows header chars back to one byte each; non-ASCII raw bytes untested.
+// Byte-for-byte widening. WinHTTP narrows header chars through the ANSI code page and fails the
+// request (ERROR_INVALID_PARAMETER) on a char it cannot hold, so BuildAppsecHeaders keeps the
+// header block 7-bit ASCII (bytes >= 0x80 as %XX); event-log text may still hold any byte.
 std::wstring Widen(const std::string& s) {
     std::wstring w(s.size(), L'\0');
     for (size_t i = 0; i < s.size(); ++i) w[i] = static_cast<unsigned char>(s[i]);
@@ -210,6 +214,18 @@ std::string FormatIp(const SOCKADDR* sa) {
     return buf;
 }
 
+// Per-client key for the body-read cap: the IPv4 address, or the /64 of an IPv6 one (one host
+// usually holds a whole /64 and could otherwise take every slot with a few addresses).
+std::string SlotKey(const SOCKADDR* sa) {
+    if (!sa || sa->sa_family != AF_INET6) return FormatIp(sa);
+    in6_addr a = reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(&a)) return FormatIp(sa);
+    memset(&a.u.Byte[8], 0, 8);
+    char buf[INET6_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET6, &a, buf, sizeof(buf));
+    return std::string(buf) + "/64";
+}
+
 // Request header names indexed by HTTP_HEADER_ID (http.h, HttpHeaderCacheControl..HttpHeaderUserAgent).
 const char* const kKnownHeaders[HttpHeaderRequestMaximum] = {
     "Cache-Control", "Connection", "Date", "Keep-Alive", "Pragma", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -295,9 +311,12 @@ bool EngineUnreachable(DWORD err) {
 
 // CallAppsec plus circuit-breaker bookkeeping: after 5 "cannot reach the engine" errors in a row,
 // AppSec is skipped for 10 s so a dead engine does not cost every request a connect attempt.
-unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen) {
+// *localReject is set when WinHTTP refused the request itself (ERROR_INVALID_PARAMETER): only the
+// client's bytes can cause that, so it must not become a passthrough failure.
+unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, bool* localReject) {
     DWORD err = 0;
     unsigned status = CallAppsec(headers, body, bodyLen, &err);
+    if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
     LONG64 now = static_cast<LONG64>(GetTickCount64());
     if (status == 0 && err == ERROR_WINHTTP_TIMEOUT) {
         InterlockedExchange64(&g_lastTimeout, now);
@@ -345,7 +364,7 @@ REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const cha
     return RQ_NOTIFICATION_FINISH_REQUEST;
 }
 
-// The bouncer itself failed (no memory, body read too slow, exception): apply appsec_failure_action,
+// The bouncer itself failed (no memory, exception): apply appsec_failure_action,
 // as for an AppSec failure, since passing would be a bypass a client could trigger. Never throws.
 REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, const std::string& detail) {
     bool block = g_cfg.failure_blocks && !g_cfg.log_only;
@@ -395,11 +414,12 @@ private:
         // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
         // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
         // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread (at most
-        // kMaxBodyReads of them, kMaxBodyReadsPerIp per client IP, for at most kBodyReadMs plus one
-        // ReadEntityBody call, which can block until IIS's entity-body timeout); go async in v0.2.
+        // kMaxBodyReads of them, kMaxBodyReadsPerIp per client, see SlotKey, for at most kBodyReadMs plus
+        // one ReadEntityBody call, which can block until IIS/http.sys entity-body timeout); go async in v0.2.
         void* body = nullptr;
         DWORD bodyLen = 0;
-        const char* bodyNote = "";
+        std::string bodyNote;
+        bool readTimedOut = false;
         std::string cl = Known(raw, HttpHeaderContentLength);
         unsigned long contentLength = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
         bool chunked = !Known(raw, HttpHeaderTransferEncoding).empty();
@@ -407,7 +427,7 @@ private:
         bool hasBody = contentLength > 0 || chunked || raw->EntityChunkCount > 0 ||
                        (raw->Flags & HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS) != 0;
         if (g_cfg.max_body_bytes && hasBody) {
-            BodyReadSlot slot(ri.ip);
+            BodyReadSlot slot(SlotKey(req->GetRemoteAddress()));
             if (!slot.taken) {
                 // Never let the request skip inspection: that would be a bypass anyone can trigger.
                 LONG dropped = 0;
@@ -433,7 +453,7 @@ private:
             ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
             while (bodyLen < cap) {
                 if (GetTickCount64() > deadline) {  // a trickled body must not hold a slot for ever
-                    readFailure = "body read took longer than 10 s";
+                    readTimedOut = true;  // inspect what arrived; see the 408 below
                     break;
                 }
                 if (bodyLen == size) {
@@ -455,6 +475,7 @@ private:
             }
             if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
                 bodyNote = " body=truncated-to-max_body_bytes";
+            if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
             if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
                 Log(EVENTLOG_ERROR_TYPE, kEvFailure, "InsertEntityBody failed; request body lost for uri=" + Cap(ri.uri));
             }
@@ -468,29 +489,34 @@ private:
         QueryPerformanceCounter(&t0);
         LONG64 now = static_cast<LONG64>(GetTickCount64());
         unsigned status = 0;
+        bool localReject = false;
         std::string cookedUri;
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen);
+            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen, &localReject);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
-            // sends the cooked path (plus the raw query); either call answering 403 blocks, and a
-            // failure of the second call is a failure like any other.
+            // sends the cooked path (plus the raw query), also when the first call failed (a client
+            // may have made it fail on purpose). A 403 from either call blocks; otherwise a failure
+            // of either call is a failure; otherwise the request is allowed.
             size_t q = ri.uri.find('?');
             std::string cooked = CookedPath(raw);
-            if (status == 200 && !cooked.empty() && csb::NeedsCookedCheck(ri.uri.substr(0, q), cooked)) {
+            if (status != 403 && !localReject && !cooked.empty() &&
+                csb::NeedsCookedCheck(ri.uri.substr(0, q), cooked)) {
                 csb::RequestInfo rc = ri;
                 rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
-                status = CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), body, bodyLen);
+                unsigned cookedStatus =
+                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), body, bodyLen, &localReject);
+                if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&freq);
         long long us = (t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
 
-        csb::Verdict v = csb::MapStatus(status);
-        if (v == csb::Verdict::Allow) return RQ_NOTIFICATION_CONTINUE;
+        csb::Verdict v = localReject ? csb::Verdict::Block : csb::MapStatus(status);
+        if (v == csb::Verdict::Allow) return Pass(ctx, readTimedOut);
 
         std::string detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
                              (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
@@ -502,13 +528,22 @@ private:
             LONG dropped = 0;
             if (ShouldLog(&g_verdictLog, now, 4000, 20, &dropped))
                 Log(EVENTLOG_WARNING_TYPE, block ? kEvBlocked : kEvDetected,
-                    std::string(block ? "blocked" : "detected (log_only, not blocked)") + detail + Suppressed(dropped));
+                    std::string(block ? "blocked" : "detected (log_only, not blocked)") +
+                        (localReject ? ": appsec request rejected locally (invalid header)" : "") + detail +
+                        Suppressed(dropped));
         } else {
             block = g_cfg.failure_blocks && !g_cfg.log_only;
             LogFailure(block, "appsec failure", detail);
         }
-        if (!block) return RQ_NOTIFICATION_CONTINUE;
+        if (!block) return Pass(ctx, readTimedOut);
         return SendStatus(ctx, 403, "Forbidden", "Forbidden\r\n");
+    }
+
+    // Lets an uninspected-or-allowed request go on, except that in enforce mode a client that did not
+    // send its body within the read deadline gets 408 (its body was only partly inspected).
+    static REQUEST_NOTIFICATION_STATUS Pass(IHttpContext* ctx, bool readTimedOut) {
+        if (readTimedOut && !g_cfg.log_only) return SendStatus(ctx, 408, "Request Timeout", "Request Timeout\r\n");
+        return RQ_NOTIFICATION_CONTINUE;
     }
 };
 

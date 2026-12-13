@@ -29,14 +29,19 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
+// The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
+
+// Escapes each '%' not followed by two hex digits as "%25" (e.g. "%u002E"): AppSec's Go URL parser
+// rejects such a URI, and that failure would let the request through uninspected.
+std::string EscapeStrayPercent(const std::string& uri);
 
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);
 
 // IIS routes on http.sys's cooked path (%XX and %uXXXX decoded, '\' -> '/', dot segments removed),
-// while AppSec gets the raw one. True when the raw path (before '?'), %XX-decoded with '\' read as
-// '/', differs from the cooked path: then path-anchored rules must also see the cooked form.
+// while AppSec gets the raw one. True when the raw path (before '?'), %XX-decoded only, differs
+// from the cooked path: then path-anchored rules must also see the cooked form.
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
 
 enum class Verdict { Allow, Block, Failure };

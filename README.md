@@ -30,7 +30,7 @@ means an attack flood cannot wrap the shared Application log. Read it with
 |---|---|
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
-| 1002 | AppSec failure or a bouncer failure (no memory, body read over 10 s, internal error), logged at most once a minute; or body inspection skipped because too many body reads were in progress |
+| 1002 | AppSec failure or a bouncer failure (no memory, internal error), logged at most once a minute; or body inspection skipped because too many body reads were in progress |
 | 1003 | config problem (module disabled, all requests pass) |
 | 1004 | module started, with the active settings |
 
@@ -38,7 +38,13 @@ Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-tri
 Host and URI are cut at 512 bytes (marked `...`). Events 1000 and 1001 are limited to bursts of
 20 and 5 a second sustained (20 per 4 s); the next logged one says how many were dropped
 (`suppressed_since_last_log=N`). When IIS's decoded path differs from the raw one (for example
-`%u002E`, `\`, `..`), AppSec is asked a second time with the decoded path, shown as `cooked_uri`.
+`%u002E`, `\`, `..`), AppSec is asked a second time with the decoded path, shown as `cooked_uri`,
+also when the first call failed. A 403 from either call blocks.
+
+Everything sent to AppSec in headers is 7-bit ASCII: a `%` in the URI that does not start a valid
+`%XX` escape is sent as `%25` (AppSec rejects such a URI otherwise), and bytes 0x80-0xFF in the
+URI, host, user agent and forwarded header values are sent as `%XX`. If WinHTTP still refuses to
+send a request's headers, the request is treated as a detection (event 1000/1001), not a failure.
 
 ## Install
 
@@ -114,13 +120,14 @@ the app pools recycle.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
 - The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
-  at once, and at most 8 from one client IP; past either limit, a request with a body gets 503
-  (with `log_only: true` it passes uninspected), and event 1002 is logged at most once a minute.
-  Many clients behind one proxy or NAT address share that per-IP limit.
-- Reading one body may take at most 10 s; after that the request gets `appsec_failure_action`
-  (event 1002). A single read call can still block until IIS's entity-body timeout, so a client
-  trickling a body holds a thread a little longer than 10 s (the real fix, async reads, is planned
-  for v0.2).
+  at once, and at most 8 from one client (an IPv4 address, or an IPv6 /64); past either limit, a
+  request with a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is
+  logged at most once a minute. Many clients behind one proxy or NAT address share that limit.
+- Reading one body may take at most 10 s. After that, the part that arrived is inspected as usual
+  (a 403 blocks; noted as `body=read-timeout-at-N-bytes`); if it passes, the client gets 408
+  Request Timeout (with `log_only: true` it continues). A single read call can still block until
+  the IIS/http.sys entity-body timeout (default 120 s), so a client trickling a body can hold a
+  slot and a thread that long (the real fix, async reads, is planned for v0.2).
 - Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
   buffer that grows up to `max_body_bytes` only as data arrives.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
@@ -137,6 +144,9 @@ the app pools recycle.
   `web.config` cannot `<remove>` it. An administrator can still remove or unlock it.
 - Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.
   On shared hosting, any site's code can read the key.
+- The event log is readable only by SYSTEM, Administrators and Event Log Readers (install.ps1 sets
+  its `CustomSD`), but every app pool (IIS_IUSRS) can write to it, so any site's code can add
+  fake events or fill it.
 - The client IP is the TCP peer. Behind a load balancer or CDN, every request carries the
   proxy's IP (no `X-Forwarded-For` support yet).
 - Only `ban` is enforced; `captcha` and `challenge` verdicts are answered with 403.
