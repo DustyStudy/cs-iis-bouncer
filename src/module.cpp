@@ -138,12 +138,22 @@ void Log(WORD type, DWORD id, std::string msg) {
     ReportEventW(g_eventSource, type, 0, id, nullptr, 1, 0, strings, nullptr);
 }
 
-bool ReadConfigFile(std::string* out) {
+// False with *err set on failure. Read sharing only: while a writer (install.ps1, an editor) holds the file
+// the open fails with ERROR_SHARING_VIOLATION (Init retries) instead of reading a half-written config.
+bool ReadConfigFile(std::string* out, DWORD* err) {
+    *err = ERROR_SUCCESS;
     wchar_t path[MAX_PATH];
-    if (!ExpandEnvironmentStringsW(kConfigPath, path, MAX_PATH)) return false;
+    if (!ExpandEnvironmentStringsW(kConfigPath, path, MAX_PATH)) {
+        *err = GetLastError();
+        return false;
+    }
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    if (f == INVALID_HANDLE_VALUE) {
+        *err = GetLastError();
+        return false;
+    }
     LARGE_INTEGER size;
+    SetLastError(ERROR_INVALID_DATA);  // what a too-large file or a short read reports
     bool ok = GetFileSizeEx(f, &size) && size.QuadPart < 1024 * 1024;
     if (ok) {
         out->resize(static_cast<size_t>(size.QuadPart));
@@ -151,6 +161,7 @@ bool ReadConfigFile(std::string* out) {
         ok = out->empty() || (ReadFile(f, &(*out)[0], static_cast<DWORD>(out->size()), &read, nullptr) &&
                               read == out->size());
     }
+    if (!ok) *err = GetLastError();
     CloseHandle(f);
     return ok;
 }
@@ -158,8 +169,22 @@ bool ReadConfigFile(std::string* out) {
 void Init() {
     g_eventSource = RegisterEventSourceW(nullptr, kEventSource);
     std::string text;
-    if (!ReadConfigFile(&text)) {
-        Log(EVENTLOG_ERROR_TYPE, kEvConfig, "cannot read config file; bouncer disabled, all requests pass");
+    DWORD err;
+    bool read = ReadConfigFile(&text, &err);
+    // A writer (install.ps1, an editor) may hold the file for a moment: wait up to 2 s for it.
+    for (int i = 0; !read && (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) && i < 20; ++i) {
+        Sleep(100);
+        read = ReadConfigFile(&text, &err);
+    }
+    if (!read) {
+        // Only a missing file means "not configured". A file that is there but cannot be read (held open
+        // without sharing, access denied) is an init failure, logged per request (event 1002); its policy
+        // is unknown, so the default failure action (passthrough) applies.
+        g_initFailed = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+        Log(EVENTLOG_ERROR_TYPE, kEvConfig,
+            "cannot read config file (error " + std::to_string(err) + "); " +
+                (g_initFailed ? "bouncer init failed, default appsec_failure_action (passthrough) applies"
+                              : "bouncer disabled, all requests pass"));
         return;
     }
     std::vector<std::string> errors;
@@ -569,7 +594,9 @@ private:
         bool badMultipart =
             hasBody && csb::UnsafeMultipart(ct, bodyLen ? std::string_view(static_cast<const char*>(body), bodyLen)
                                                         : std::string_view());
-        bool localReject = badCharset || badMultipart;
+        // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
+        bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
+        bool localReject = badCharset || badMultipart || badEncoding;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated (the application keeps the original bytes).
         const void* inspect = body;
@@ -624,6 +651,8 @@ private:
                                       " content_type=" + Cap(ct)
                          : badMultipart ? ": multipart Content-Type or part header that AppSec and ASP.NET may read"
                                           " differently content_type=" + Cap(ct)
+                         : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
+                                             Cap(Known(raw, HttpHeaderContentEncoding))
                          : localReject ? std::string(": appsec request rejected locally (invalid header)")
                                        : std::string()) +
                         detail +

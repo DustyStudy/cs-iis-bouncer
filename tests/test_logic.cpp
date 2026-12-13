@@ -288,6 +288,17 @@ int main() {
     CHECK(UnsafeDevcapCharset({{"X-UP-DEVCAP-POST-CHARSET", ""}}));
     CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "utf-8"}, {"x-up-devcap-post-charset", "utf-8"}}));
 
+    // Content-Encoding: AppSec would read the compressed bytes; only identity (or nothing) is safe.
+    CHECK(!UnsafeContentEncoding({{"Content-Type", "text/plain"}}));
+    CHECK(!UnsafeContentEncoding({{"Content-Encoding", ""}}));
+    CHECK(!UnsafeContentEncoding({{"Content-Encoding", " Identity "}}));
+    CHECK(!UnsafeContentEncoding({{"content-encoding", "identity, identity"}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "gzip"}}));
+    CHECK(UnsafeContentEncoding({{"CONTENT-ENCODING", " BR "}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity, deflate"}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity"}, {"Content-Encoding", "gzip"}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity\v"}}));
+
     // Config: quoted values keep YAML's escaped quotes.
     {
         std::vector<std::string> qe;
@@ -345,6 +356,11 @@ int main() {
         std::string many;
         for (int i = 0; i < 20000; ++i) many += "--b1\na: --b1\n\n";  // each block read once: linear
         CHECK(!UnsafeMultipart(mp + "b1", many));
+        // Thousands of parameters on one line: refused (and linear) rather than a quadratic duplicate check.
+        std::string params = "Content-Disposition: form-data; name=\"a\"";
+        for (int i = 0; i < 5000; ++i) params += "; p" + std::to_string(i) + "=x";
+        CHECK(UnsafeMultipart(mp + "b1", part(params)));
+        CHECK(UnsafeMultipart(mp + "b1; " + params.substr(32), ""));
         // ASP.NET finds name/filename by text search inside quoted values; Go parses the parameters.
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\"; x=\"a filename b\"; "
                                               "filename=\"f.txt\"")));

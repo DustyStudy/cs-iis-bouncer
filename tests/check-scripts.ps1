@@ -14,7 +14,8 @@
 #     32-bit host; uninstall.ps1 keeps the DLLs while the module is still registered.
 #  6. install.ps1 tests the key against a stand-in AppSec (401), rolls back in finally (Ctrl+C), refuses non-AMD64
 #     Windows, a differing .bak and a kept config without a usable api_key; uninstall.ps1 deletes in the config
-#     folder only when it and its parent are real admin-owned folders.
+#     folder only when it and its parent are real admin-owned folders, and with -RemoveConfig keeps the config
+#     while the module is registered and deletes it only if it is a regular file.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -298,9 +299,29 @@ else {
     cmd /c "rmdir `"$j`"" | Out-Null
     Remove-Item -LiteralPath $tmp
 }
-if ($uText -match '\$regs = @\(if \(\$cfgDirOk\) \{ Get-ChildItem' -and $uText -match '(?m)^    if \(\$cfgDirOk\) \{[^\r\n]*\r?\n[^\r\n]*Remove-Item -LiteralPath \$ConfigPath') {
+if ($uText -match '\$regs = @\(if \(\$cfgDirOk\) \{ Get-ChildItem' -and $uText -match '(?m)^    if \(\$cfgDirOk\) \{[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,2}[^\r\n]*Get-Item -LiteralPath \$ConfigPath') {
     'ok   uninstall.ps1 deletes in the config folder only after Test-TrustedFolder'
 } else { $fail++; 'FAIL uninstall.ps1 must guard the .reg and config deletes with $cfgDirOk' }
+# -RemoveConfig keeps the config while the module is registered (a user could plant one), and deletes only a regular file
+# (Remove-Item on a user-made folder there ends a non-interactive run before the bouncer delete).
+$rc = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$RemoveConfig -and $registered' }, $true)
+if (-not $rc) { $fail++; 'FAIL uninstall.ps1: the -RemoveConfig block must start with if ($RemoveConfig -and $registered)' }
+else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "rc-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $tmp | Out-Null
+    $got = foreach ($case in 'registered', 'dir', 'file') {
+        $ConfigPath = Join-Path $tmp "$case.yaml"; $Cscli = Join-Path $tmp 'none.exe'; $RemoveConfig = $true; $cfgDirOk = $true
+        $registered = $case -eq 'registered'; $left = @()
+        if ($case -eq 'dir') { New-Item -ItemType Directory $ConfigPath | Out-Null; Set-Content (Join-Path $ConfigPath 'x') 'x' }
+        else { Set-Content $ConfigPath 'api_key: x' }
+        try { $l = & { $ErrorActionPreference = 'Stop'; . ([scriptblock]::Create($rc.Extent.Text)) 6>$null; $left }; $r = 'ran' } catch { $l = @(); $r = "threw: $_" }
+        $why = if ($l -match 'still registered') { 'kept' } elseif ($l -match 'not a regular file') { 'notfile' } else { 'none' }
+        "$case=$r,$(Test-Path -LiteralPath $ConfigPath),$why"
+    }
+    if (($got -join ';') -eq 'registered=ran,True,kept;dir=ran,True,notfile;file=ran,False,none') { 'ok   uninstall.ps1 -RemoveConfig keeps a registered module''s config and deletes only a regular file' }
+    else { $fail++; "FAIL uninstall.ps1 -RemoveConfig (case=ran/threw,config still there): $($got -join ';')" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+}
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

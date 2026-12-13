@@ -31,8 +31,10 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
   WinHTTP failure) and when a request body cannot be read completely (the URI, headers and the
   part that arrived are still inspected first, and a ban from AppSec blocks). A missing or unreadable
-  config file, or a missing `api_key`, disables the module: every request passes uninspected,
-  and only an error event (1003) at app-pool start tells you.
+  config file, or a missing `api_key`, means no policy: every request passes uninspected, and
+  an error event (1003, with the error code) at app-pool start tells you (an unreadable one also
+  logs event 1002 at most once a minute). Any app pool can read the config, so any site's code can
+  hold it open without sharing and make app pools that start meanwhile pass everything.
 - A request whose body cannot be put back after inspection gets 500, also in `log_only` mode.
 - **It starts in `log_only: true`**: nothing is blocked until you turn that off.
 - When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read,

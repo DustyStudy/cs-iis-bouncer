@@ -33,7 +33,7 @@ means an attack flood cannot wrap the shared Application log. Read it with
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
 | 1002 | AppSec failure or a bouncer failure (no memory, internal error), logged at most once a minute; or body inspection skipped because too many body reads were in progress |
-| 1003 | config problem (module disabled, all requests pass) |
+| 1003 | config problem (module disabled or init failed, with the Windows error code) |
 | 1004 | module started, with the active settings |
 
 Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
@@ -65,6 +65,13 @@ ASCII, is treated as a detection without asking AppSec. So is any request, body 
 `x-up-devcap-post-charset` header names a charset outside that list or is sent twice (ASP.NET
 prefers that header for `UP...` user agents). ASP.NET would decode the body and the query string
 with that charset, which AppSec cannot read. The event says `charset AppSec cannot read`.
+A request with a body and a `Content-Encoding` other than `identity` (`gzip`, `br`, `deflate`...)
+is a detection too: AppSec would see only compressed bytes, while ASP.NET Core's request
+decompression (`UseRequestDecompression`) hands the application the inflated body. The event says
+`Content-Encoding AppSec cannot read`. This applies to every site, whatever the app: once
+`log_only` is off, every compressed request body is blocked, including clients that gzip uploads
+on purpose (OTLP and telemetry exporters, some SDKs, bulk-indexing clients). Run with `log_only`
+first to see who sends them, and remove the module from sites that must accept them.
 
 ## Install
 
@@ -202,8 +209,11 @@ the app pools recycle.
 - If the module cannot start its AppSec client (`appsec_url` is not a valid URL, WinHTTP fails,
   or an internal error during start-up), every request gets `appsec_failure_action` (503 with
   `ban` and `log_only: false`), and event 1002 is logged at most once a minute. If the config file
-  cannot be read or has no `api_key`, there is no policy to apply: the module is **disabled and
+  does not exist or has no `api_key`, there is no policy to apply: the module is **disabled and
   every request passes uninspected**; only event 1003 at app-pool start says so. Watch for it.
+  If the file exists but cannot be read (still locked after a 2 s retry, access denied), its policy
+  is unknown too: the default `passthrough` applies to every request, logged as event 1003 (with
+  the error code) and event 1002 at most once a minute.
 - AppSec redirects are never followed, and WinHTTP's automatic cookie handling is off (no
   cookies are stored from AppSec or added to calls). The client's own `Cookie` header is still
   forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
@@ -214,7 +224,10 @@ the app pools recycle.
 - The module entry is locked (`lockItem`) in `applicationHost.config`, so a site's
   `web.config` cannot `<remove>` it. An administrator can still remove or unlock it.
 - Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.
-  On shared hosting, any site's code can read the key.
+  On shared hosting, any site's code can read the key, and can also hold the file open without
+  sharing: every app pool that starts meanwhile cannot read it and passes requests uninspected
+  (event 1003 with error 32, then event 1002). Do not rely on the module to protect co-hosted sites
+  from each other's code.
 - The event log is readable only by SYSTEM, Administrators and Event Log Readers (install.ps1 sets
   its `CustomSD`), but every app pool (IIS_IUSRS) can write to it, so any site's code can add
   fake events or fill it.

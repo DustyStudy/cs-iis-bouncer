@@ -384,6 +384,21 @@ bool UnsafeDevcapCharset(const Headers& headers) {
     return found > 1 || unsafe;
 }
 
+bool UnsafeContentEncoding(const Headers& headers) {
+    for (const auto& h : headers) {
+        if (Lower(h.first) != "content-encoding") continue;
+        std::string v = Lower(h.second);
+        for (size_t b = 0; b <= v.size();) {
+            size_t e = v.find(',', b);
+            if (e == std::string::npos) e = v.size();
+            std::string t = Trim(v.substr(b, e - b));
+            if (!t.empty() && t != "identity") return true;
+            b = e + 1;
+        }
+    }
+    return false;
+}
+
 namespace {
 bool IsTokenChar(char c) {
     bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -423,6 +438,8 @@ bool ParseParams(const std::string& s, size_t i, std::vector<Param>* out, bool f
         p.start = i;
         p.name = Lower(s.substr(i, e - i));
         if (p.name.find('*') != std::string::npos) return false;
+        // Real headers carry 1-3 parameters; a cap keeps the duplicate check below from going quadratic.
+        if (out->size() >= 16) return false;
         for (const Param& q : *out)
             if (q.name == p.name) return false;
         i = SkipWs(s, e);

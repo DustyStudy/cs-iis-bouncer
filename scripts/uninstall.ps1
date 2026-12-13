@@ -4,6 +4,8 @@
   Removes the CrowdSec AppSec bouncer module from IIS (run elevated).
 .PARAMETER RemoveConfig
   Also delete the config file (it holds the API key) and the bouncer from CrowdSec.
+  Both are kept (exit 1) while the module is still registered in IIS or its registration
+  cannot be checked; to revoke the key anyway, run cscli bouncers delete crowdsec-iis-bouncer.
 #>
 param([switch]$RemoveConfig)
 $ErrorActionPreference = 'Stop'
@@ -116,11 +118,20 @@ try {
     }
 }
 
-if ($RemoveConfig) {
+# While the module is registered its w3wp still loads the config: with the file gone, a user who can create files in
+# an inherited-ACL bouncers folder could plant one (its own appsec_url), and a deleted API key would pass everything.
+if ($RemoveConfig -and $registered) {
+    $left += "config $ConfigPath and CrowdSec bouncer crowdsec-iis-bouncer (kept: the module is still registered in IIS)"
+} elseif ($RemoveConfig) {
     if ($cfgDirOk) {  # otherwise listed in $left above
-        if (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force -ErrorAction Continue }
-        if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
-        else { Write-Host "Removed $ConfigPath" }
+        # Only a regular file: Remove-Item on a user-made folder there prompts (or, non-interactive, throws and ends the script).
+        $i = Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
+        if ($i -and ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint))) { $left += "$ConfigPath is not a regular file: not deleted" }
+        else {
+            if ($i) { try { [IO.File]::Delete($ConfigPath) } catch { Write-Verbose "delete $ConfigPath failed: $_" } }
+            if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
+            else { Write-Host "Removed $ConfigPath" }
+        }
     }
     if (Test-Path $Cscli) {
         # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
