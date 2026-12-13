@@ -160,19 +160,41 @@ int main() {
     CHECK(NeedsCookedCheck("/a\\b", "/a/b"));  // AppSec must also see the '/' form http.sys routes on
     CHECK(!NeedsCookedCheck("/%zz%4", "/%zz%4"));  // malformed escapes stay literal
 
-    // A '%' without two hex digits after it is escaped, so AppSec's URL parser accepts the URI.
-    CHECK(EscapeStrayPercent("/x%u002Eaxd") == "/x%25u002Eaxd");
+    // A '%' without two hex digits after it is escaped, so AppSec's URL parser accepts the URI;
+    // %uXXXX becomes the UTF-8 bytes ASP.NET decodes it to; '#' is escaped.
+    CHECK(EscapeStrayPercent("/x%u002Eaxd") == "/x%2Eaxd");
     CHECK(EscapeStrayPercent("/a%2Fb") == "/a%2Fb");
     CHECK(EscapeStrayPercent("/a%") == "/a%25");
     CHECK(EscapeStrayPercent("/a%4") == "/a%254");
     CHECK(EscapeStrayPercent("/a?q=%zz&r=%41") == "/a?q=%25zz&r=%41");
+    CHECK(EscapeStrayPercent("?id=%u0027") == "?id=%27");
+    CHECK(EscapeStrayPercent("%u20AC") == "%E2%82%AC");
+    CHECK(EscapeStrayPercent("%u00e9") == "%C3%A9");
+    CHECK(EscapeStrayPercent("%uD83D%uDE00") == "%F0%9F%98%80");
+    CHECK(EscapeStrayPercent("%uD800") == "%25uD800");
+    CHECK(EscapeStrayPercent("%uD800%u0041") == "%25uD800%41");
+    CHECK(EscapeStrayPercent("%uDC00") == "%25uDC00");
+    CHECK(EscapeStrayPercent("%u00") == "%25u00");
+    CHECK(EscapeStrayPercent("%U0027") == "%25U0027");  // ASP.NET decodes lowercase %u only
+    CHECK(EscapeStrayPercent("/a?q=1#x=' or 1=1") == "/a?q=1%23x=' or 1=1");
     r.uri = "/x%u002Eaxd?q=%u0027";
     b = BuildAppsecHeaders(r, {}, "KEY");
-    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x%25u002Eaxd?q=%25u0027\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x%2Eaxd?q=%27\r\n"));
     // Cooked call: a well-formed path plus the raw query, which is escaped too.
     r.uri = PercentEncodePath("/x.axd") + "?q=%u0027";
     b = BuildAppsecHeaders(r, {}, "KEY");
-    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x.axd?q=%25u0027\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x.axd?q=%27\r\n"));
+
+    // Leading slashes collapse to one: Go reads "//host/..." as authority form.
+    r.uri = "//a:b/?q";
+    CHECK(Has(BuildAppsecHeaders(r, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /a:b/?q\r\n"));
+    r.uri = "///x";
+    CHECK(Has(BuildAppsecHeaders(r, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /x\r\n"));
+    r.uri = "//";
+    CHECK(Has(BuildAppsecHeaders(r, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /\r\n"));
+    r.uri = PercentEncodePath("//admin/x.aspx");  // cooked form of "/\admin/x.aspx"
+    CHECK(Has(BuildAppsecHeaders(r, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /admin/x.aspx\r\n"));
+    CHECK(NeedsCookedCheck("//admin/x.aspx", "/admin/x.aspx"));  // raw path itself is not collapsed
 
     // Bytes >= 0x80 go as %XX: WinHTTP fails on chars the ANSI code page cannot hold.
     r.uri = "/\xE2\x82\xAC%";

@@ -156,7 +156,12 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         b += "\r\n";
     };
     add("X-Crowdsec-Appsec-Ip", r.ip);
-    add("X-Crowdsec-Appsec-Uri", EscapeStrayPercent(r.uri));
+    // Go's url.Parse reads a target starting with "//" as authority form: collapse leading slashes.
+    std::string uri = r.uri;
+    size_t slashes = uri.find_first_not_of('/');
+    if (slashes == std::string::npos) slashes = uri.size();
+    if (slashes > 1) uri.erase(0, slashes - 1);
+    add("X-Crowdsec-Appsec-Uri", EscapeStrayPercent(uri));
     add("X-Crowdsec-Appsec-Host", r.host);
     add("X-Crowdsec-Appsec-Verb", r.verb);
     add("X-Crowdsec-Appsec-Api-Key", apiKey);
@@ -182,11 +187,81 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     return b;
 }
 
+namespace {
+
+// Value of the 4 hex digits at s[i], or -1.
+long Hex4(const std::string& s, size_t i) {
+    if (i + 4 > s.size()) return -1;
+    long v = 0;
+    for (size_t k = i; k < i + 4; ++k) {
+        int d = HexVal(s[k]);
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+// Appends the UTF-8 bytes of code point cp, each as %XX.
+void AppendPctUtf8(std::string* out, unsigned long cp) {
+    static const char hex[] = "0123456789ABCDEF";
+    unsigned char b[4] = {};
+    size_t n = 0;
+    if (cp < 0x80) {
+        b[n++] = static_cast<unsigned char>(cp);
+    } else if (cp < 0x800) {
+        b[n++] = static_cast<unsigned char>(0xC0 | (cp >> 6));
+        b[n++] = static_cast<unsigned char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        b[n++] = static_cast<unsigned char>(0xE0 | (cp >> 12));
+        b[n++] = static_cast<unsigned char>(0x80 | ((cp >> 6) & 0x3F));
+        b[n++] = static_cast<unsigned char>(0x80 | (cp & 0x3F));
+    } else {
+        b[n++] = static_cast<unsigned char>(0xF0 | (cp >> 18));
+        b[n++] = static_cast<unsigned char>(0x80 | ((cp >> 12) & 0x3F));
+        b[n++] = static_cast<unsigned char>(0x80 | ((cp >> 6) & 0x3F));
+        b[n++] = static_cast<unsigned char>(0x80 | (cp & 0x3F));
+    }
+    for (size_t k = 0; k < n; ++k) {
+        *out += '%';
+        *out += hex[b[k] >> 4];
+        *out += hex[b[k] & 0x0F];
+    }
+}
+
+}  // namespace
+
 std::string EscapeStrayPercent(const std::string& uri) {
     std::string out;
     for (size_t i = 0; i < uri.size(); ++i) {
-        bool escape = uri[i] == '%' && (i + 2 >= uri.size() || HexVal(uri[i + 1]) < 0 || HexVal(uri[i + 2]) < 0);
-        out += escape ? std::string("%25") : std::string(1, uri[i]);
+        char c = uri[i];
+        if (c == '#') {  // Go would put the rest in Fragment, which AppSec does not inspect
+            out += "%23";
+            continue;
+        }
+        if (c != '%' || (i + 2 < uri.size() && HexVal(uri[i + 1]) >= 0 && HexVal(uri[i + 2]) >= 0)) {
+            out += c;
+            continue;
+        }
+        // ASP.NET's UrlDecode reads %uXXXX (lowercase u) as a UTF-16 unit: send its UTF-8 bytes.
+        long cp = (i + 1 < uri.size() && uri[i + 1] == 'u') ? Hex4(uri, i + 2) : -1;
+        size_t used = 6;
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            long lo = (i + 7 < uri.size() && uri[i + 6] == '%' && uri[i + 7] == 'u') ? Hex4(uri, i + 8) : -1;
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                used = 12;
+            } else {
+                cp = -1;
+            }
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            cp = -1;  // lone low surrogate
+        }
+        if (cp < 0) {
+            out += "%25";
+            continue;
+        }
+        AppendPctUtf8(&out, static_cast<unsigned long>(cp));
+        i += used - 1;
     }
     return out;
 }

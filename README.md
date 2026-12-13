@@ -41,10 +41,15 @@ Host and URI are cut at 512 bytes (marked `...`). Events 1000 and 1001 are limit
 `%u002E`, `\`, `..`), AppSec is asked a second time with the decoded path, shown as `cooked_uri`,
 also when the first call failed. A 403 from either call blocks.
 
-Everything sent to AppSec in headers is 7-bit ASCII: a `%` in the URI that does not start a valid
-`%XX` escape is sent as `%25` (AppSec rejects such a URI otherwise), and bytes 0x80-0xFF in the
-URI, host, user agent and forwarded header values are sent as `%XX`. If WinHTTP still refuses to
-send a request's headers, the request is treated as a detection (event 1000/1001), not a failure.
+The URI is adjusted so that AppSec's Go URL parser reads it the way IIS and ASP.NET do:
+leading slashes are collapsed to one (`//admin/x` would otherwise parse as host `admin`),
+`%uXXXX` (lowercase `u`, as ASP.NET decodes it) is sent as the `%XX`-encoded UTF-8 bytes of that
+character (a lone or broken surrogate falls back to `%25uXXXX`), any other `%` that does not start
+a valid `%XX` escape is sent as `%25` (AppSec rejects such a URI otherwise), and `#` is sent as
+`%23` (Go would put the rest in the fragment, which is not inspected). Everything sent to AppSec in
+headers is 7-bit ASCII: bytes 0x80-0xFF in the URI, host, user agent and forwarded header values
+are sent as `%XX`. If WinHTTP still refuses to send a request's headers, the request is treated as
+a detection (event 1000/1001), not a failure.
 
 ## Install
 
@@ -125,7 +130,8 @@ the app pools recycle.
   logged at most once a minute. Many clients behind one proxy or NAT address share that limit.
 - Reading one body may take at most 10 s. After that, the part that arrived is inspected as usual
   (a 403 blocks; noted as `body=read-timeout-at-N-bytes`); if it passes, the client gets 408
-  Request Timeout (with `log_only: true` it continues). A single read call can still block until
+  Request Timeout (with `log_only: true` it continues); either way event 1002 is logged, at most
+  once a minute. A single read call can still block until
   the IIS/http.sys entity-body timeout (default 120 s), so a client trickling a body can hold a
   slot and a thread that long (the real fix, async reads, is planned for v0.2).
 - Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB

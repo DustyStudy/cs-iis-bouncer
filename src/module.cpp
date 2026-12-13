@@ -59,6 +59,7 @@ struct LogLimit {
 };
 LogLimit g_verdictLog;  // events 1000/1001
 LogLimit g_busyLog;     // too many concurrent body reads
+LogLimit g_slowBodyLog; // body read deadline reached and the request not blocked
 
 bool ShouldLog(LogLimit* l, LONG64 now, LONG64 windowMs, LONG limit, LONG* suppressed) {
     *suppressed = 0;
@@ -516,7 +517,7 @@ private:
         long long us = (t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
 
         csb::Verdict v = localReject ? csb::Verdict::Block : csb::MapStatus(status);
-        if (v == csb::Verdict::Allow) return Pass(ctx, readTimedOut);
+        if (v == csb::Verdict::Allow) return Pass(ctx, readTimedOut, ri, bodyNote);
 
         std::string detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
                              (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
@@ -535,15 +536,24 @@ private:
             block = g_cfg.failure_blocks && !g_cfg.log_only;
             LogFailure(block, "appsec failure", detail);
         }
-        if (!block) return Pass(ctx, readTimedOut);
+        if (!block) return Pass(ctx, readTimedOut, ri, bodyNote);
         return SendStatus(ctx, 403, "Forbidden", "Forbidden\r\n");
     }
 
     // Lets an uninspected-or-allowed request go on, except that in enforce mode a client that did not
-    // send its body within the read deadline gets 408 (its body was only partly inspected).
-    static REQUEST_NOTIFICATION_STATUS Pass(IHttpContext* ctx, bool readTimedOut) {
-        if (readTimedOut && !g_cfg.log_only) return SendStatus(ctx, 408, "Request Timeout", "Request Timeout\r\n");
-        return RQ_NOTIFICATION_CONTINUE;
+    // send its body within the read deadline gets 408 (its body was only partly inspected). A timed-out
+    // read is logged either way (event 1002, at most once a minute).
+    static REQUEST_NOTIFICATION_STATUS Pass(IHttpContext* ctx, bool readTimedOut, const csb::RequestInfo& ri,
+                                            const std::string& bodyNote) {
+        if (!readTimedOut) return RQ_NOTIFICATION_CONTINUE;
+        LONG dropped = 0;
+        if (ShouldLog(&g_slowBodyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
+            Log(EVENTLOG_WARNING_TYPE, kEvFailure,
+                std::string("body read timed out; partial body inspected; request ") +
+                    (g_cfg.log_only ? "passed (log_only)" : "answered 408") + " ip=" + ri.ip +
+                    " uri=" + Cap(ri.uri) + bodyNote + Suppressed(dropped));
+        if (g_cfg.log_only) return RQ_NOTIFICATION_CONTINUE;
+        return SendStatus(ctx, 408, "Request Timeout", "Request Timeout\r\n");
     }
 };
 

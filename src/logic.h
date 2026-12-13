@@ -32,8 +32,10 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 // The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
 
-// Escapes each '%' not followed by two hex digits as "%25" (e.g. "%u002E"): AppSec's Go URL parser
-// rejects such a URI, and that failure would let the request through uninspected.
+// Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
+// (that failure would let the request through uninspected) and hides anything after '#':
+// "%uXXXX" (a UTF-16 unit or surrogate pair, as ASP.NET decodes it) becomes the %XX-encoded UTF-8
+// bytes, any other stray '%' becomes "%25", and '#' becomes "%23".
 std::string EscapeStrayPercent(const std::string& uri);
 
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.

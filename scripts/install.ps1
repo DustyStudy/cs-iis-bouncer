@@ -92,6 +92,8 @@ function Set-LockedAcl([string]$Path, [switch]$Directory) {
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
 # Again: a user may have created the folder since the first check. Ours is owned by Administrators.
 Assert-TrustedOwner $ConfigDir 'folder'
+# Links are checked right before each Set-LockedAcl: Set-Acl follows a link swapped in after an earlier check.
+Assert-NoLink $ConfigDir
 Set-LockedAcl $ConfigDir -Directory
 Assert-NoLink $ConfigDir, $ConfigPath
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
@@ -122,6 +124,7 @@ max_body_bytes: 65536
     Assert-TrustedOwner $ConfigPath 'config'
 }
 # Always (re)apply owner and ACL before the key is written, also on a pre-existing file.
+Assert-NoLink $ConfigDir, $ConfigPath
 Set-LockedAcl $ConfigPath
 Assert-NoLink $ConfigDir, $ConfigPath
 if ($text) {
