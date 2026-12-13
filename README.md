@@ -112,8 +112,10 @@ CrowdSec bouncer entry).
 ## Configuration
 
 `C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines.
-The file holds the API key: install.ps1 gives the folder and the file owner Administrators and
-an ACL with only SYSTEM, Administrators (full) and IIS_IUSRS (read). It refuses to run if the
+The file holds the API key: install.ps1 gives the file owner Administrators and an ACL with only
+SYSTEM, Administrators (full) and IIS_IUSRS (read). The `bouncers` folder gets the same only when
+install.ps1 creates it; a folder that already exists (usually created by CrowdSec) keeps its own
+ACL, and so do the `eventlog-backup-*.reg` files written there. It refuses to run if the
 folder or file is a link (checked again after locking the folder and before writing), if the file
 has more than one hard link, or if `C:\ProgramData\CrowdSec`, the `bouncers` folder or an existing
 config is owned by anyone other than Administrators, SYSTEM or TrustedInstaller. Changes apply when

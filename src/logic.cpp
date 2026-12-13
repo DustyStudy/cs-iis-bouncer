@@ -94,6 +94,9 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
     Config c;
     std::string text = textIn;
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    // A lone CR ends a line too, as in install.ps1's ReadAllLines; otherwise the two would disagree.
+    for (size_t i = 0; i < text.size(); ++i)
+        if (text[i] == '\r' && (i + 1 == text.size() || text[i + 1] != '\n')) text[i] = '\n';
     std::istringstream in(text);
     std::string line;
     int n = 0;
@@ -354,6 +357,7 @@ bool UnsafeBodyCharset(const std::string& contentType) {
     for (size_t at = l.find("charset"); at != std::string::npos; at = l.find("charset", at + 1)) {
         size_t i = l.find_first_not_of(" \t", at + 7);
         if (i == std::string::npos || l[i] != '=') continue;
+        if (++found > 1) return true;  // decided; copying the rest again for each repeat is quadratic
         i = l.find_first_not_of(" \t", i + 1);
         std::string v;
         if (i != std::string::npos && l[i] == '"') {
@@ -362,10 +366,9 @@ bool UnsafeBodyCharset(const std::string& contentType) {
         } else if (i != std::string::npos) {
             v = l.substr(i, l.find_first_of(" \t;,", i) - i);
         }
-        ++found;
         unsafe |= !SafeCharset(v);
     }
-    return found > 1 || unsafe;
+    return unsafe;
 }
 
 bool UnsafeDevcapCharset(const Headers& headers) {

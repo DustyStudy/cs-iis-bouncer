@@ -8,6 +8,9 @@
   that updates the CrowdSec hub (Windows has no hub auto-update).
 .PARAMETER ApiKeyFile
   File holding a bouncer API key. If omitted, one is created with 'cscli bouncers add'.
+  An existing config is kept: if its api_key differs, the install stops (edit api_key in the config instead).
+.PARAMETER AppsecUrl
+  AppSec endpoint, default http://127.0.0.1:7422/. Like -ApiKeyFile, it must match an existing config's appsec_url.
 .PARAMETER Enforce
   Block requests (log_only: false). Default is log only.
 #>
@@ -18,8 +21,12 @@ param(
     [string]$SourceDir = (Join-Path $PSScriptRoot '..\out')
 )
 $ErrorActionPreference = 'Stop'
+# A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    throw "Run this in 64-bit PowerShell (from a 32-bit host: $env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe)."
+}
 
-$Name       = 'CrowdSecAppSecBouncer'
+$Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
 $ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
@@ -80,6 +87,9 @@ Assert-TrustedOwner $ConfigDir 'folder'
 # every other entry, explicit or inherited, is dropped. On the folder, IIS_IUSRS is not inherited: other
 # bouncers keep their API keys in this shared folder, and app pools must not read them. Our config gets its own ACL.
 function Set-LockedAcl([string]$Path, [switch]$Directory) {
+    Set-Acl -LiteralPath $Path -AclObject (Get-LockedAcl -Directory:$Directory)
+}
+function Get-LockedAcl([switch]$Directory) {
     if ($Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity; $inherit = 'ContainerInherit, ObjectInherit' }
     else { $acl = New-Object Security.AccessControl.FileSecurity; $inherit = 'None' }
     $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
@@ -88,7 +98,7 @@ function Set-LockedAcl([string]$Path, [switch]$Directory) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
             [Security.Principal.SecurityIdentifier]$r[0], $r[1], $r[2], 'None', 'Allow')))
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    $acl
 }
 $dirExisted = Test-Path -LiteralPath $ConfigDir
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
@@ -103,12 +113,61 @@ if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
 Assert-NoLink $ConfigDir, $ConfigPath
 # Everything from here to the scheduled task is one transaction: record what exists now, and the catch
 # block below puts back whatever was changed (config bytes, Event Log keys, IIS config, DLLs, hub script).
+# A single token: an empty key (whitespace-only file) makes the module pass everything; a newline or '#' breaks the config.
+function Assert-ApiKey([string]$Key, [string]$From) {
+    if ($Key -notmatch '\A[A-Za-z0-9+/=_-]+\z') { throw "$From does not hold a single-line API key." }
+}
+# The values of one key in file order, parsed as logic.cpp's ParseConfig does (the module keeps the last valid one).
+function Get-ConfigValue([string]$Text, [string]$Key) {
+    foreach ($l in $Text -split '\r\n|\r|\n') {
+        if ($l -notmatch "^[ \t]*$Key[ \t]*:(.*)$") { continue }
+        $v = $Matches[1].Trim(" `t")
+        if ($v -match "^'((?:[^']|'')*)'[ \t]*(#.*)?$") { $v = $Matches[1] -replace "''", "'" }
+        elseif ($v -match '^"((?:[^"\\]|\\.)*)"[ \t]*(#.*)?$') { $v = $Matches[1] -replace '\\(["\\])', '$1' }
+        elseif ($v -match '^[''"]') { continue }  # bad quoting: the module skips the line
+        else { $v = ($v -replace '(^|[ \t])#.*$', '').Trim(" `t") }
+        $v
+    }
+}
+$fileKey = $null
+if ($ApiKeyFile) {
+    $fileKey = ([string](Get-Content -Raw -LiteralPath $ApiKeyFile)).Trim()
+    Assert-ApiKey $fileKey $ApiKeyFile
+}
 $configExisted = Test-Path -LiteralPath $ConfigPath
 $prevConfig = $null
 if ($configExisted) {
     Assert-TrustedOwner $ConfigPath 'config'
     $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
+    $prevText = [Text.Encoding]::UTF8.GetString($prevConfig).TrimStart([char]0xFEFF)
+    $urls = @(Get-ConfigValue $prevText 'appsec_url' | Where-Object { $_ -match '^https?://' })
+    $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
+    $cfgKey = @(Get-ConfigValue $prevText 'api_key')
+    # A kept config keeps its key and URL: ignoring a different explicit one would leave a stale key that fails open.
+    # The same values (a redeploy that passes them every time) are fine.
+    $ignored = @()
+    if ($PSBoundParameters.ContainsKey('AppsecUrl') -and $AppsecUrl -cne $cfgUrl) { $ignored += 'AppsecUrl' }
+    if ($fileKey -and -not ($cfgKey -and $fileKey -ceq $cfgKey[-1])) { $ignored += 'ApiKeyFile' }
+    if ($ignored) { throw "$ConfigPath exists and is kept, but holds a different value than -$($ignored -join ' and -'). Edit api_key/appsec_url in it, or delete it, and rerun." }
+    $AppsecUrl = $cfgUrl  # the reachability check at the end tests the URL the module will use
 }
+# The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
+# exist on it, not even one with only WRITE_DAC, and a file someone else created first makes this fail.
+function New-LockedFile([string]$Path, [byte[]]$Bytes) {
+    $acl = Get-LockedAcl
+    $fs = if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::Create([IO.FileInfo]$Path, 'CreateNew', 'Write', 'None', 4096, 'None', $acl) }
+          else { New-Object IO.FileStream($Path, 'CreateNew', 'Write', 'None', 4096, 'None', $acl) }
+    try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+}
+# w3wp opens the config (sharing read only) when a worker starts: retry a sharing violation for a few seconds.
+function Write-ConfigFile([string]$Path, [byte[]]$Bytes) {
+    for ($i = 1; ; $i++) {
+        try { [IO.File]::WriteAllBytes($Path, $Bytes); return }
+        catch [IO.IOException] { if ($i -ge 10 -or $_.Exception.HResult -ne -2147024864) { throw } }  # 0x80070020
+        Start-Sleep -Milliseconds 300
+    }
+}
+$utf8 = New-Object Text.UTF8Encoding $false  # as File.WriteAllText
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
 # The module reads 'key: value' lines, key trimmed and case-insensitive; a missing log_only means true.
 function ConvertTo-LogOnlyFalse([string]$Text) {
@@ -148,11 +207,24 @@ try {
         Write-Host "Keeping existing config $ConfigPath"
     } else {
         if ($ApiKeyFile) {
-            $key = (Get-Content -Raw $ApiKeyFile).Trim()
+            $key = $fileKey
         } else {
-            $key = (& $Cscli bouncers add crowdsec-iis-bouncer -o raw | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0) { $bouncerAdded = $true }  # deleted again on rollback
-            if ($LASTEXITCODE -ne 0 -or -not $key) { throw "cscli bouncers add failed. Pass -ApiKeyFile instead." }
+            # Own pipes: 5.1 + Stop (ISE, remoting) would throw on cscli's stderr before $bouncerAdded is set,
+            # and its error text is kept apart from the key on stdout.
+            $psi = New-Object Diagnostics.ProcessStartInfo $Cscli, 'bouncers add crowdsec-iis-bouncer -o raw'
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $psi.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($psi)
+            $errRead = $p.StandardError.ReadToEndAsync()
+            $key = $p.StandardOutput.ReadToEnd().Trim()
+            $p.WaitForExit()
+            if ($p.ExitCode -eq 0) { $bouncerAdded = $true }  # deleted again on rollback
+            if ($p.ExitCode -ne 0 -or -not $key) {
+                $e = $errRead.Result.Trim()
+                $hint = if ($e -match 'already exist') { "The bouncer exists without this config: run 'cscli bouncers delete crowdsec-iis-bouncer', or pass -ApiKeyFile with its key." } else { 'Pass -ApiKeyFile instead.' }
+                throw "cscli bouncers add failed ($($p.ExitCode)): $e $hint"
+            }
+            Assert-ApiKey $key 'cscli bouncers add'
         }
         $text = @"
 # CrowdSec IIS AppSec bouncer. Recycle the app pools (or iisreset) after editing.
@@ -167,18 +239,17 @@ log_only: $logOnly
 max_body_bytes: 65536
 "@
         $configTouched = $true
-        New-Item -ItemType File -Force $ConfigPath | Out-Null
-        Assert-TrustedOwner $ConfigPath 'config'
+        Assert-NoLink $ConfigDir
+        New-LockedFile $ConfigPath $utf8.GetBytes($text)
     }
-    # Always (re)apply owner and ACL before the key is written, also on a pre-existing file.
+    # Always (re)apply owner and ACL, also on a pre-existing file. A handle opened on a kept config before
+    # this already had access to the same key; the -Enforce edit below adds nothing it could not read.
     Assert-NoLink $ConfigDir, $ConfigPath
     Set-LockedAcl $ConfigPath
     Assert-NoLink $ConfigDir, $ConfigPath
-    if ($text) {
-        [IO.File]::WriteAllText($ConfigPath, $text)
-    } elseif ($Enforce) {
+    if ($Enforce -and -not $text) {
         $configTouched = $true
-        [IO.File]::WriteAllText($ConfigPath, (ConvertTo-LogOnlyFalse ([IO.File]::ReadAllText($ConfigPath))))
+        Write-ConfigFile $ConfigPath $utf8.GetBytes((ConvertTo-LogOnlyFalse ([IO.File]::ReadAllText($ConfigPath))))
     }
     if ($text -or $Enforce) {
         $lines = @([IO.File]::ReadAllLines($ConfigPath) | Where-Object { $_ -match '^[ \t]*log_only[ \t]*:' })
@@ -323,7 +394,7 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
     }
     if ($configTouched) {
         try {
-            if ($configExisted) { [IO.File]::WriteAllBytes($ConfigPath, $prevConfig) }
+            if ($configExisted) { Write-ConfigFile $ConfigPath $prevConfig }
             elseif (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force }
         } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
     }
@@ -360,9 +431,8 @@ try { Invoke-AppCmd delete backup $Backup } catch { Write-Warning "Could not del
 foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 
 # 6. Is AppSec listening?
-$u = [Uri]$AppsecUrl
 $tcp = New-Object Net.Sockets.TcpClient
-try { $tcp.Connect($u.Host, $u.Port); Write-Host "AppSec reachable at $AppsecUrl" }
+try { $u = [Uri]$AppsecUrl; $tcp.Connect($u.Host, $u.Port); Write-Host "AppSec reachable at $AppsecUrl" }
 catch { Write-Warning "Nothing listens on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
 finally { $tcp.Dispose() }
 

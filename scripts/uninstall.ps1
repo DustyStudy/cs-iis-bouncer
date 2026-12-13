@@ -7,8 +7,12 @@
 #>
 param([switch]$RemoveConfig)
 $ErrorActionPreference = 'Stop'
+# A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    throw "Run this in 64-bit PowerShell (from a 32-bit host: $env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe)."
+}
 
-$Name       = 'CrowdSecAppSecBouncer'
+$Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
 $ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
@@ -34,6 +38,8 @@ if (Test-Path $AppCmd) {
     }
     if (-not $left) { Write-Host 'Removed IIS module registration' }
 }
+$registered = [bool]$left  # registration still present, or unknown
+
 
 # Removal errors (including 'not found') are suppressed; the checks afterwards decide.
 Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
@@ -47,6 +53,9 @@ foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
 $dlls = @('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+# A globalModules entry naming a deleted DLL fails every app pool (503): keep the DLLs, and IIS running, until it is gone.
+$delDlls = @(if (-not $registered) { $dlls })
+if ($registered) { $left += @($dlls | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { "$_ (kept: the module is still registered in IIS)" }) }
 # Also what a rolled-back install keeps: .bak DLLs, IIS config backups (restoring one would re-register
 # the module) and Event Log key exports.
 # Only our exact names, never a link: the config folder may be one users can write to (CrowdSec or another
@@ -55,7 +64,7 @@ $dlls = @('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\in
 $guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 $regs = @(Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName })
-$paths = @($InstallDir) + $dlls + @($dlls | ForEach-Object { "$_.bak" }) +
+$paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) +
     @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
 $iisStopped = $false
@@ -65,7 +74,7 @@ $wasUp = @('WAS', 'W3SVC' | Where-Object { (Get-Service $_ -ErrorAction Silently
 # iisreset /stop also stops FTP, logging, management and WAS-activated (net.tcp, MSMQ) services: restart exactly those that ran.
 $iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorAction SilentlyContinue | ForEach-Object { $_; $_.DependentServices } |
     Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
-if ($wasUp -and (Test-Path $AppCmd) -and ($dlls | Where-Object { Test-Path $_ })) {
+if ($wasUp -and (Test-Path $AppCmd) -and ($delDlls | Where-Object { Test-Path $_ })) {
     $iisStopped = $true  # also when /stop fails: it may have stopped some services
     iisreset /stop | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE); files still in use are listed at the end." }

@@ -4,11 +4,14 @@
 #     (regression check for PowerShell splitting '-section:x' into two arguments).
 # Needs python on PATH as a stand-in for appcmd.exe that prints the argv it receives.
 #  3. with -Lint: PSScriptAnalyzer over scripts\ and tests\; Error findings fail, warnings are listed.
-#  4. install.ps1's log_only edit for -Enforce and its PE check of the source DLLs (python3*.dll as sample).
+#  4. install.ps1's log_only edit for -Enforce, its PE check of the source DLLs (python3*.dll as sample),
+#     its API key check, config parsing, the config created with its locked ACL, the retried config write,
+#     and the refusal of a different -ApiKeyFile/-AppsecUrl on a kept config.
 #  5. iisreset exit codes are checked, /stop runs only when IIS was running and only the services that ran
 #     are started again; install.ps1 commits only after its scheduled task is registered; uninstall.ps1's
 #     appcmd calls are in a try and its cleanup skips links; the folder ACL does not pass IIS_IUSRS read on
-#     to other bouncers' files and is replaced only on a folder install.ps1 created.
+#     to other bouncers' files and is replaced only on a folder install.ps1 created; both scripts refuse a
+#     32-bit host; uninstall.ps1 keeps the DLLs while the module is still registered.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -63,7 +66,7 @@ else {
 
 # 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
 $fns = @{}
-foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll') {
+foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -95,6 +98,56 @@ if ($fns['Assert-PeDll']) {
         else { $fail++; "FAIL Assert-PeDll $($e[0]) 0x$('{0:X}' -f $e[1]): expected $($e[2])" }
     }
 }
+if ($fns['Assert-ApiKey']) {
+    foreach ($e in @(@('abcDEF09+/=_-', $true), @('', $false), @('a b', $false), @("a`nb", $false), @('a#b', $false), @("ab`n", $false))) {
+        $ok = $true
+        try { Assert-ApiKey $e[0] 'test' } catch { $ok = $false }
+        if ($ok -eq $e[1]) { "ok   Assert-ApiKey '$($e[0] -replace '\n', '\n')' -> $($e[1])" } else { $fail++; "FAIL Assert-ApiKey '$($e[0] -replace '\n', '\n')': expected $($e[1])" }
+    }
+}
+if ($fns['Get-ConfigValue']) {
+    # As logic.cpp's ParseConfig: comments, both quote styles, bad quoting skipped, lone CR ends a line.
+    $t = "a: 1`r`n  API_KEY : k1 # c`r`n# api_key: no`r`napi_key: 'k''2'  # c`rapi_key: `"k\`"3`"`napi_key: 'bad`napi_key: a#b"
+    $got = @(Get-ConfigValue $t 'api_key')
+    if (($got -join '|') -ceq "k1|k'2|k`"3|a#b") { 'ok   Get-ConfigValue parses as the module' } else { $fail++; "FAIL Get-ConfigValue got: $($got -join '|')" }
+}
+if ($fns['New-LockedFile']) {
+    $tmp = [IO.Path]::GetTempFileName()
+    $threw = $false
+    try { New-LockedFile $tmp ([byte[]](65, 66)) } catch { $threw = $true }
+    if ($threw -and (Get-Item $tmp).Length -eq 0) { 'ok   New-LockedFile refuses an existing file' } else { $fail++; 'FAIL New-LockedFile wrote into an existing file' }
+    Remove-Item $tmp
+    # Setting the Administrators owner needs an elevated token (CI runners are).
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        New-LockedFile $tmp ([byte[]](65, 66))
+        $a = Get-Acl -LiteralPath $tmp
+        $ids = @($a.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object)
+        if ([IO.File]::ReadAllText($tmp) -ceq 'AB' -and $a.AreAccessRulesProtected -and ($ids -join ',') -eq 'S-1-5-18,S-1-5-32-544,S-1-5-32-568' -and
+            $a.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') { 'ok   New-LockedFile creates the file with the locked ACL' }
+        else { $fail++; "FAIL New-LockedFile ACL: owner $($a.Owner), rules $($ids -join ',')" }
+        Remove-Item $tmp
+    } else { 'skip New-LockedFile ACL check (not elevated)' }
+}
+if ($fns['Write-ConfigFile']) {
+    # A reader like w3wp (sharing read only) for 0.7 s: the write is retried until it is gone.
+    $tmp = [IO.Path]::GetTempFileName()
+    $ps = [powershell]::Create().AddScript({ param($p) $h = [IO.File]::Open($p, 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 700; $h.Dispose() }).AddArgument($tmp)
+    $job = $ps.BeginInvoke()
+    Start-Sleep -Milliseconds 200
+    Write-ConfigFile $tmp ([byte[]](65, 66))
+    $ps.EndInvoke($job) | Out-Null
+    $ps.Dispose()
+    if ([IO.File]::ReadAllText($tmp) -ceq 'AB') { 'ok   Write-ConfigFile retries a sharing violation' } else { $fail++; 'FAIL Write-ConfigFile did not write' }
+    Remove-Item $tmp
+    $threw = $false
+    try { Write-ConfigFile (Join-Path $root 'no-such-dir\x') ([byte[]](65)) } catch { $threw = $true }
+    if ($threw) { 'ok   Write-ConfigFile rethrows other errors' } else { $fail++; 'FAIL Write-ConfigFile swallowed an error' }
+}
+$iText = Get-Content -Raw (Join-Path $root 'scripts\install.ps1')
+if ($iText -match '\[IO\.File\]::WriteAll\w+\(\$ConfigPath' -or $iText -match 'New-Item[^\r\n]*\$ConfigPath\b') { $fail++; 'FAIL install.ps1 must create the config with New-LockedFile and write it with Write-ConfigFile' }
+else { 'ok   install.ps1 creates the config only with New-LockedFile' }
+if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
+else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
 
 # 5. Order checks: every iisreset is followed by a $LASTEXITCODE check, and install.ps1 deletes its backups
 #    (the commit) only after the scheduled task is registered, outside the transaction's try block.
@@ -118,6 +171,10 @@ foreach ($s in 'install.ps1', 'uninstall.ps1') {
         }
         if ($guarded) { "ok   $s runs $($r.Extent.Text) only if `$wasUp" } else { $fail++; "FAIL $s runs $($r.Extent.Text) without checking `$wasUp" }
     }
+    # WOW64: a 32-bit host must stop before any path is checked (it sees the redirected System32).
+    $sText = $sAst.Extent.Text
+    $g = $sText.IndexOf('-not [Environment]::Is64BitProcess')
+    if ($g -ge 0 -and $g -lt $sText.IndexOf('Test-Path')) { "ok   $s refuses a 32-bit host first" } else { $fail++; "FAIL $s must refuse a 32-bit host before any Test-Path" }
     $starts = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Start-Service' }, $true))
     if ($starts.Count -eq 1 -and $starts[0].Extent.Text -match '^Start-Service \$iisUp\b') { "ok   $s starts only the services that ran" }
     else { $fail++; "FAIL $s must restart IIS with one 'Start-Service `$iisUp'" }
@@ -129,6 +186,11 @@ if ($gci.Count -ge 2 -and -not @($gci | Where-Object { $_ -notmatch '-Attributes
 else { $fail++; "FAIL uninstall.ps1: every Get-ChildItem needs -Attributes !ReparsePoint: $gci" }
 if ($uText -match "-Filter 'eventlog-backup" -or $uText -notmatch '\[IO\.File\]::Delete\(\$f\)') { $fail++; 'FAIL uninstall.ps1: Event Log exports must be matched by exact name and removed with File.Delete' }
 else { 'ok   uninstall.ps1 removes Event Log exports with File.Delete' }
+# uninstall.ps1 keeps the DLLs (and IIS running) while the module is still registered: a missing image fails every pool.
+$stopIf = $uText -match '(?m)^if \(\$wasUp[^\r\n]*\$delDlls[^\r\n]*\) \{' -and $uText -notmatch '(?m)^if \(\$wasUp[^\r\n]*\$dlls\b'
+if ($stopIf -and $uText -match '\$delDlls = @\(if \(-not \$registered\) \{ \$dlls \}\)' -and $uText -match '\$paths = @\(\$InstallDir\) \+ \$delDlls ') {
+    'ok   uninstall.ps1 keeps the DLLs while the module is registered'
+} else { $fail++; 'FAIL uninstall.ps1 must delete DLLs and stop IIS only via $delDlls (empty when $registered)' }
 # install.ps1 replaces the bouncers folder's ACL only when it created the folder (siblings keep their access).
 $lockDir = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Set-LockedAcl \$ConfigDir -Directory$' }, $true)
 $cond = $false

@@ -531,7 +531,8 @@ private:
                 return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
             }
             *bodyHeld = false;
-            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
+            // No Content-Length and not chunked is an HTTP/2 body of unknown length: cap reached counts as truncated.
+            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength == 0 || contentLength > bodyLen))
                 bodyNote = " body=truncated-to-max_body_bytes";
             if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
             if (readFailure)

@@ -242,6 +242,13 @@ int main() {
     CHECK(errs.size() == 2);
     CHECK(c.api_key.empty());
     CHECK(!c.log_only);
+    // A lone CR ends a line, as it does for install.ps1's -Enforce check (ReadAllLines).
+    errs.clear();
+    c = ParseConfig("log_only: false\rmax_body_bytes: 4096\r\nappsec_timeout_ms: 300\r", &errs);
+    CHECK(errs.empty());
+    CHECK(!c.log_only);
+    CHECK(c.max_body_bytes == 4096);
+    CHECK(c.appsec_timeout_ms == 300);
 
     // Form bodies: %uXXXX translated as ASP.NET's Request.Form decodes it; '#' kept.
     CHECK(EscapeStrayPercent("q=%u003Cx%u003E#a", false) == "q=%3Cx%3E#a");
@@ -268,6 +275,11 @@ int main() {
     CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\x85=ibm037"));
     CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\v=ibm037"));
     CHECK(!UnsafeBodyCharset("text/plain;\tcharset=utf-8"));
+    {  // repeated charset= without a delimiter: still unsafe, and linear (no copy of the rest per repeat)
+        std::string ct = "a/b; ";
+        for (int i = 0; i < 20000; ++i) ct += "charset=";
+        CHECK(UnsafeBodyCharset(ct));
+    }
 
     // x-up-devcap-post-charset: ASP.NET's other charset source, used even without a body.
     CHECK(!UnsafeDevcapCharset({{"User-Agent", "UP"}}));

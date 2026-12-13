@@ -121,7 +121,10 @@ labels:
     Read-S3Object -BucketName $Bucket -Region $Region -Key 'scripts/install.ps1' -File $install | Out-Null
     Get-ChildItem $out -Recurse -File | ForEach-Object { Write-Host "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.FullName)" }
     Write-Step 'Run install.ps1 -Enforce'
+    # install.ps1 ends failures with `exit 1`, which does not throw through `&`; check the exit code.
+    $global:LASTEXITCODE = 0
     & $install -SourceDir $out -Enforce
+    if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Enforce failed (exit $LASTEXITCODE)" }
 
     # 5. Test pages.
     Write-Step 'Write test pages'
