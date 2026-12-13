@@ -159,8 +159,10 @@ the app pools recycle.
   `ban` and `log_only: false`), and event 1002 is logged at most once a minute. If the config file
   cannot be read or has no `api_key`, there is no policy to apply: the module is **disabled and
   every request passes uninspected**; only event 1003 at app-pool start says so. Watch for it.
-- AppSec redirects are never followed and no cookies are sent to or kept from it; a 3xx (or
-  any status other than 200 and 403) from AppSec is an AppSec failure.
+- AppSec redirects are never followed, and WinHTTP's automatic cookie handling is off (no
+  cookies are stored from AppSec or added to calls). The client's own `Cookie` header is still
+  forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
+  other than 200 and 403) from AppSec is an AppSec failure.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
   through uninspected. Watch event 1002.
 - Responses served from the http.sys kernel cache (static files) never reach the module.

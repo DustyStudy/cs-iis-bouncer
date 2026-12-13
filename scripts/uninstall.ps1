@@ -32,18 +32,25 @@ if (Test-Path $AppCmd) {
     if (-not $left) { Write-Host 'Removed IIS module registration' }
 }
 
+# Removal errors (including 'not found') are suppressed; the checks afterwards decide.
 Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
+if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += "scheduled task 'CrowdSec hub upgrade'" }
 # The bouncer's own log (its .evtx file stays in winevt\Logs) and the Application source of older installs.
 foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
-    Remove-Item -Recurse -Force "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k" -ErrorAction SilentlyContinue
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k"
+    Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue
+    if (Test-Path $key) { $left += "Event Log registry key $key" }
 }
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
 $paths = @($InstallDir) + ('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
 $iisStopped = $false
+# Only services running now must be running again afterwards: an admin may have stopped one on purpose.
+$wasUp = @('WAS', 'W3SVC' | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
 if ((Test-Path $AppCmd) -and ($paths | Where-Object { Test-Path $_ })) {
+    $iisStopped = $true  # also when /stop fails: it may have stopped some services
     iisreset /stop | Out-Null
-    $iisStopped = $LASTEXITCODE -eq 0
+    if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE); files still in use are listed at the end." }
 }
 try {
     foreach ($p in $paths) {
@@ -51,7 +58,13 @@ try {
         if (Test-Path $p) { $left += "$p (in use? Run iisreset /stop, delete it, then iisreset /start)" }
     }
 } finally {
-    if ($iisStopped) { iisreset /start | Out-Null; Write-Host 'IIS started again' }
+    if ($iisStopped) {
+        iisreset /start | Out-Null
+        $code = $LASTEXITCODE
+        $down = @($wasUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
+        if ($code -ne 0 -or $down) { $left += "IIS did not start (iisreset /start exit $code, services not running: $($down -join ', ')): run iisreset /start" }
+        else { Write-Host 'IIS started again' }
+    }
 }
 
 if ($RemoveConfig) {
@@ -74,7 +87,7 @@ if ($RemoveConfig) {
             $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: $($out.Trim())"
         } else { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
     } else {
-        Write-Warning "$Cscli not found: bouncer entry crowdsec-iis-bouncer not deleted."
+        $left += "CrowdSec bouncer crowdsec-iis-bouncer: not deleted, $Cscli not found (its API key may still work)"
     }
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"

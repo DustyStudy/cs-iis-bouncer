@@ -5,6 +5,7 @@
 # Needs python on PATH as a stand-in for appcmd.exe that prints the argv it receives.
 #  3. with -Lint: PSScriptAnalyzer over scripts\ and tests\; Error findings fail, warnings are listed.
 #  4. install.ps1's log_only edit for -Enforce and its PE check of the source DLLs (python3*.dll as sample).
+#  5. iisreset exit codes are checked; install.ps1 commits only after its scheduled task is registered.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -91,6 +92,31 @@ if ($fns['Assert-PeDll']) {
         else { $fail++; "FAIL Assert-PeDll $($e[0]) 0x$('{0:X}' -f $e[1]): expected $($e[2])" }
     }
 }
+
+# 5. Order checks: every iisreset is followed by a $LASTEXITCODE check, and install.ps1 deletes its backups
+#    (the commit) only after the scheduled task is registered, outside the transaction's try block.
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $resets = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'iisreset' }, $true))
+    if (-not $resets) { $fail++; "FAIL iisreset: no calls found in $s" }
+    foreach ($r in $resets) {
+        $stmt = $r.Parent  # the pipeline 'iisreset ... | Out-Null'
+        $list = @($stmt.Parent.Statements)
+        $next = $list[[array]::IndexOf($list, $stmt) + 1]
+        if ($next -and $next.Extent.Text -match 'LASTEXITCODE') { "ok   $s checks $($r.Extent.Text)" }
+        else { $fail++; "FAIL $s does not check `$LASTEXITCODE right after $($r.Extent.Text)" }
+    }
+}
+$reg = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Register-ScheduledTask' }, $true)
+$del = @($calls | Where-Object { $_.Extent.Text -match '^Invoke-AppCmd delete backup' })
+$inTry = $false
+if ($del -and $reg) {  # inside the try that also holds the task registration = the transaction
+    for ($p = $del[0].Parent; $p; $p = $p.Parent) {
+        if ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.Extent.StartOffset -lt $reg.Extent.StartOffset -and $p.Extent.EndOffset -gt $reg.Extent.EndOffset) { $inTry = $true }
+    }
+}
+if ($reg -and $del.Count -eq 1 -and $reg.Extent.StartOffset -lt $del[0].Extent.StartOffset -and -not $inTry) { 'ok   install.ps1 commits after the scheduled task' }
+else { $fail++; 'FAIL install.ps1: delete backup must come after Register-ScheduledTask, outside the transaction' }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

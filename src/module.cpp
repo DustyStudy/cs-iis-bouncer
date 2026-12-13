@@ -287,7 +287,8 @@ unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen,
         *err = e == ERROR_INVALID_PARAMETER ? ERROR_WINHTTP_INTERNAL_ERROR : e;
         return 0;
     }
-    // Never follow a redirect (the API key would go with it) or send/store cookies; a 3xx is a failure.
+    // Never follow a redirect (the API key would go with it); no automatic cookie handling (the client's
+    // own Cookie header is still forwarded for inspection); a 3xx is a failure.
     DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
     if (!WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof(features))) {
         DWORD e = GetLastError();
@@ -402,15 +403,18 @@ public:
             if (g_initFailed) return ApplyFailure(ctx, "bouncer init failed (see event 1003)", std::string());
             return RQ_NOTIFICATION_CONTINUE;  // no readable config or no api_key: no policy (logged at start)
         }
+        bool bodyHeld = false;  // body bytes read but not yet put back
         try {
-            return Check(ctx);
+            return Check(ctx, &bodyHeld);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
+            // A request whose body was consumed must not go on without it, whatever the failure action.
+            if (bodyHeld) return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
             return ApplyFailure(ctx, "unexpected error in the bouncer", std::string());
         }
     }
 
 private:
-    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx) {
+    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, bool* bodyHeld) {
         IHttpRequest* req = ctx->GetRequest();
         const HTTP_REQUEST* raw = req->GetRawHttpRequest();
 
@@ -493,31 +497,36 @@ private:
                 DWORD got = 0;
                 BOOL pending = FALSE;
                 HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, size - bodyLen, FALSE, &got, &pending);
-                if (hr == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) || (SUCCEEDED(hr) && got == 0)) {
+                if (hr == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) || (hr == S_OK && got == 0)) {
                     // A part of a body must not be inspected as if it were all of it.
                     if (csb::PrematureEof(contentLength, chunked, bodyLen)) readFailure = "request body ended before Content-Length";
                     break;
                 }
-                if (FAILED(hr)) {
-                    readFailure = "cannot read the request body";
+                if (FAILED(hr) || got == 0) {  // another success code with no bytes is not a known EOF
+                    readFailure = FAILED(hr) ? "cannot read the request body" : "unexpected empty body read";
                     readHr = static_cast<unsigned long>(hr);
                     break;
                 }
                 bodyLen += got;
+                *bodyHeld = true;  // only once bytes were really consumed
             }
-            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
-                bodyNote = " body=truncated-to-max_body_bytes";
-            if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
-            // Put the bytes back before anything else, so a request that continues keeps its body.
+            // Put the bytes back before anything that can throw, so a request that continues keeps its body.
             if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
                 // The application would get a truncated body, so end the request even in log_only.
                 LONG dropped = 0;
-                if (ShouldLog(&g_bodyLostLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
-                    Log(EVENTLOG_ERROR_TYPE, kEvFailure,
-                        "InsertEntityBody failed; request body lost, request answered 500 ip=" + ri.ip +
-                            " uri=" + Cap(ri.uri) + Suppressed(dropped));
+                try {  // the 500 must happen even if building the log line fails
+                    if (ShouldLog(&g_bodyLostLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
+                        Log(EVENTLOG_ERROR_TYPE, kEvFailure,
+                            "InsertEntityBody failed; request body lost, request answered 500 ip=" + ri.ip +
+                                " uri=" + Cap(ri.uri) + Suppressed(dropped));
+                } catch (...) {
+                }
                 return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
             }
+            *bodyHeld = false;
+            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
+                bodyNote = " body=truncated-to-max_body_bytes";
+            if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
             if (readFailure)
                 return ApplyFailure(ctx, readFailure,
                                     " ip=" + ri.ip + " uri=" + Cap(ri.uri) + " body=read-stopped-at-" +
