@@ -228,6 +228,66 @@ int main() {
     CHECK(!PrematureEof(0, false, 0));    // no Content-Length (HTTP/2): EOF is the end
     CHECK(!PrematureEof(0, false, 7));
 
+    // Config: YAML comments after a tab or a quoted value must not change the value.
+    errs.clear();
+    c = ParseConfig("appsec_failure_action: ban\t# fail closed\nlog_only: 'false' # enforce\n"
+                    "api_key: \"KEY\" # from cscli\nappsec_timeout_ms: 300#x\n",
+                    &errs);
+    CHECK(errs.size() == 1);  // "300#x": '#' after no space is part of the value
+    CHECK(c.failure_blocks);
+    CHECK(!c.log_only);
+    CHECK(c.api_key == "KEY");
+    errs.clear();
+    c = ParseConfig("api_key: \"KEY\" trailing\napi_key: \"open\nlog_only: false\t\n", &errs);
+    CHECK(errs.size() == 2);
+    CHECK(c.api_key.empty());
+    CHECK(!c.log_only);
+
+    // Form bodies: %uXXXX translated as ASP.NET's Request.Form decodes it; '#' kept.
+    CHECK(EscapeStrayPercent("q=%u003Cx%u003E#a", false) == "q=%3Cx%3E#a");
+    CHECK(EscapeStrayPercent("id=1%u0027%20OR", false) == "id=1%27%20OR");
+    CHECK(EscapeStrayPercent("a#b") == "a%23b");
+    CHECK(IsFormUrlencoded(" Application/X-WWW-Form-Urlencoded; charset=utf-8"));
+    CHECK(IsFormUrlencoded("application/x-www-form-urlencodedXYZ"));  // ASP.NET prefix-matches
+    CHECK(!IsFormUrlencoded("multipart/form-data; boundary=x"));
+    CHECK(!IsFormUrlencoded(""));
+
+    // Body charsets ASP.NET would decode but AppSec cannot read.
+    CHECK(!UnsafeBodyCharset(""));
+    CHECK(!UnsafeBodyCharset("application/json"));
+    CHECK(!UnsafeBodyCharset("application/x-www-form-urlencoded; charset=UTF-8"));
+    CHECK(!UnsafeBodyCharset("text/plain; charset=\"iso-8859-1\""));
+    CHECK(!UnsafeBodyCharset("text/plain;charset = windows-1252"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset=ibm037"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded, charset=utf-16"));
+    CHECK(UnsafeBodyCharset("application/json; charset=\"utf-32\""));
+    CHECK(UnsafeBodyCharset("text/plain; charset=utf-7"));
+    CHECK(UnsafeBodyCharset("text/plain; charset="));
+    CHECK(UnsafeBodyCharset("text/plain; charset=utf-8; charset=utf-8"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\xA0=ibm037"));  // U+00A0 as Latin-1
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\x85=ibm037"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\v=ibm037"));
+    CHECK(!UnsafeBodyCharset("text/plain;\tcharset=utf-8"));
+
+    // x-up-devcap-post-charset: ASP.NET's other charset source, used even without a body.
+    CHECK(!UnsafeDevcapCharset({{"User-Agent", "UP"}}));
+    CHECK(!UnsafeDevcapCharset({{"X-Up-Devcap-Post-Charset", " UTF-8 "}}));
+    CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "ibm037"}}));
+    CHECK(UnsafeDevcapCharset({{"X-UP-DEVCAP-POST-CHARSET", ""}}));
+    CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "utf-8"}, {"x-up-devcap-post-charset", "utf-8"}}));
+
+    // Config: quoted values keep YAML's escaped quotes.
+    {
+        std::vector<std::string> qe;
+        Config qc = ParseConfig("api_key: 'it''s'\nappsec_url: \"http://h/a\\\"b\\\\c\"  # x\n", &qe);
+        CHECK(qe.empty());
+        CHECK(qc.api_key == "it's");
+        CHECK(qc.appsec_url == "http://h/a\"b\\c");
+        qe.clear();
+        ParseConfig("api_key: 'abc\n", &qe);
+        CHECK(qe.size() == 1);
+    }
+
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;
 }

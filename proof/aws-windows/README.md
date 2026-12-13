@@ -18,11 +18,30 @@ an AppSec listener on `127.0.0.1:7422`, then runs `scripts/install.ps1 -Enforce`
 
 ## Inputs
 
-1. The CI build of `main`, checked against its `SHA256SUMS`:
+1. The latest successful CI build of a push to `main`, checked against its build provenance
+   attestation. `--event push` keeps out pull request runs (a fork can name its branch `main`), and
+   the `SHA256SUMS` in the artifact proves nothing on its own because it ships with the DLLs. Do not
+   go on if either DLL fails to verify:
 
    ```powershell
-   $id = gh run list --repo DustyStudy/cs-iis-bouncer --branch main --workflow ci --limit 1 --json databaseId -q '.[0].databaseId'
+   $id = gh run list --repo DustyStudy/cs-iis-bouncer --workflow ci --branch main --event push --status success --limit 1 --json databaseId -q '.[0].databaseId'
+   if (-not $id) { throw 'no successful push run of ci on main' }
+   if (Test-Path artifact) { Remove-Item -Recurse -Force artifact }   # gh will not overwrite old files
    gh run download $id --repo DustyStudy/cs-iis-bouncer -n crowdsec-iis-bouncer -D artifact
+   if ($LASTEXITCODE) { throw "download of run $id failed" }
+   foreach ($dll in 'artifact/x64/crowdsec-iis-bouncer.dll', 'artifact/x86/crowdsec-iis-bouncer.dll') {
+       gh attestation verify $dll --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/heads/main --deny-self-hosted-runners
+       if ($LASTEXITCODE) { Remove-Item -Recurse -Force artifact; throw "attestation check failed: $dll" }
+   }
+   ```
+
+   The proof uploads `scripts/install.ps1` from this working tree, not from the artifact. To test the
+   installer that shipped with these DLLs, check out the run's commit (clean working tree) before
+   planning:
+
+   ```powershell
+   git switch --detach (gh run view $id --repo DustyStudy/cs-iis-bouncer --json headSha -q .headSha)
+   if ($LASTEXITCODE) { throw 'checkout of the run commit failed' }
    ```
 
 2. `terraform.tfvars` (gitignored), from `terraform.tfvars.example`: account ID, region, your public

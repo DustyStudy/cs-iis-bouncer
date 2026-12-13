@@ -1,5 +1,7 @@
 # Verifies the hardening of the built DLLs with dumpbin; exits 1 if anything is missing.
-# /sdl and /Qspectre leave no marker in the PE file: build.cmd sets them and /WX keeps their warnings fatal.
+# /GS, /sdl and /Qspectre leave no marker in the PE file, so the build flags are checked instead (for /GS also
+# any /GS- in build.cmd and safebuffers / strict_gs_check(off) in src); /WX keeps their warnings fatal.
+# x86 also needs a SafeSEH table.
 param([string]$OutDir = (Join-Path (Split-Path $PSScriptRoot) 'out'))
 $ErrorActionPreference = 'Stop'
 
@@ -9,7 +11,7 @@ if (-not $dumpbin) { throw 'dumpbin.exe not found' }
 
 $common = @{
     headers    = 'Dynamic base', 'NX compatible', 'Control Flow Guard'
-    loadconfig = 'CF instrumented', 'FID table present', 'Security Cookie'
+    loadconfig = 'CF instrumented', 'FID table present'
 }
 $x64Only = @{
     headers    = 'High Entropy Virtual Addresses', 'CET compatible'
@@ -19,6 +21,17 @@ $x64Only = @{
 $allowedImports = 'WINHTTP.dll', 'WS2_32.dll', 'ADVAPI32.dll', 'KERNEL32.dll'
 
 $fail = 0
+# /GS leaves no reliable PE marker (the static CRT always provides a Security Cookie), so check the build flags.
+$cflags = Select-String -Path (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Pattern '^set CFLAGS=' | Select-Object -First 1
+if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -notmatch '/GS-') { 'ok   build.cmd sets /GS /sdl' }
+else { $fail++; 'FAIL build.cmd CFLAGS lack /GS or /sdl, or set /GS-' }
+# cl lets a later /GS- win, and source can opt functions out, so look everywhere for an opt-out.
+$root = Split-Path $PSScriptRoot
+$gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern '/GS-' -SimpleMatch) +
+         @(Get-ChildItem (Join-Path $root 'src') -Recurse -File | Select-String -Pattern 'safebuffers|strict_gs_check\s*\(\s*(push\s*,\s*)?off')
+if ($gsOff) { $fail++; $gsOff | ForEach-Object { "FAIL /GS turned off: $($_.Path):$($_.LineNumber)" } }
+else { 'ok   no /GS-, safebuffers or strict_gs_check(off)' }
+
 foreach ($arch in 'x64', 'x86') {
     $dll = Join-Path $OutDir "$arch\crowdsec-iis-bouncer.dll"
     if (-not (Test-Path $dll)) { $fail++; "FAIL $arch missing $dll"; continue }
@@ -31,6 +44,12 @@ foreach ($arch in 'x64', 'x86') {
         foreach ($w in $want) {
             if ($text[$kind] -match [regex]::Escape($w)) { "ok   $arch $w" } else { $fail++; "FAIL $arch missing: $w" }
         }
+    }
+    # dumpbin prints the SafeSEH fields even when empty, so require a nonzero table address and count.
+    if ($arch -eq 'x86') {
+        if ($text.loadconfig -match '(?m)^\s*0*[1-9A-Fa-f][0-9A-Fa-f]*\s+Safe Exception Handler Table\s*$' -and
+            $text.loadconfig -match '(?m)^\s*0*[1-9A-Fa-f][0-9A-Fa-f]*\s+Safe Exception Handler Count\s*$') { "ok   $arch SafeSEH table" }
+        else { $fail++; "FAIL $arch missing: SafeSEH table" }
     }
     $deps = & $dumpbin.FullName /nologo /dependents $dll | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' -and $_ -ne $dll -and $_ -notmatch '\\' }
     $extra = $deps | Where-Object { $allowedImports -notcontains $_ }

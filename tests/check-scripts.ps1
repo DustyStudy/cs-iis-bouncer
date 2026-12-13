@@ -5,7 +5,10 @@
 # Needs python on PATH as a stand-in for appcmd.exe that prints the argv it receives.
 #  3. with -Lint: PSScriptAnalyzer over scripts\ and tests\; Error findings fail, warnings are listed.
 #  4. install.ps1's log_only edit for -Enforce and its PE check of the source DLLs (python3*.dll as sample).
-#  5. iisreset exit codes are checked; install.ps1 commits only after its scheduled task is registered.
+#  5. iisreset exit codes are checked, /stop runs only when IIS was running and only the services that ran
+#     are started again; install.ps1 commits only after its scheduled task is registered; uninstall.ps1's
+#     appcmd calls are in a try and its cleanup skips links; the folder ACL does not pass IIS_IUSRS read on
+#     to other bouncers' files and is replaced only on a folder install.ps1 created.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -105,7 +108,60 @@ foreach ($s in 'install.ps1', 'uninstall.ps1') {
         $next = $list[[array]::IndexOf($list, $stmt) + 1]
         if ($next -and $next.Extent.Text -match 'LASTEXITCODE') { "ok   $s checks $($r.Extent.Text)" }
         else { $fail++; "FAIL $s does not check `$LASTEXITCODE right after $($r.Extent.Text)" }
+        # IIS that was stopped stays stopped: /stop only when a service ran ($wasUp as a plain -and operand,
+        # not negated or inside another test), and no /start, which also starts services an admin stopped.
+        if ($r.Extent.Text -notmatch '/stop') { $fail++; "FAIL $s runs $($r.Extent.Text); start only the recorded services"; continue }
+        $guarded = $false
+        for ($p = $r.Parent; $p; $p = $p.Parent) {
+            if ($p -is [System.Management.Automation.Language.IfStatementAst] -and
+                $p.Clauses[0].Item1.Extent.Text -match '(^|-and\s+)\$wasUp\s*(-and\b|$)') { $guarded = $true }
+        }
+        if ($guarded) { "ok   $s runs $($r.Extent.Text) only if `$wasUp" } else { $fail++; "FAIL $s runs $($r.Extent.Text) without checking `$wasUp" }
     }
+    $starts = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Start-Service' }, $true))
+    if ($starts.Count -eq 1 -and $starts[0].Extent.Text -match '^Start-Service \$iisUp\b') { "ok   $s starts only the services that ran" }
+    else { $fail++; "FAIL $s must restart IIS with one 'Start-Service `$iisUp'" }
+}
+# uninstall.ps1 deletes leftovers in a folder users may write to: no links, exact names, no recursion there.
+$uText = Get-Content -Raw (Join-Path $root 'scripts\uninstall.ps1')
+$gci = @([regex]::Matches($uText, '(?m)Get-ChildItem[^\r\n]*') | ForEach-Object { $_.Value })
+if ($gci.Count -ge 2 -and -not @($gci | Where-Object { $_ -notmatch '-Attributes !ReparsePoint' })) { 'ok   uninstall.ps1 lists no reparse points' }
+else { $fail++; "FAIL uninstall.ps1: every Get-ChildItem needs -Attributes !ReparsePoint: $gci" }
+if ($uText -match "-Filter 'eventlog-backup" -or $uText -notmatch '\[IO\.File\]::Delete\(\$f\)') { $fail++; 'FAIL uninstall.ps1: Event Log exports must be matched by exact name and removed with File.Delete' }
+else { 'ok   uninstall.ps1 removes Event Log exports with File.Delete' }
+# install.ps1 replaces the bouncers folder's ACL only when it created the folder (siblings keep their access).
+$lockDir = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Set-LockedAcl \$ConfigDir -Directory$' }, $true)
+$cond = $false
+for ($p = $lockDir.Parent; $lockDir -and $p; $p = $p.Parent) {
+    if ($p -is [System.Management.Automation.Language.IfStatementAst] -and $p.Clauses[0].Item1.Extent.Text -match '^-not \$dirExisted$') { $cond = $true }
+}
+if ($cond) { 'ok   install.ps1 locks the bouncers folder only if it created it' }
+else { $fail++; 'FAIL install.ps1: Set-LockedAcl $ConfigDir -Directory must run only if -not $dirExisted' }
+# uninstall.ps1's appcmd removals fail when the entry is absent; 5.1 + Stop throws on their stderr outside a try.
+$uAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\uninstall.ps1'), [ref]$null, [ref]$null)
+$uCalls = @($uAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$AppCmd' }, $true))
+if (-not $uCalls) { $fail++; 'FAIL uninstall.ps1: no appcmd calls found' }
+foreach ($c in $uCalls) {
+    $inTry = $false
+    for ($p = $c.Parent; $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.TryStatementAst]) { $inTry = $true } }
+    if ($inTry) { "ok   uninstall.ps1 guards $($c.Extent.Text)" } else { $fail++; "FAIL uninstall.ps1: $($c.Extent.Text) is not in a try" }
+}
+# Set-LockedAcl on the shared bouncers folder must not pass IIS_IUSRS read down to other bouncers' files.
+$lockFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-LockedAcl' }, $true)
+if (-not $lockFn) { $fail++; 'FAIL Set-LockedAcl not found in install.ps1' }
+else {
+    . ([scriptblock]::Create($lockFn.Extent.Text))
+    function Set-Acl { param($LiteralPath, $AclObject) $script:lockedAcl = $AclObject }  # stub: no admin rights needed
+    foreach ($dir in $true, $false) {
+        $script:lockedAcl = $null
+        Set-LockedAcl 'x' -Directory:$dir
+        $rules = @($script:lockedAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+        $iis = @($rules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-568' })
+        $ok = $rules.Count -eq 3 -and $iis.Count -eq 1 -and $iis[0].InheritanceFlags -eq 'None' -and $script:lockedAcl.AreAccessRulesProtected
+        if ($ok) { "ok   Set-LockedAcl -Directory:$dir gives IIS_IUSRS no inheritable access" }
+        else { $fail++; "FAIL Set-LockedAcl -Directory:${dir}: $($rules | ForEach-Object { "$($_.IdentityReference) $($_.InheritanceFlags)" })" }
+    }
+    Remove-Item function:Set-Acl
 }
 $reg = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Register-ScheduledTask' }, $true)
 $del = @($calls | Where-Object { $_.Extent.Text -match '^Invoke-AppCmd delete backup' })

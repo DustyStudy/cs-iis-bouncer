@@ -35,8 +35,21 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
 // (that failure would let the request through uninspected) and hides anything after '#':
 // "%uXXXX" (a UTF-16 unit or surrogate pair, as ASP.NET decodes it) becomes the %XX-encoded UTF-8
-// bytes, any other stray '%' becomes "%25", and '#' becomes "%23".
-std::string EscapeStrayPercent(const std::string& uri);
+// bytes, any other stray '%' becomes "%25", and '#' becomes "%23" (unless escapeHash is false, as for
+// a form body, which ASP.NET's Request.Form decodes the same way, %uXXXX included).
+std::string EscapeStrayPercent(const std::string& uri, bool escapeHash = true);
+
+// True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
+bool IsFormUrlencoded(const std::string& contentType);
+
+// True when Content-Type names a charset other than utf-8, us-ascii, iso-8859-1 or windows-1252, or
+// names one more than once: ASP.NET decodes the body with it (ibm037, utf-16, utf-7...), AppSec does not.
+// A byte outside printable ASCII (tab allowed) in Content-Type is unsafe too.
+bool UnsafeBodyCharset(const std::string& contentType);
+
+// True when x-up-devcap-post-charset is sent more than once or names a charset outside that list:
+// ASP.NET prefers it to the Content-Type charset, for the body and the query string, body or not.
+bool UnsafeDevcapCharset(const Headers& headers);
 
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);

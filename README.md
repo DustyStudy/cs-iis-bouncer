@@ -53,6 +53,19 @@ headers is 7-bit ASCII: bytes 0x80-0xFF in the URI, host, user agent and forward
 are sent as `%XX`. If WinHTTP still refuses to send a request's headers, the request is treated as
 a detection (event 1000/1001), not a failure.
 
+Bodies: for `Content-Type: application/x-www-form-urlencoded...` AppSec gets a copy of the body
+with `%uXXXX` and stray `%` translated the same way (`#` is left alone), because ASP.NET's
+`Request.Form` decodes `%uXXXX` too; the application still gets the original bytes. A stray `%`
+becomes `%25`, so that copy can be up to 3x the inspected body: AppSec's own request body limit
+must allow 3x `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
+A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`
+names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (for example
+`ibm037`, `utf-16`, `utf-7`), names `charset` more than once, or holds a byte outside printable
+ASCII, is treated as a detection without asking AppSec. So is any request, body or not, whose
+`x-up-devcap-post-charset` header names a charset outside that list or is sent twice (ASP.NET
+prefers that header for `UP...` user agents). ASP.NET would decode the body and the query string
+with that charset, which AppSec cannot read. The event says `charset AppSec cannot read`.
+
 ## Install
 
 Needs: IIS 7.5+ (Windows Server 2012 R2 or newer), CrowdSec for Windows with the AppSec
@@ -141,8 +154,13 @@ the app pools recycle.
   request wait up to the entity-body timeout (120 s), with or without this module. Windows Server
   has no such limit: on Server 2022, 30 stalled uploads from one address left the site answering
   in 0.2 s (8 held, the rest got 503 from the per-client limit).
-- Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
-  buffer that grows up to `max_body_bytes` only as data arrives.
+- Bodies are read into a 16 KiB buffer that doubles, up to `max_body_bytes`, only as data
+  arrives (a large `Content-Length` alone costs nothing). While a buffer grows, old and new
+  briefly coexist, so a read can peak at about 2x `max_body_bytes`; once read, the body is kept in
+  request memory (its own size) until the request ends. A form body's inspection copy (see
+  Bodies above) adds up to 3x more while AppSec is asked, so a form request peaks at about 4x.
+- A charset declared inside a multipart part's own headers is not checked; only the request's
+  `Content-Type` charset is.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
   5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. Timeouts and
   error statuses from AppSec fail only that request. Connection errors do not count while any

@@ -23,6 +23,8 @@ if "%1"=="x64" (
   set CFLAGS=%CFLAGS% /guard:ehcont
   set LFLAGS=%LFLAGS% /HIGHENTROPYVA /CETCOMPAT /guard:ehcont
 )
+rem Explicit /SAFESEH makes the x86 link fail instead of silently dropping the SafeSEH table.
+if "%1"=="x86" set LFLAGS=%LFLAGS% /SAFESEH
 cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" %LFLAGS% winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
 cl %CFLAGS% "%ROOT%tests\test_logic.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_logic.exe" || exit /b 1
 echo [%1] unit tests:

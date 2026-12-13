@@ -106,10 +106,38 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
         if (colon == std::string::npos) { err("expected 'key: value'"); continue; }
         std::string key = Lower(Trim(line.substr(0, colon)));
         std::string val = Trim(line.substr(colon + 1));
-        if (val.size() >= 2 && (val[0] == '"' || val[0] == '\'') && val.back() == val[0]) {
-            val = val.substr(1, val.size() - 2);
+        if (!val.empty() && (val[0] == '"' || val[0] == '\'')) {
+            // Quoted, with YAML's '' (single) and \" or \\ (double) escapes; only whitespace and a '#'
+            // comment may follow the closing quote. Other backslash escapes are kept as written.
+            char q = val[0];
+            std::string out;
+            size_t i = 1;
+            bool closed = false;
+            for (; i < val.size(); ++i) {
+                char ch = val[i];
+                if (q == '\'' && ch == '\'' && i + 1 < val.size() && val[i + 1] == '\'') {
+                    out += ch;
+                    ++i;
+                } else if (q == '"' && ch == '\\' && i + 1 < val.size() && (val[i + 1] == '"' || val[i + 1] == '\\')) {
+                    out += val[++i];
+                } else if (ch == q) {
+                    closed = true;
+                    break;
+                } else {
+                    out += ch;
+                }
+            }
+            std::string rest = closed ? Trim(val.substr(i + 1)) : "x";
+            if (!rest.empty() && rest[0] != '#') {
+                err("bad quoting for '" + key + "'");
+                continue;
+            }
+            val = out;
         } else {
-            size_t hash = val.find(" #");
+            // A comment starts at a '#' that begins the value or follows a space or tab.
+            size_t hash = val.find('#');
+            while (hash != std::string::npos && hash > 0 && val[hash - 1] != ' ' && val[hash - 1] != '\t')
+                hash = val.find('#', hash + 1);
             if (hash != std::string::npos) val = Trim(val.substr(0, hash));
         }
 
@@ -230,11 +258,11 @@ void AppendPctUtf8(std::string* out, unsigned long cp) {
 
 }  // namespace
 
-std::string EscapeStrayPercent(const std::string& uri) {
+std::string EscapeStrayPercent(const std::string& uri, bool escapeHash) {
     std::string out;
     for (size_t i = 0; i < uri.size(); ++i) {
         char c = uri[i];
-        if (c == '#') {  // Go would put the rest in Fragment, which AppSec does not inspect
+        if (c == '#' && escapeHash) {  // Go would put the rest in Fragment, which AppSec does not inspect
             out += "%23";
             continue;
         }
@@ -302,6 +330,55 @@ Verdict MapStatus(unsigned status) {
     if (status == 200) return Verdict::Allow;
     if (status == 403) return Verdict::Block;
     return Verdict::Failure;  // 401 bad key, 500 engine error, 0 timeout/unreachable, anything unexpected
+}
+
+bool IsFormUrlencoded(const std::string& contentType) {
+    return StartsWithI(Trim(contentType), "application/x-www-form-urlencoded");  // ASP.NET prefix-matches too
+}
+
+namespace {
+bool SafeCharset(const std::string& lower) {
+    return lower == "utf-8" || lower == "us-ascii" || lower == "iso-8859-1" || lower == "windows-1252";
+}
+}  // namespace
+
+bool UnsafeBodyCharset(const std::string& contentType) {
+    // ASP.NET skips any Char.IsWhiteSpace (U+0085, U+00A0, CR, LF...) around '=': a Content-Type with a
+    // byte outside printable ASCII plus tab is not parsed here, it is unsafe.
+    for (unsigned char u : contentType)
+        if (u >= 0x7F || (u < 0x20 && u != '\t')) return true;
+    // Looser than ASP.NET's own lookup (any "charset" then '='), so it never finds fewer than ASP.NET.
+    std::string l = Lower(contentType);
+    int found = 0;
+    bool unsafe = false;
+    for (size_t at = l.find("charset"); at != std::string::npos; at = l.find("charset", at + 1)) {
+        size_t i = l.find_first_not_of(" \t", at + 7);
+        if (i == std::string::npos || l[i] != '=') continue;
+        i = l.find_first_not_of(" \t", i + 1);
+        std::string v;
+        if (i != std::string::npos && l[i] == '"') {
+            size_t e = l.find('"', i + 1);
+            v = e == std::string::npos ? "\"" : l.substr(i + 1, e - i - 1);
+        } else if (i != std::string::npos) {
+            v = l.substr(i, l.find_first_of(" \t;,", i) - i);
+        }
+        ++found;
+        unsafe |= !SafeCharset(v);
+    }
+    return found > 1 || unsafe;
+}
+
+bool UnsafeDevcapCharset(const Headers& headers) {
+    // ASP.NET reads this header before the Content-Type charset (when the User-Agent starts with "UP"),
+    // body or not, and decodes the query string with it too; it is checked here for any User-Agent.
+    int found = 0;
+    bool unsafe = false;
+    for (const auto& h : headers) {
+        if (Lower(h.first) != "x-up-devcap-post-charset") continue;
+        ++found;
+        unsafe |= !SafeCharset(Lower(Trim(h.second)));
+    }
+    return found > 1 || unsafe;
 }
 
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {

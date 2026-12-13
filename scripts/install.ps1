@@ -77,24 +77,29 @@ Assert-NoLink (Split-Path $ConfigDir), $ConfigDir, $ConfigPath
 Assert-TrustedOwner (Split-Path $ConfigDir) 'folder'
 Assert-TrustedOwner $ConfigDir 'folder'
 # Owner Administrators and a protected ACL holding only SYSTEM:F, Administrators:F, IIS_IUSRS:RX;
-# every other entry, explicit or inherited, is dropped.
+# every other entry, explicit or inherited, is dropped. On the folder, IIS_IUSRS is not inherited: other
+# bouncers keep their API keys in this shared folder, and app pools must not read them. Our config gets its own ACL.
 function Set-LockedAcl([string]$Path, [switch]$Directory) {
     if ($Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity; $inherit = 'ContainerInherit, ObjectInherit' }
     else { $acl = New-Object Security.AccessControl.FileSecurity; $inherit = 'None' }
     $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($r in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-568', 'ReadAndExecute'))) {
+    foreach ($r in @(@('S-1-5-18', 'FullControl', $inherit), @('S-1-5-32-544', 'FullControl', $inherit), @('S-1-5-32-568', 'ReadAndExecute', 'None'))) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
-            [Security.Principal.SecurityIdentifier]$r[0], $r[1], $inherit, 'None', 'Allow')))
+            [Security.Principal.SecurityIdentifier]$r[0], $r[1], $r[2], 'None', 'Allow')))
     }
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
+$dirExisted = Test-Path -LiteralPath $ConfigDir
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
 # Again: a user may have created the folder since the first check. Ours is owned by Administrators.
 Assert-TrustedOwner $ConfigDir 'folder'
 # Links are checked right before each Set-LockedAcl: Set-Acl follows a link swapped in after an earlier check.
 Assert-NoLink $ConfigDir
-Set-LockedAcl $ConfigDir -Directory
+# A folder that already existed (CrowdSec or another bouncer made it) keeps its ACL: replacing it would cut
+# off sibling bouncers' services that read their config through an inherited entry. Our config has its own
+# protected ACL, an admin owner and the link checks, which do not depend on the folder's ACL.
+if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
 Assert-NoLink $ConfigDir, $ConfigPath
 # Everything from here to the scheduled task is one transaction: record what exists now, and the catch
 # block below puts back whatever was changed (config bytes, Event Log keys, IIS config, DLLs, hub script).
@@ -124,7 +129,8 @@ function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is no
     try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
     catch { Write-Verbose "no $section entry '$n' to remove" }  # 5.1 + Stop throws on appcmd's stderr
 }
-# Backups stay in admin-only places (inetsrv\backup, inetsrv, the locked config folder), never in TEMP: when
+# Backups stay in admin-only places (inetsrv\backup, inetsrv) or, for the Event Log exports, in the config
+# folder under a fresh GUID name (users there cannot change or replace a file we create), never in TEMP: when
 # run as SYSTEM, TEMP is C:\Windows\Temp, where any user can pre-create a folder and plant a file for the
 # rollback to copy in.
 $Backup = "crowdsec-iis-bouncer-$([guid]::NewGuid())"
@@ -219,8 +225,12 @@ max_body_bytes: 65536
     }
     # A loaded module DLL cannot be overwritten: stop IIS while copying (started again in finally).
     # Only services running now must be running again afterwards: an admin may have stopped one on purpose.
+    # With IIS already stopped nothing has the DLL loaded: no stop, and no start that would undo the admin's stop.
     $wasUp = @('WAS', 'W3SVC' | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
-    if ($Targets | Where-Object { Test-Path -LiteralPath $_.dst }) {
+    # iisreset /stop also stops FTP, logging, management and WAS-activated (net.tcp, MSMQ) services: restart exactly those that ran.
+    $iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorAction SilentlyContinue | ForEach-Object { $_; $_.DependentServices } |
+        Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+    if ($wasUp -and ($Targets | Where-Object { Test-Path -LiteralPath $_.dst })) {
         $iisStopped = $true  # also when /stop fails: it may have stopped some services
         iisreset /stop | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
@@ -280,7 +290,7 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
         catch { $failed += "IIS config (appcmd restore backup $Backup)"; Write-Warning "Could not restore the IIS config. $_" }
     }
     if ($dllsTouched) {
-        if (-not $iisStopped) {  # fresh install: a recycled w3wp may have loaded the new DLL
+        if (-not $iisStopped -and $wasUp) {  # fresh install: a recycled w3wp may have loaded the new DLL
             $iisStopped = $true
             iisreset /stop | Out-Null
             if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE)" }
@@ -323,10 +333,10 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
     }
 } finally {
     if ($iisStopped) {
-        iisreset /start | Out-Null
-        $code = $LASTEXITCODE
-        $down = @($wasUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
-        if ($code -ne 0 -or $down) { $iisDown = "iisreset /start exit $code, services not running: $($down -join ', ')" }
+        # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
+        Start-Service $iisUp -ErrorAction SilentlyContinue
+        $down = @($iisUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
+        if ($down) { $iisDown = "services not running: $($down -join ', ')" }
         else { Write-Host 'IIS started again' }
     }
 }
@@ -335,14 +345,14 @@ if ($backedUp) { $kept += "IIS config backup '$Backup' (appcmd restore backup $B
 $kept += @($Targets | ForEach-Object { $_.bak } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
 $kept += @($evSaved.Values | Where-Object { Test-Path -LiteralPath $_ })
 if (-not $installed) {
-    if ($iisDown) { $failed += "IIS did not start ($iisDown): run iisreset /start" }
+    if ($iisDown) { $failed += "IIS did not start ($iisDown): start them with Start-Service" }
     if ($failed) { Write-Warning "ROLLBACK INCOMPLETE: restore these manually:`n  $($failed -join "`n  ")" }
     else { Write-Warning 'Install did not complete and was rolled back (see warnings above).' }
     if ($kept) { Write-Warning "Backups kept:`n  $($kept -join "`n  ")" }
     exit 1
 }
 if ($iisDown) {
-    Write-Warning "Installed, but IIS did not start ($iisDown). Run iisreset /start. Backups kept:`n  $($kept -join "`n  ")"
+    Write-Warning "Installed, but IIS did not start ($iisDown). Start them with Start-Service. Backups kept:`n  $($kept -join "`n  ")"
     exit 1
 }
 # Commit: everything succeeded, drop the backups.

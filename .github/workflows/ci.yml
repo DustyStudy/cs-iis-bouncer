@@ -79,7 +79,7 @@ jobs:
             if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $hash) { throw "checksum mismatch: $file" }
             "ok   $file"
           }
-      - name: Verify CFG, ASLR, DEP, CET, EH continuation, static CRT
+      - name: Verify CFG, ASLR, DEP, CET, EH continuation, SafeSEH (x86), /GS flags, static CRT
         shell: pwsh
         run: ./tests/check-binary.ps1 -OutDir artifact
 

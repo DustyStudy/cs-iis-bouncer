@@ -8,6 +8,7 @@
 #include <httpserv.h>
 
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -468,13 +469,13 @@ private:
                 return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
             }
             DWORD cap = g_cfg.max_body_bytes;
-            bool knownLength = contentLength > 0 && !chunked;
-            if (knownLength && contentLength < cap) cap = contentLength;
-            // Unknown length (chunked, HTTP/2 without Content-Length): start small and double as the
-            // body arrives, so a request that sends nothing does not cost max_body_bytes.
-            DWORD size = (knownLength || cap < kBodyStart) ? cap : kBodyStart;
-            body = ctx->AllocateRequestMemory(size);
-            if (!body) return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri.ip + " uri=" + Cap(ri.uri));
+            if (contentLength > 0 && !chunked && contentLength < cap) cap = contentLength;
+            // Start small and double as bytes arrive, so a request that claims (Content-Length) or may send
+            // a large body but sends nothing does not cost max_body_bytes. The buffer is on the heap and
+            // freed here: request memory would keep every outgrown buffer until the request ends.
+            DWORD size = cap < kBodyStart ? cap : kBodyStart;
+            std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[size]);
+            if (!buf) return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri.ip + " uri=" + Cap(ri.uri));
             const char* readFailure = nullptr;
             unsigned long readHr = 0;
             ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
@@ -485,18 +486,18 @@ private:
                 }
                 if (bodyLen == size) {
                     DWORD bigger = size > cap / 2 ? cap : size * 2;
-                    void* grown = ctx->AllocateRequestMemory(bigger);
+                    std::unique_ptr<BYTE[]> grown(new (std::nothrow) BYTE[bigger]);
                     if (!grown) {
                         readFailure = "cannot grow the body buffer";
                         break;
                     }
-                    memcpy(grown, body, bodyLen);
-                    body = grown;
+                    memcpy(grown.get(), buf.get(), bodyLen);
+                    buf = std::move(grown);
                     size = bigger;
                 }
                 DWORD got = 0;
                 BOOL pending = FALSE;
-                HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, size - bodyLen, FALSE, &got, &pending);
+                HRESULT hr = req->ReadEntityBody(buf.get() + bodyLen, size - bodyLen, FALSE, &got, &pending);
                 if (hr == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) || (hr == S_OK && got == 0)) {
                     // A part of a body must not be inspected as if it were all of it.
                     if (csb::PrematureEof(contentLength, chunked, bodyLen)) readFailure = "request body ended before Content-Length";
@@ -511,13 +512,19 @@ private:
                 *bodyHeld = true;  // only once bytes were really consumed
             }
             // Put the bytes back before anything that can throw, so a request that continues keeps its body.
-            if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
+            // InsertEntityBody keeps the pointer until the request ends, so the bytes move to request memory.
+            if (bodyLen) {
+                body = ctx->AllocateRequestMemory(bodyLen);
+                if (body) memcpy(body, buf.get(), bodyLen);
+            }
+            buf.reset();
+            if (bodyLen && (!body || FAILED(req->InsertEntityBody(body, bodyLen)))) {
                 // The application would get a truncated body, so end the request even in log_only.
                 LONG dropped = 0;
                 try {  // the 500 must happen even if building the log line fails
                     if (ShouldLog(&g_bodyLostLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
                         Log(EVENTLOG_ERROR_TYPE, kEvFailure,
-                            "InsertEntityBody failed; request body lost, request answered 500 ip=" + ri.ip +
+                            "cannot put the request body back; request body lost, request answered 500 ip=" + ri.ip +
                                 " uri=" + Cap(ri.uri) + Suppressed(dropped));
                 } catch (...) {
                 }
@@ -538,11 +545,26 @@ private:
         QueryPerformanceCounter(&t0);
         LONG64 now = static_cast<LONG64>(GetTickCount64());
         unsigned status = 0;
-        bool localReject = false;
+        std::string ct = Known(raw, HttpHeaderContentType);
+        // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
+        // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
+        // bytes and would see nothing, so a charset it cannot read is a detection.
+        bool badCharset = (hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers);
+        bool localReject = badCharset;
+        // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
+        // with those translated (the application keeps the original bytes).
+        const void* inspect = body;
+        DWORD inspectLen = bodyLen;
+        std::string form;
+        if (bodyLen && csb::IsFormUrlencoded(ct)) {
+            form = csb::EscapeStrayPercent(std::string(static_cast<const char*>(body), bodyLen), false);
+            inspect = form.data();
+            inspectLen = static_cast<DWORD>(form.size());
+        }
         std::string cookedUri;
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
-        if (now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen, &localReject);
+        if (!badCharset && now >= Load64(&g_skipUntil)) {
+            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
@@ -556,7 +578,7 @@ private:
                 rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
                 unsigned cookedStatus =
-                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), body, bodyLen, &localReject);
+                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }
@@ -578,7 +600,11 @@ private:
             if (ShouldLog(&g_verdictLog, now, 4000, 20, &dropped))
                 Log(EVENTLOG_WARNING_TYPE, block ? kEvBlocked : kEvDetected,
                     std::string(block ? "blocked" : "detected (log_only, not blocked)") +
-                        (localReject ? ": appsec request rejected locally (invalid header)" : "") + detail +
+                        (badCharset ? ": charset AppSec cannot read (Content-Type or x-up-devcap-post-charset)"
+                                      " content_type=" + Cap(ct)
+                         : localReject ? std::string(": appsec request rejected locally (invalid header)")
+                                       : std::string()) +
+                        detail +
                         Suppressed(dropped));
         } else {
             block = g_cfg.failure_blocks && !g_cfg.log_only;

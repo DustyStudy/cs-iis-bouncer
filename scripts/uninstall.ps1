@@ -10,7 +10,8 @@ $ErrorActionPreference = 'Stop'
 
 $Name       = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
-$ConfigPath = Join-Path $env:ProgramData 'CrowdSec\bouncers\crowdsec-iis-bouncer.yaml'
+$ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
+$ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 
@@ -19,14 +20,16 @@ if (Test-Path $AppCmd) {
     $sections = 'system.webServer/modules', 'system.webServer/globalModules'
     foreach ($n in $Name, "${Name}32") {
         foreach ($s in $sections) {
-            & $AppCmd set config "/section:$s" "/-[name='$n']" /commit:apphost | Out-Null
-            # Non-zero also when the entry is already absent; the listing below decides.
-            if ($LASTEXITCODE -ne 0) { Write-Verbose "appcmd removal of $n from $s exited $LASTEXITCODE" }
+            # Fails, with an error on stderr, also when the entry is already absent; the listing below decides.
+            # try: 5.1 + Stop throws on that stderr in hosts such as ISE and remoting.
+            try { & $AppCmd set config "/section:$s" "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
+            catch { Write-Verbose "appcmd removal of $n from $s failed: $_" }
         }
     }
     foreach ($s in $sections) {
-        $out = & $AppCmd list config "/section:$s" | Out-String
-        if ($LASTEXITCODE -ne 0) { $left += "IIS module registration: could not list $s (appcmd exit $LASTEXITCODE)" }
+        $out = $null
+        try { $out = & $AppCmd list config "/section:$s" | Out-String } catch { Write-Verbose "appcmd list $s failed: $_" }
+        if ($null -eq $out -or $LASTEXITCODE -ne 0) { $left += "IIS module registration: could not list $s (appcmd exit $LASTEXITCODE)" }
         elseif ($out -match "name=`"$Name") { $left += "IIS module registration: $Name is still in $s" }
     }
     if (-not $left) { Write-Host 'Removed IIS module registration' }
@@ -43,26 +46,44 @@ foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
 }
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
-$paths = @($InstallDir) + ('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+$dlls = @('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+# Also what a rolled-back install keeps: .bak DLLs, IIS config backups (restoring one would re-register
+# the module) and Event Log key exports.
+# Only our exact names, never a link: the config folder may be one users can write to (CrowdSec or another
+# bouncer made it), and Remove-Item -Recurse in 5.1 follows a junction. The exports are deleted with
+# File.Delete, which neither recurses nor follows a link swapped in after this listing.
+$guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+$regs = @(Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName })
+$paths = @($InstallDir) + $dlls + @($dlls | ForEach-Object { "$_.bak" }) +
+    @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
 $iisStopped = $false
 # Only services running now must be running again afterwards: an admin may have stopped one on purpose.
+# With IIS already stopped nothing has the DLL loaded: no stop, and no start that would undo the admin's stop.
 $wasUp = @('WAS', 'W3SVC' | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
-if ((Test-Path $AppCmd) -and ($paths | Where-Object { Test-Path $_ })) {
+# iisreset /stop also stops FTP, logging, management and WAS-activated (net.tcp, MSMQ) services: restart exactly those that ran.
+$iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorAction SilentlyContinue | ForEach-Object { $_; $_.DependentServices } |
+    Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+if ($wasUp -and (Test-Path $AppCmd) -and ($dlls | Where-Object { Test-Path $_ })) {
     $iisStopped = $true  # also when /stop fails: it may have stopped some services
     iisreset /stop | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE); files still in use are listed at the end." }
 }
 try {
     foreach ($p in $paths) {
-        if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction Continue }
-        if (Test-Path $p) { $left += "$p (in use? Run iisreset /stop, delete it, then iisreset /start)" }
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Continue }
+        if (Test-Path -LiteralPath $p) { $left += "$p (in use? Run iisreset /stop, delete it, then start the IIS services)" }
+    }
+    foreach ($f in $regs) {
+        try { [IO.File]::Delete($f) } catch { $left += "$f ($($_.Exception.Message))" }
     }
 } finally {
     if ($iisStopped) {
-        iisreset /start | Out-Null
-        $code = $LASTEXITCODE
-        $down = @($wasUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
-        if ($code -ne 0 -or $down) { $left += "IIS did not start (iisreset /start exit $code, services not running: $($down -join ', ')): run iisreset /start" }
+        # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
+        Start-Service $iisUp -ErrorAction SilentlyContinue
+        $down = @($iisUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
+        if ($down) { $left += "IIS did not start (services not running: $($down -join ', ')): start them with Start-Service" }
         else { Write-Host 'IIS started again' }
     }
 }
