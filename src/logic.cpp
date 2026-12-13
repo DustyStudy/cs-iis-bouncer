@@ -676,7 +676,7 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
         }
         if (rest.substr(0, open.size()) != open) {
             bool cut = truncated && rest.size() < close.size() &&
-                       (open.compare(0, rest.size(), rest) == 0 || (pos > 0 && close.compare(0, rest.size(), rest) == 0));
+                       (open.compare(0, rest.size(), rest) == 0 || close.compare(0, rest.size(), rest) == 0);
             return !cut;
         }
         // Part headers: CRLF lines up to an empty one, at most 8 KB; exactly one Content-Disposition, at

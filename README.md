@@ -217,7 +217,7 @@ the app pools recycle.
     For a non-ASCII file name .NET writes F as `=?utf-8?B?...?=`; that is accepted only when it
     decodes to exactly the `filename*` bytes;
     at most one `Content-Type` whose only allowed parameter is `charset=utf-8`, `us-ascii` or
-    `iso-8859-1` (space after `;` optional); at most one `Content-Length` (digits only: OkHttp,
+    `iso-8859-1` (space after `;` optional); at most one `Content-Length` (1 to 19 digits: OkHttp,
     Guzzle, Spring); at most one `Content-Transfer-Encoding: 8bit` or `binary` (Apache
     HttpClient).
   - N and F are double-quoted with no backslash or control byte, or unquoted tokens. N is not

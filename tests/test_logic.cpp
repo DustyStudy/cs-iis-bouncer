@@ -504,6 +504,8 @@ int main() {
         // An empty form (FormData with no entries; Go's Writer.Close() with no parts).
         CHECK(!bad(mp + wk, "--" + wk + "--\r\n"));
         CHECK(!bad(mp + "b1", "--b1--"));
+        CHECK(!badCut(mp + "b1", "--b1-"));  // empty form cut inside its close delimiter
+        CHECK(bad(mp + "b1", "--b1-"));
         CHECK(!bad(mp + "b1", "\r\n--b1--\r\n"));
         CHECK(bad(mp + "b1", "--b1--x"));
         CHECK(bad(mp + "b1", "--b1--\r\n\r\n"));

@@ -403,6 +403,7 @@ max_body_bytes: 65536
     # 5. Daily hub update so new virtual-patching rules arrive without manual work. Last step of the
     #    transaction: Register-ScheduledTask is one call, so if it fails the previous task is unchanged and
     #    only the hub script needs restoring; the whole install is rolled back.
+    $installDirExisted = Test-Path -LiteralPath $InstallDir
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     $hubExisted = Test-Path -LiteralPath $hubScript
     $prevHub = $null
@@ -451,6 +452,9 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
             try {
                 if ($hubExisted) { [IO.File]::WriteAllBytes($hubScript, $prevHub) }
                 elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
+                # A folder this run created goes too, but only while empty (never a recursive delete).
+                if (-not $installDirExisted -and (Test-Path -LiteralPath $InstallDir -PathType Container) -and
+                    -not (Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-Item -LiteralPath $InstallDir -Force }
             } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
         }
         # Config not restored: the module may still be registered and loaded. Keep what it needs, as uninstall.ps1 does
