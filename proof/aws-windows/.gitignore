@@ -1,0 +1,6 @@
+*.tfvars
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+artifact/
