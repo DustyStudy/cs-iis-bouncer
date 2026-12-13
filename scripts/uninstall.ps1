@@ -16,8 +16,8 @@ $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 
 if (Test-Path $AppCmd) {
     foreach ($n in $Name, "${Name}32") {
-        & $AppCmd set config -section:system.webServer/modules "/-[name='$n']" /commit:apphost | Out-Null
-        & $AppCmd set config -section:system.webServer/globalModules "/-[name='$n']" /commit:apphost | Out-Null
+        & $AppCmd set config /section:system.webServer/modules "/-[name='$n']" /commit:apphost | Out-Null
+        & $AppCmd set config /section:system.webServer/globalModules "/-[name='$n']" /commit:apphost | Out-Null
     }
     Write-Host 'Removed IIS module registration'
 }

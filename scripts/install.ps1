@@ -92,14 +92,14 @@ function Invoke-AppCmd {
     if ($LASTEXITCODE -ne 0) { throw "appcmd $($args -join ' ') failed ($LASTEXITCODE): $out" }
 }
 function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is not an error
-    & $AppCmd set config -section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null
+    & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null
 }
 foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype installs
     Remove-AppCmdEntry system.webServer/modules $n
     Remove-AppCmdEntry system.webServer/globalModules $n
 }
-Invoke-AppCmd set config -section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
-Invoke-AppCmd set config -section:system.webServer/modules "/+[name='$Name',lockItem='true']" /commit:apphost
+Invoke-AppCmd set config /section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
+Invoke-AppCmd set config /section:system.webServer/modules "/+[name='$Name',lockItem='true']" /commit:apphost
 Write-Host "Registered IIS module $Name"
 
 # 5. Daily hub update so new virtual-patching rules arrive without manual work.
