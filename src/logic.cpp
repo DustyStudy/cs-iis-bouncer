@@ -537,6 +537,16 @@ size_t AspNetAttr(const std::string& lower, const std::string& attr) {
     return std::string::npos;
 }
 
+// Where classic ASP.NET's multipart parser (System.Web ExtractValueFromContentDispositionHeader) finds attr
+// in a lower-cased line from index from, quoted values included: the first " attr=", else the first
+// ";attr=", else the first "attr=". Returns the index of attr itself.
+size_t SystemWebAttr(const std::string& lower, size_t from, const std::string& attr) {
+    size_t i = lower.find(" " + attr + "=", from);
+    if (i == std::string::npos) i = lower.find(";" + attr + "=", from);
+    if (i != std::string::npos) return i + 1;
+    return lower.find(attr + "=", from);
+}
+
 // A part's Content-Disposition line: Go treats a part as a file (its value not in ARGS_POST) when it
 // finds a filename, ASP.NET only for a quoted filename="..." (RFC 2231 filename* is unknown to it). Both
 // must also read the same field name. *isFile: ASP.NET Core takes the part as a file only when the
@@ -560,6 +570,9 @@ bool UnsafeDisposition(const std::string& line, bool* isFile) {
         if (p.name == "filename") file = &p;
     }
     if (!name || (file && !file->quoted)) return true;
+    // System.Web reads a value as quoted only when '"' directly follows '=' (name= "cmd" is "\"cmd\"" there).
+    for (const Param* p : {name, file})
+        if (p && p->quoted && line[p->end - 3 - p->value.size()] != '=') return true;
     *isFile = file && !file->value.empty();
     // ASP.NET reads an unquoted value up to a space or ',' and trims a quoted one; Go does neither.
     if (name->quoted ? TrimChanges(name->value) : (name->end < line.size() && line[name->end] != ' ')) return true;
@@ -573,6 +586,22 @@ bool UnsafeDisposition(const std::string& line, bool* isFile) {
     size_t last = file && file->start > name->start ? file->start : name->start;
     for (size_t k = 0; k < last; ++k)
         if (static_cast<unsigned char>(line[k]) >= 0x80) return true;
+    // System.Web searches differently (" name=" anywhere first), so its first match must be Go's too.
+    if (SystemWebAttr(lower, n + 1, "name") != name->start ||
+        SystemWebAttr(lower, n + 1, "filename") != (file ? file->start : std::string::npos))
+        return true;
+    // Its search is culture-sensitive as well (a soft hyphen in "na\xADme=" is ignored): a non-ASCII byte
+    // may only sit in the quoted name or filename value, and that value may not hold the '=' every pattern
+    // ends with, unless both parameters exist and follow a space: then the first-tried " attr=" pattern
+    // matches each real parameter, which (by the check above) comes before any value holding non-ASCII.
+    bool spaced = file && line[name->start - 1] == ' ' && line[file->start - 1] == ' ';
+    for (size_t k = n + 1; k < line.size(); ++k) {
+        if (static_cast<unsigned char>(line[k]) < 0x80) continue;
+        const Param* in = nullptr;
+        for (const Param* p : {name, file})
+            if (p && p->quoted && k >= p->end - 1 - p->value.size() && k < p->end - 1) in = p;
+        if (!in || (!spaced && in->value.find('=') != std::string::npos)) return true;
+    }
     return false;
 }
 }  // namespace

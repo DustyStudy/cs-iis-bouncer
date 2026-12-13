@@ -421,6 +421,19 @@ int main() {
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; x=\"a name=cmd b\"; name=\"safe\"")));
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a filename=x\"")));
         CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"my name.txt\"")));
+        // System.Web takes the first " name=" anywhere (here inside z, after the real one) before ";name=".
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data;name=\"x\"; z=\" name=q;\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data;name=\"x\"; z=\" na\xC2\xAD" "me=q;\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; filename=\"a\";\tname=\"x\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"\xE5\x90\x8D=x\"")));
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; filename=\"a.txt\"; name=\"f\"")));
+        // System.Web reads name= "cmd" unquoted, as "\"cmd\"".
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name= \"cmd\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\t\"a.txt\"")));
+        // Non-ASCII '=' in the later value: allowed only when both parameters follow a space.
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"caf\xC3\xA9=1.jpg\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data;name=\"f\"; filename=\"caf\xC3\xA9=1.jpg\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\";filename=\"x na\xC2\xAD" "me=q\"")));
         // Field names: required, not trimmed by ASP.NET, unquoted only up to a space; type form-data only.
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; filename=\"a.txt\"")));
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\" cmd\"")));

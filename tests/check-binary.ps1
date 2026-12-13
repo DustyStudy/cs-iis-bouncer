@@ -1,6 +1,6 @@
 # Verifies the hardening of the built DLLs with dumpbin; exits 1 if anything is missing.
 # /GS, /sdl and /Qspectre leave no marker in the PE file, so the build flags are checked instead (for /GS also
-# any /GS- in build.cmd and safebuffers / strict_gs_check(off) in src); /WX keeps their warnings fatal.
+# any /GS- in build.cmd and per-function /GS, CFG and Spectre opt-outs in src); /WX keeps their warnings fatal.
 # x86 also needs a SafeSEH table.
 param([string]$OutDir = (Join-Path (Split-Path $PSScriptRoot) 'out'))
 $ErrorActionPreference = 'Stop'
@@ -23,14 +23,14 @@ $allowedImports = 'WINHTTP.dll', 'WS2_32.dll', 'ADVAPI32.dll', 'KERNEL32.dll'
 $fail = 0
 # /GS leaves no reliable PE marker (the static CRT always provides a Security Cookie), so check the build flags.
 $cflags = Select-String -Path (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Pattern '^set CFLAGS=' | Select-Object -First 1
-if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -notmatch '/GS-') { 'ok   build.cmd sets /GS /sdl' }
-else { $fail++; 'FAIL build.cmd CFLAGS lack /GS or /sdl, or set /GS-' }
-# cl lets a later /GS- win, and source can opt functions out, so look everywhere for an opt-out.
+if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -match '(?<=\s)/Qspectre(?=\s)' -and $cflags.Line -notmatch '/GS-') { 'ok   build.cmd sets /GS /sdl /Qspectre' }
+else { $fail++; 'FAIL build.cmd CFLAGS lack /GS, /sdl or /Qspectre, or set /GS-' }
+# cl lets a later off flag win (on any set CFLAGS line), and source can opt functions out of /GS, CFG (image flags stay set) or /Qspectre, so look everywhere.
 $root = Split-Path $PSScriptRoot
-$gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern '/GS-' -SimpleMatch) +
-         @(Get-ChildItem (Join-Path $root 'src') -Recurse -File | Select-String -Pattern 'safebuffers|strict_gs_check\s*\(\s*(push\s*,\s*)?off')
-if ($gsOff) { $fail++; $gsOff | ForEach-Object { "FAIL /GS turned off: $($_.Path):$($_.LineNumber)" } }
-else { 'ok   no /GS-, safebuffers or strict_gs_check(off)' }
+$gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern '/GS-|/sdl-|/Qspectre-|/guard:cf-|/guard:ehcont-') +
+         @(Get-ChildItem (Join-Path $root 'src') -Recurse -File | Select-String -Pattern 'safebuffers|strict_gs_check\s*\(\s*(push\s*,\s*)?off|guard\s*\(\s*(nocf|ignore)|spectre\s*\(\s*nomitigation')
+if ($gsOff) { $fail++; $gsOff | ForEach-Object { "FAIL hardening opt-out: $($_.Path):$($_.LineNumber)" } }
+else { 'ok   no /GS-, /sdl-, /Qspectre-, /guard:cf-, /guard:ehcont-, safebuffers, strict_gs_check(off), guard(nocf|ignore) or spectre(nomitigation)' }
 
 foreach ($arch in 'x64', 'x86') {
     $dll = Join-Path $OutDir "$arch\crowdsec-iis-bouncer.dll"

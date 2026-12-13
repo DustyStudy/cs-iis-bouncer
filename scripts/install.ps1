@@ -47,6 +47,16 @@ $TaskName   = 'CrowdSec hub upgrade'
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
+# IIS Shared Configuration: appcmd and Microsoft.Web.Administration would register the module in the farm's shared
+# applicationHost.config, but the DLLs are copied to this server only; every other node's app pools would fail (503).
+function Test-SharedConfig([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    ([xml][IO.File]::ReadAllText($Path)).configuration.configurationRedirection.enabled -eq 'true'
+}
+if (Test-SharedConfig (Join-Path $WinDir 'system32\inetsrv\config\redirection.config')) {
+    # Every node needs the DLLs, the locked config with an api_key and the Event Log source; without the config the module passes everything.
+    throw "IIS Shared Configuration is enabled; this script does not support it. Every farm node needs the DLLs, its own $ConfigPath (locked ACL, valid api_key) and the 'CrowdSec IIS Bouncer' Event Log source, or the module inspects nothing. On each node: turn off Shared Configuration, run this script, turn Shared Configuration back on. Then copy the $Name globalModules and modules entries (with lockItem) from a node's local applicationHost.config into the shared one."
+}
 
 # 1. Binaries go next to IIS's own modules: 64-bit pools load System32\inetsrv, and WOW64 redirects
 #    32-bit pools to SysWOW64\inetsrv. One module entry then serves both, with no spaces in its path.
@@ -327,7 +337,9 @@ max_body_bytes: 65536
     $evTouched = $true
     Remove-Item -Recurse -Force "$evRoot\Application\crowdsec-iis-bouncer" -ErrorAction SilentlyContinue
     New-Item -Force "$logKey\crowdsec-iis-bouncer" | Out-Null
-    New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value 20971520 | Out-Null  # 20 MB
+    # 20 MB at least; a larger size an admin set (wevtutil sl /ms) is kept on a re-run. A DWORD of 2 GB or more may read as a negative Int32.
+    $maxSize = (Get-ItemProperty $logKey -Name MaxSize -ErrorAction SilentlyContinue).MaxSize
+    if ($null -eq $maxSize -or ($maxSize -ge 0 -and $maxSize -lt 20971520)) { New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value 20971520 | Out-Null }
     # Events hold client URIs: only admins and Event Log Readers may read the log (the default lets
     # interactive and batch users read it). Rights: 0x1 read, 0x2 write, 0x4 clear.
     $sd = 'O:BAG:SYD:' +

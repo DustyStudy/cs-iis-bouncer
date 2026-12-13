@@ -19,6 +19,7 @@
 #  7. install.ps1 pipes no config text or key into a cmdlet (Module Logging), rechecks the config folder's parent
 #     after creating it, and both scripts take ProgramData from HKLM ProfileList (as the module) and Windows from
 #     the system folder, not from the environment; Get-ConfigValue folds ASCII case only.
+#  8. install.ps1 refuses IIS Shared Configuration and keeps a larger Event Log MaxSize on a re-run.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -73,7 +74,7 @@ else {
 
 # 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
 $fns = @{}
-foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus') {
+foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -105,6 +106,34 @@ if ($fns['Assert-PeDll']) {
         if ($ok -eq $e[2]) { "ok   Assert-PeDll $(Split-Path -Leaf $e[0]) 0x$('{0:X}' -f $e[1]) -> $($e[2])" }
         else { $fail++; "FAIL Assert-PeDll $($e[0]) 0x$('{0:X}' -f $e[1]): expected $($e[2])" }
     }
+}
+if ($fns['Test-SharedConfig']) {
+    # IIS Shared Configuration (redirection.config enabled) puts the registration in a farm-wide file: install must refuse.
+    $rc = Join-Path ([IO.Path]::GetTempPath()) "redir-$([guid]::NewGuid()).xml"
+    $got = foreach ($x in '<configuration><configurationRedirection enabled="true" path="\\s\c" /></configuration>',
+                          '<configuration><configurationRedirection enabled="True" /></configuration>',
+                          '<configuration><configurationRedirection /></configuration>', '<configuration />', $null) {
+        if ($null -eq $x) { Remove-Item -LiteralPath $rc -Force } else { [IO.File]::WriteAllText($rc, $x) }
+        [bool](Test-SharedConfig $rc)
+    }
+    if (($got -join ',') -eq 'True,True,False,False,False') { 'ok   Test-SharedConfig detects an enabled redirection.config' } else { $fail++; "FAIL Test-SharedConfig got: $($got -join ',')" }
+}
+$maxIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item2.Extent.Text -match '-Name MaxSize' }, $true)
+$maxGet = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Extent.Text -match '^\$maxSize = ' }, $true)
+if (-not $maxIf -or -not $maxGet) { $fail++; 'FAIL install.ps1: MaxSize must be set only through an if after $maxSize = ...' }
+else {
+    # A re-run keeps an admin's larger Event Log size (HKCU stands in for the log key: no admin rights needed).
+    $logKey = "HKCU:\Software\cs-iis-bouncer-test-$([guid]::NewGuid())"
+    $got = foreach ($v in $null, 1048576, 209715200, -1) {
+        New-Item -Force $logKey | Out-Null
+        if ($null -ne $v) { New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value $v | Out-Null }
+        . ([scriptblock]::Create($maxGet.Extent.Text)); . ([scriptblock]::Create($maxIf.Extent.Text))
+        (Get-ItemProperty $logKey).MaxSize
+        Remove-Item -LiteralPath $logKey -Force
+    }
+    # 0xFFFFFFFF reads as UInt32 or Int32 depending on the host.
+    if (($got -join ',') -match '^20971520,20971520,209715200,(-1|4294967295)$') { 'ok   install.ps1 sets the Event Log MaxSize to 20 MB only when missing or smaller' }
+    else { $fail++; "FAIL install.ps1 MaxSize after re-run: $($got -join ',')" }
 }
 if ($fns['Assert-ApiKey']) {
     foreach ($e in @(@('abcDEF09+/=_-', $true), @('', $false), @('a b', $false), @("a`nb", $false), @('a#b', $false), @("ab`n", $false))) {

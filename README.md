@@ -213,8 +213,13 @@ the app pools recycle.
   Content-Disposition, a disposition type other than `form-data`, no `name`, a `name` with
   leading or trailing whitespace (ASP.NET trims it) or an unquoted one not followed by a space or
   the end, `filename*=`, an unquoted `filename=`, the text `name` or `filename` (after `;`, `,` or
-  whitespace) inside another parameter's quoted value before the real one, a non-ASCII byte before
-  the `name` or `filename` parameter (ASP.NET's search is culture-sensitive), or a control byte.
+  whitespace) inside another parameter's quoted value before the real one, a first ` name=`,
+  `;name=` or `name=` (in that order; same for `filename=`) anywhere in the line that is not the real
+  parameter (classic ASP.NET's System.Web search), a non-ASCII byte before the `name` or `filename`
+  parameter, outside their quoted values, or in a value that also holds `=` unless both `name` and
+  `filename` are present and each follows a space (ASP.NET's searches are culture-sensitive),
+  whitespace between `=` and the opening quote of `name` or `filename` (System.Web then reads the
+  quotes as part of the value), or a control byte.
   A backslash is allowed in a quoted `filename` (IE and IE mode send the client path, such as
   `C:\Users\a\x.txt`) unless it ends the value or is doubled. Browsers send none of the rest,
   with two exceptions that are blocked in enforce mode: a file field whose name is not ASCII
