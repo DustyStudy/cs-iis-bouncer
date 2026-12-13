@@ -769,6 +769,7 @@ HRESULT __stdcall RegisterModule(DWORD, IHttpModuleRegistrationInfo* info, IHttp
         delete factory;
         return hr;
     }
-    // Run before URL rewrite, auth and ASP.NET, like ModSecurity's IIS module.
+    // Run before URL Rewrite site/app rules, auth and ASP.NET, like ModSecurity's IIS module
+    // (URL Rewrite global rules run earlier, in GL_PRE_BEGIN_REQUEST).
     return info->SetPriorityForRequestNotification(RQ_BEGIN_REQUEST, PRIORITY_ALIAS_FIRST);
 }

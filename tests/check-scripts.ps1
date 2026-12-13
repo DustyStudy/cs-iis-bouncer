@@ -157,16 +157,22 @@ if ($fns['Get-ConfigValue']) {
     $got = @(Get-ConfigValue "api_$([char]0x212A)ey: k1" 'api_key') + @(Get-ConfigValue "app$([char]0x17F)ec_url: http://x/" 'appsec_url') + @(Get-ConfigValue 'Api_Key: k2' 'api_key')
     if (($got -join '|') -ceq 'k2') { 'ok   Get-ConfigValue folds ASCII case only' } else { $fail++; "FAIL Get-ConfigValue non-ASCII key names: $($got -join '|')" }
     # ParseConfig strips one BOM: install.ps1 must strip exactly one too (an ordinal check, also on PS 5.1) and refuse a second.
-    $bomAst = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StatementAst] -and $x.Extent.Text -match '^(\$prevText = \[Text\.Encoding\]|if \(\$prevText\.Length)' }, $true))
+    $bomAst = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StatementAst] -and $x.Extent.Text -match '^(\$prevText = \[Text\.Encoding\]|if \(\$prev(Text|Config)\.Length)' }, $true))
+    # Line 1 is a comment the BOM bytes garble; api_key on line 2 is still found by the module, so without the guards each case gives 'k1'.
+    # A UTF-16 BOM over ASCII lines: a BOM-sniffing rewrite would turn the file into garbage.
     $bomCases = @(
         @{ Name = 'no-BOM'; Bom = @(); Want = 'k1' },
         @{ Name = 'single-BOM'; Bom = @(0xEF, 0xBB, 0xBF); Want = 'k1' },
-        @{ Name = 'double-BOM'; Bom = @(0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF); Want = 'refused' }
+        @{ Name = 'double-BOM'; Bom = @(0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF); Want = 'refused' },
+        @{ Name = 'UTF-16LE-BOM'; Bom = @(0xFF, 0xFE); Want = 'refused' },
+        @{ Name = 'UTF-16BE-BOM'; Bom = @(0xFE, 0xFF); Want = 'refused' }
     )
     foreach ($c in $bomCases) {
-        $prevConfig = [byte[]]($c.Bom + [Text.Encoding]::ASCII.GetBytes("api_key: k1`r`n"))
+        $prevConfig = [byte[]]($c.Bom + [Text.Encoding]::ASCII.GetBytes("# comment`r`napi_key: k1`r`n"))
         $got = try { foreach ($b in $bomAst) { . ([scriptblock]::Create($b.Extent.Text)) }; @(Get-ConfigValue $prevText 'api_key') -join '|' } catch { 'refused' }
-        if ($bomAst.Count -eq 3 -and $got -ceq $c.Want) { "ok   a $($c.Name) kept config gives '$($c.Want)'" } else { $fail++; "FAIL $($c.Name) config: got '$got' (want '$($c.Want)', $($bomAst.Count) statements)" }
+        # The -Enforce rewrite starts from $prevText: it must keep the key the module reads.
+        if ($got -ceq 'k1' -and (@(Get-ConfigValue (ConvertTo-LogOnlyFalse $prevText) 'api_key') -join '|') -cne 'k1') { $got = 'rewrite lost api_key' }
+        if ($bomAst.Count -eq 4 -and $got -ceq $c.Want) { "ok   a $($c.Name) kept config gives '$($c.Want)'" } else { $fail++; "FAIL $($c.Name) config: got '$got' (want '$($c.Want)', $($bomAst.Count) statements)" }
     }
 }
 if ($fns['Get-AppsecStatus']) {
@@ -370,6 +376,10 @@ else { $fail++; 'FAIL install.ps1 must refuse a differing .bak before deleting i
 # A kept config's last api_key is checked like a new one.
 if ($iText -match 'Assert-ApiKey \$cfgKey\[-1\]' -and $iText -match 'if \(-not \$cfgKey\) \{ throw') { 'ok   install.ps1 checks a kept config''s api_key' }
 else { $fail++; 'FAIL install.ps1 must check the kept config''s last api_key' }
+# -Enforce rewrites the text ParseConfig sees (not a BOM-sniffing ReadAllText), and the written file must still hold the key.
+if ($iText -match 'ConvertTo-LogOnlyFalse \$prevText\)' -and $iText -notmatch 'ReadAll(Text|Lines)\(\$ConfigPath\)' -and
+    $iText -match '\$afterKey = @\(Get-ConfigValue \$after ''api_key''\)' -and $iText -match 'if \(-not \$afterKey -or \$afterKey\[-1\] -cne \$key\) \{ throw') { 'ok   install.ps1 -Enforce keeps the api_key the module reads' }
+else { $fail++; 'FAIL install.ps1 -Enforce must rewrite $prevText and re-check api_key in the written file' }
 # The rollback deletes a new config only once this run created it, and never a folder or link a user put there.
 $nl = $iText.IndexOf('New-LockedFile $ConfigPath')
 $ct = $iText.IndexOf('$configTouched = $true')

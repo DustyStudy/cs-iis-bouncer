@@ -194,10 +194,12 @@ $prevConfig = $null
 if ($configExisted) {
     Assert-TrustedOwner $ConfigPath 'config'
     $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
+    # ParseConfig reads UTF-8 only; BOM-sniffing readers would decode a UTF-16 BOM file differently (and drop api_key on rewrite).
+    if ($prevConfig.Length -ge 2 -and (($prevConfig[0] -eq 0xFF -and $prevConfig[1] -eq 0xFE) -or ($prevConfig[0] -eq 0xFE -and $prevConfig[1] -eq 0xFF))) { throw "$ConfigPath (kept) starts with a UTF-16 byte-order mark; the module reads UTF-8 only. Save it as UTF-8 and rerun." }
     $prevText = [Text.Encoding]::UTF8.GetString($prevConfig)
     # One BOM only, as ParseConfig. Index check, not StartsWith: on PS 5.1 that is culture-sensitive and always true for U+FEFF.
     if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { $prevText = $prevText.Substring(1) }
-    # A second BOM hides the first line from the module, and the -Enforce rewrite (ReadAllText, no-BOM write) would unhide it.
+    # A second BOM hides the first line from the module; the -Enforce rewrite (from $prevText, written without a BOM) would make it the only BOM and unhide that line.
     if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { throw "$ConfigPath (kept) starts with two BOMs, so the module ignores its first line. Remove one and rerun." }
     # No cmdlet pipelines over config text: with Module Logging on, event 4103 records their input (the api_key line).
     $urls = @(@(Get-ConfigValue $prevText 'appsec_url') -match '^https?://')
@@ -314,14 +316,20 @@ max_body_bytes: 65536
     Assert-NoLink $ConfigDir, $ConfigPath
     if ($Enforce -and -not $text) {
         $configTouched = $true
-        Write-ConfigFile $ConfigPath $utf8.GetBytes((ConvertTo-LogOnlyFalse ([IO.File]::ReadAllText($ConfigPath))))
+        # From $prevText (UTF-8, one BOM stripped, as ParseConfig), not ReadAllText, whose BOM sniffing may decode differently.
+        Write-ConfigFile $ConfigPath $utf8.GetBytes((ConvertTo-LogOnlyFalse $prevText))
     }
     if ($text -or $Enforce) {
+        # Read back as ParseConfig does: UTF-8, one BOM stripped.
+        $after = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($ConfigPath)) -replace "\A$([char]0xFEFF)", ''
         # An operator, not Where-Object: Module Logging (event 4103) would record every line piped in, api_key too.
-        $lines = @([IO.File]::ReadAllLines($ConfigPath) -match '^[ \t]*log_only[ \t]*:')
+        $lines = @(($after -split '\r\n|\r|\n') -match '^[ \t]*log_only[ \t]*:')
         if ($lines.Count -ne 1 -or $lines[0] -notmatch "^[ \t]*log_only[ \t]*:[ \t]*$logOnly[ \t]*$") {
             throw "$ConfigPath does not hold exactly one 'log_only: $logOnly' line after writing it."
         }
+        # The api_key must survive the write: without one the module passes every request.
+        $afterKey = @(Get-ConfigValue $after 'api_key')
+        if (-not $afterKey -or $afterKey[-1] -cne $key) { throw "$ConfigPath no longer holds the api_key after writing it." }
         Write-Host "Set log_only: $logOnly in $ConfigPath"
     }
 

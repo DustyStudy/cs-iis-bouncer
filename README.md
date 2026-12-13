@@ -11,7 +11,8 @@ virtual-patching rules.
 ## What it does
 
 A native IIS module (C++, no .NET dependency) hooks `RQ_BEGIN_REQUEST` at priority `FIRST`,
-so it runs before URL Rewrite, authentication and ASP.NET. For each request it calls the
+so it runs before URL Rewrite site and application rules, authentication and ASP.NET (URL
+Rewrite global rules run earlier; see Limits). For each request it calls the
 local CrowdSec AppSec engine
 ([protocol](https://docs.crowdsec.net/docs/appsec/protocol)) with the client IP, raw URI,
 host, verb, user agent, HTTP version, the client's headers and (up to `max_body_bytes`) the
@@ -176,6 +177,16 @@ the app pools recycle.
   CVE-2026-105519, recent SharePoint bugs, Sitecore CVE-2025-53690 or ViewState abuse.
 - The CrowdSec NemesIIS rule misses a double-encoded variant. Keep IIS request filtering's
   `allowDoubleEscaping="false"` (the default).
+- **Query strings made by URL Rewrite (or ARR) rules are never inspected.** With site and
+  application rules, AppSec sees only the URL the client sent (and the path http.sys decoded from
+  it), not the rewritten one. Global (applicationHost) rules run before this module and change the
+  cooked URL, so there the second AppSec call carries the rewritten path, still without the
+  rewritten query string; the first call keeps the URL the client sent. A rule such as
+  `^product/(.+)$` -> `product.aspx?id={R:1}` turns a payload in the path into a query argument
+  that AppSec never sees as an argument: rules that look at arguments (ARGS, most CRS SQLi/XSS
+  rules, virtual patches keyed to a parameter) do not fire. With site or application rules, rules
+  anchored on the rewritten path (`/product.aspx`) do not match either. On sites with rewrite
+  rules, add AppSec rules that also match the path as clients send it.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
 - The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
