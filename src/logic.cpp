@@ -94,6 +94,9 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
     Config c;
     std::string text = textIn;
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    // A lone CR ends a line too, as in install.ps1's ReadAllLines; otherwise the two would disagree.
+    for (size_t i = 0; i < text.size(); ++i)
+        if (text[i] == '\r' && (i + 1 == text.size() || text[i + 1] != '\n')) text[i] = '\n';
     std::istringstream in(text);
     std::string line;
     int n = 0;
@@ -106,10 +109,38 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
         if (colon == std::string::npos) { err("expected 'key: value'"); continue; }
         std::string key = Lower(Trim(line.substr(0, colon)));
         std::string val = Trim(line.substr(colon + 1));
-        if (val.size() >= 2 && (val[0] == '"' || val[0] == '\'') && val.back() == val[0]) {
-            val = val.substr(1, val.size() - 2);
+        if (!val.empty() && (val[0] == '"' || val[0] == '\'')) {
+            // Quoted, with YAML's '' (single) and \" or \\ (double) escapes; only whitespace and a '#'
+            // comment may follow the closing quote. Other backslash escapes are kept as written.
+            char q = val[0];
+            std::string out;
+            size_t i = 1;
+            bool closed = false;
+            for (; i < val.size(); ++i) {
+                char ch = val[i];
+                if (q == '\'' && ch == '\'' && i + 1 < val.size() && val[i + 1] == '\'') {
+                    out += ch;
+                    ++i;
+                } else if (q == '"' && ch == '\\' && i + 1 < val.size() && (val[i + 1] == '"' || val[i + 1] == '\\')) {
+                    out += val[++i];
+                } else if (ch == q) {
+                    closed = true;
+                    break;
+                } else {
+                    out += ch;
+                }
+            }
+            std::string rest = closed ? Trim(val.substr(i + 1)) : "x";
+            if (!rest.empty() && rest[0] != '#') {
+                err("bad quoting for '" + key + "'");
+                continue;
+            }
+            val = out;
         } else {
-            size_t hash = val.find(" #");
+            // A comment starts at a '#' that begins the value or follows a space or tab.
+            size_t hash = val.find('#');
+            while (hash != std::string::npos && hash > 0 && val[hash - 1] != ' ' && val[hash - 1] != '\t')
+                hash = val.find('#', hash + 1);
             if (hash != std::string::npos) val = Trim(val.substr(0, hash));
         }
 
@@ -190,7 +221,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
 namespace {
 
 // Value of the 4 hex digits at s[i], or -1.
-long Hex4(const std::string& s, size_t i) {
+long Hex4(std::string_view s, size_t i) {
     if (i + 4 > s.size()) return -1;
     long v = 0;
     for (size_t k = i; k < i + 4; ++k) {
@@ -230,11 +261,18 @@ void AppendPctUtf8(std::string* out, unsigned long cp) {
 
 }  // namespace
 
-std::string EscapeStrayPercent(const std::string& uri) {
+std::string EscapeStrayPercent(std::string_view uri, bool escapeHash) {
+    // Reserve an upper bound (at most 3x) up front: growing by += would hold old and new buffers at once.
+    size_t extra = 0;
+    for (size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%') extra += i + 1 < uri.size() && uri[i + 1] == 'u' ? 3 : 2;  // %uXXXX: 6 -> 9 bytes
+        else if (uri[i] == '#' && escapeHash) extra += 2;
+    }
     std::string out;
+    out.reserve(uri.size() + extra);
     for (size_t i = 0; i < uri.size(); ++i) {
         char c = uri[i];
-        if (c == '#') {  // Go would put the rest in Fragment, which AppSec does not inspect
+        if (c == '#' && escapeHash) {  // Go would put the rest in Fragment, which AppSec does not inspect
             out += "%23";
             continue;
         }
@@ -302,6 +340,398 @@ Verdict MapStatus(unsigned status) {
     if (status == 200) return Verdict::Allow;
     if (status == 403) return Verdict::Block;
     return Verdict::Failure;  // 401 bad key, 500 engine error, 0 timeout/unreachable, anything unexpected
+}
+
+bool IsFormUrlencoded(const std::string& contentType) {
+    return StartsWithI(Trim(contentType), "application/x-www-form-urlencoded");  // ASP.NET prefix-matches too
+}
+
+namespace {
+bool SafeCharset(const std::string& lower) {
+    // Aliases .NET's Encoding.GetEncoding also accepts; every name here is an ASCII superset.
+    return lower == "utf-8" || lower == "us-ascii" || lower == "iso-8859-1" || lower == "windows-1252" ||
+           lower == "utf8" || lower == "ascii" || lower == "latin1" || lower == "cp1252";
+}
+}  // namespace
+
+bool UnsafeBodyCharset(const std::string& contentType) {
+    // ASP.NET skips any Char.IsWhiteSpace (U+0085, U+00A0, CR, LF...) around '=': a Content-Type with a
+    // byte outside printable ASCII plus tab is not parsed here, it is unsafe.
+    for (unsigned char u : contentType)
+        if (u >= 0x7F || (u < 0x20 && u != '\t')) return true;
+    // Looser than ASP.NET's own lookup (any "charset" then '='), so it never finds fewer than ASP.NET.
+    std::string l = Lower(contentType);
+    int found = 0;
+    bool unsafe = false;
+    for (size_t at = l.find("charset"); at != std::string::npos; at = l.find("charset", at + 1)) {
+        size_t i = l.find_first_not_of(" \t", at + 7);
+        if (i == std::string::npos || l[i] != '=') continue;
+        if (++found > 1) return true;  // decided; copying the rest again for each repeat is quadratic
+        i = l.find_first_not_of(" \t", i + 1);
+        std::string v;
+        if (i != std::string::npos && l[i] == '"') {
+            size_t e = l.find('"', i + 1);
+            v = e == std::string::npos ? "\"" : l.substr(i + 1, e - i - 1);
+        } else if (i != std::string::npos) {
+            v = l.substr(i, l.find_first_of(" \t;,", i) - i);
+        }
+        unsafe |= !SafeCharset(v);
+    }
+    return unsafe;
+}
+
+bool UnsafeDevcapCharset(const Headers& headers) {
+    // ASP.NET reads this header before the Content-Type charset (when the User-Agent starts with "UP"),
+    // body or not, and decodes the query string with it too; it is checked here for any User-Agent.
+    int found = 0;
+    bool unsafe = false;
+    for (const auto& h : headers) {
+        if (Lower(h.first) != "x-up-devcap-post-charset") continue;
+        ++found;
+        unsafe |= !SafeCharset(Lower(Trim(h.second)));
+    }
+    return found > 1 || unsafe;
+}
+
+bool UnsafeBodyEncoding(std::string_view body) {
+    // UTF-16/32 byte-order marks and the prefixes XmlReader's DetectEncoding switches to UTF-16/UCS-4 on:
+    // a '<' next to a NUL is enough, no declaration needed. A bare 00 00 is not flagged (ICO, MP4...).
+    static const std::string_view kPrefixes[] = {
+        {"\xFF\xFE", 2},     {"\xFE\xFF", 2},     {"<\0", 2},             {"\0<", 2},
+        {"\0\0\xFE\xFF", 4}, {"\0\0\xFF\xFE", 4}, {"\0\0<\0", 4},         {"\0\0\0<", 4}};
+    for (std::string_view p : kPrefixes)
+        if (body.substr(0, p.size()) == p) return true;
+    // An XML declaration's encoding= switches XmlReader to that charset after the declaration.
+    if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);
+    if (body.substr(0, 5) != "<?xml") return false;
+    // A real declaration is short; no "?>" in the window (padded, cut short or malformed) is not judged safe.
+    size_t end = body.substr(0, 512).find("?>");
+    if (end == std::string_view::npos) return true;
+    std::string decl = Lower(std::string(body.substr(0, end)));
+    size_t i = decl.find("encoding");
+    if (i == std::string::npos) return false;
+    i = decl.find_first_not_of(" \t\r\n", i + 8);
+    if (i == std::string::npos || decl[i] != '=') return true;
+    i = decl.find_first_not_of(" \t\r\n", i + 1);
+    if (i == std::string::npos || (decl[i] != '"' && decl[i] != '\'')) return true;
+    size_t e = decl.find(decl[i], i + 1);
+    return e == std::string::npos || !SafeCharset(decl.substr(i + 1, e - i - 1));
+}
+
+bool SpoofedAppsecHeader(const Headers& headers) {
+    for (const auto& h : headers)
+        if (StartsWithI(h.first, "x-crowdsec-appsec-")) return true;
+    return false;
+}
+
+bool UnsafeContentEncoding(const Headers& headers) {
+    for (const auto& h : headers) {
+        if (Lower(h.first) != "content-encoding") continue;
+        std::string v = Lower(h.second);
+        for (size_t b = 0; b <= v.size();) {
+            size_t e = v.find(',', b);
+            if (e == std::string::npos) e = v.size();
+            std::string t = Trim(v.substr(b, e - b));
+            if (!t.empty() && t != "identity") return true;
+            b = e + 1;
+        }
+    }
+    return false;
+}
+
+namespace {
+bool IsTokenChar(char c) {
+    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    return alnum || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+}
+
+// One 2- or 3-byte UTF-8 sequence that .NET's Char.IsWhiteSpace (so String.Trim) takes as whitespace.
+bool UnicodeWs(std::string_view s) {
+    if (s == "\xC2\x85" || s == "\xC2\xA0" || s == "\xE1\x9A\x80" || s == "\xE2\x80\xA8" || s == "\xE2\x80\xA9" ||
+        s == "\xE2\x80\xAF" || s == "\xE2\x81\x9F" || s == "\xE3\x80\x80")
+        return true;
+    return s.size() == 3 && s[0] == '\xE2' && s[1] == '\x80' && static_cast<unsigned char>(s[2]) <= 0x8A;
+}
+
+// True when ASP.NET's Trim() could change v. A bare 0x85 or 0xA0 byte counts (NEL and NBSP when the body
+// is decoded as Latin-1), even where it ends a longer UTF-8 character.
+bool TrimChanges(std::string_view v) {
+    if (v.empty()) return false;
+    auto ws = [](unsigned char c) { return c <= ' ' || c == 0x85 || c == 0xA0; };
+    if (ws(static_cast<unsigned char>(v.front())) || ws(static_cast<unsigned char>(v.back()))) return true;
+    for (size_t n = 2; n <= 3 && n <= v.size(); ++n)
+        if (UnicodeWs(v.substr(0, n)) || UnicodeWs(v.substr(v.size() - n))) return true;
+    return false;
+}
+
+// Reads one parameter at s[i]: "; " (or ";" when spaceOptional), a name, '=', then a quoted value (no
+// escapes: every caller refuses a backslash) or an unquoted one up to the next ';'. Returns the index just
+// past the value, or npos. *name is lower-cased.
+size_t ReadParam(std::string_view s, size_t i, bool spaceOptional, std::string* name, std::string_view* value,
+                 bool* quoted) {
+    const size_t npos = std::string_view::npos;
+    if (i >= s.size() || s[i] != ';') return npos;
+    if (++i < s.size() && s[i] == ' ')
+        ++i;
+    else if (!spaceOptional)
+        return npos;
+    size_t eq = s.find('=', i);
+    if (eq == npos) return npos;
+    *name = Lower(std::string(s.substr(i, eq - i)));
+    *quoted = eq + 1 < s.size() && s[eq + 1] == '"';
+    if (*quoted) {
+        size_t c = s.find('"', eq + 2);
+        if (c == npos) return npos;
+        *value = s.substr(eq + 2, c - eq - 2);
+        return c + 1;
+    }
+    size_t e = s.find(';', eq + 1);
+    if (e == npos) e = s.size();
+    *value = s.substr(eq + 1, e - eq - 1);
+    return e;
+}
+
+// Content-Type "multipart/form-data; boundary=B", optionally with "; charset=utf-8", nothing else. The space
+// after ';' is optional (Spring sends none); every parser here skips it. An unquoted B may come before the
+// charset (Apache HttpClient 4): System.Web then reads B as "B;..." and finds no parts, while "--B;" in the
+// body is refused by the delimiter rule, so it sees no field AppSec did not.
+bool CanonicalContentType(const std::string& ct, std::string* boundary) {
+    const size_t npos = std::string_view::npos;
+    if (!StartsWithI(ct, "multipart/form-data")) return false;
+    bool charset = false;
+    std::string name;
+    std::string_view v;
+    bool q = false;
+    for (size_t i = 19; i < ct.size();) {
+        i = ReadParam(ct, i, true, &name, &v, &q);
+        if (i == npos) return false;
+        if (name == "charset" && !charset && Lower(std::string(v)) == "utf-8") {
+            charset = true;
+            continue;
+        }
+        // RFC 2046 bcharsnospace (unquoted: only those that are also token characters), 1-70 of them, but no
+        // ',': System.Web finds "charset=" after a ',' even inside quotes (boundary="a,charset=us-ascii,b").
+        if (name != "boundary" || !boundary->empty() || v.empty() || v.size() > 70) return false;
+        for (char c : v) {
+            bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+            if (!alnum && std::string_view(q ? "'()+_-./:=?" : "'+_-.").find(c) == npos) return false;
+        }
+        *boundary = std::string(v);
+    }
+    return !boundary->empty();
+}
+
+// A name or filename value. Unquoted: a non-empty token (every parser reads the same token). Quoted: no
+// backslash, DEL or control byte ('"' cannot occur, it ends the value), and no byte >= 0x80 last: System.Web
+// decodes header lines with the request encoding, and in a DBCS code page (shift_jis, gbk, big5, euc-kr) a
+// lead byte there swallows the closing quote, so the value runs on (a file becomes a form field).
+bool CleanValue(std::string_view v, bool quoted) {
+    if (!quoted) {
+        if (v.empty()) return false;
+        for (char c : v)
+            if (!IsTokenChar(c)) return false;
+        return true;
+    }
+    for (char ch : v) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7F || c == '\\') return false;
+    }
+    return v.empty() || static_cast<unsigned char>(v.back()) < 0x80;
+}
+
+// True when ext is "utf-8''" plus the RFC 5987 encoding of plain (attr-chars and %HH), so filename* and
+// filename name the same file whichever one a parser takes (Go and ASP.NET Core prefer filename*).
+bool SameFileNameStar(std::string_view ext, std::string_view plain) {
+    if (Lower(std::string(ext.substr(0, 7))) != "utf-8''") return false;
+    auto hex = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    for (size_t k = 7; k < ext.size(); ++k) {
+        char c = ext[k];
+        if (c == '%') {
+            if (k + 2 >= ext.size() || hex(ext[k + 1]) < 0 || hex(ext[k + 2]) < 0) return false;
+            out += static_cast<char>(hex(ext[k + 1]) * 16 + hex(ext[k + 2]));
+            k += 2;
+        } else if (c == '*' || c == '\'' || !IsTokenChar(c)) {
+            return false;
+        } else {
+            out += c;
+        }
+    }
+    return out == plain;
+}
+
+// Strict base64 of an RFC 2047 "=?utf-8?B?...?=" word into *out (non-empty, no control byte, '"' or backslash).
+bool DecodeUtf8BWord(std::string_view w, std::string* out) {
+    if (w.size() < 12 || Lower(std::string(w.substr(0, 10))) != "=?utf-8?b?" || w.substr(w.size() - 2) != "?=")
+        return false;
+    std::string_view b = w.substr(10, w.size() - 12);
+    if (b.size() % 4 != 0) return false;
+    const std::string_view abc("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    out->clear();
+    unsigned acc = 0;
+    int bits = 0;
+    for (size_t k = 0; k < b.size(); ++k) {
+        if (b[k] == '=') {
+            // Padding only in the last two places, and the bits it drops must be zero.
+            if (k + 2 < b.size() || (k + 1 < b.size() && b[k + 1] != '=') || (acc & ((1u << bits) - 1)) != 0)
+                return false;
+            break;
+        }
+        size_t d = abc.find(b[k]);
+        if (d == std::string_view::npos) return false;
+        acc = (acc << 6) | static_cast<unsigned>(d);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out->push_back(static_cast<char>((acc >> bits) & 0xFF));
+            acc &= (1u << bits) - 1;
+        }
+    }
+    for (char ch : *out) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7F || c == '"' || c == '\\') return false;
+    }
+    return !out->empty();
+}
+
+// Content-Disposition value "form-data; name=N" with an optional "; filename=F", then (only after a
+// non-empty F) an optional "; filename*=utf-8''F" (.NET HttpClient), nothing else. For a non-ASCII name .NET
+// writes F as "=?utf-8?B?...?=": accepted only with a filename* of the same bytes (Go and ASP.NET Core take
+// filename*, System.Web the literal word; all see a non-empty file name). N and F are quoted or
+// tokens. The "; " separators are required: System.Web finds " name=" and " filename=" by text search, so
+// the real parameter must be its first match (no '=' in N keeps a fake " filename=" out of the name value).
+bool CanonicalDisposition(std::string_view v, bool* isFile) {
+    const size_t npos = std::string_view::npos;
+    // Lowercase only: ASP.NET Core compares the type ordinally and drops a "Form-Data" part, Go keeps it.
+    if (v.substr(0, 9) != "form-data") return false;
+    std::string name;
+    std::string_view n, f, fs;
+    bool q = false;
+    size_t i = ReadParam(v, 9, false, &name, &n, &q);
+    // ASP.NET trims the name, Go does not. ASCII only: System.Web finds " filename=" with a linguistic
+    // (NLS) IndexOf, where U+FE66 matches '=', U+FB01 matches "fi" and many characters are ignored, so a
+    // non-ASCII name can hold a fake filename parameter (in any request encoding).
+    if (i == npos || name != "name" || n.empty() || !CleanValue(n, q) || n.find('=') != npos || TrimChanges(n))
+        return false;
+    for (char c : n)
+        if (static_cast<unsigned char>(c) >= 0x80) return false;
+    *isFile = false;
+    if (i == v.size()) return true;
+    i = ReadParam(v, i, false, &name, &f, &q);
+    // ASP.NET Core decodes an RFC 2047 "=?cs?B?...?=" filename (Go does not): "" there makes it a form field.
+    if (i == npos || name != "filename" || !CleanValue(f, q)) return false;
+    bool word = f.find("=?") != npos;
+    *isFile = !f.empty();  // filename="" is a form field to ASP.NET Core
+    if (i == v.size()) return !word;
+    i = ReadParam(v, i, false, &name, &fs, &q);
+    if (i != v.size() || name != "filename*" || q || f.empty()) return false;
+    std::string plain(f);
+    return (!word || DecodeUtf8BWord(f, &plain)) && SameFileNameStar(fs, plain);
+}
+
+// A part's Content-Type: type/subtype with an optional "; charset=" utf-8, us-ascii or iso-8859-1 (space
+// after ';' optional), nothing else. *asciiOnly: a form field must then be all ASCII, since ASP.NET Core
+// decodes it with that charset while Go keeps the raw bytes.
+bool CanonicalPartType(std::string_view v, bool* asciiOnly) {
+    size_t semi = v.find(';');
+    std::string_view media = v.substr(0, semi);
+    size_t slash = media.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 == media.size()) return false;
+    for (size_t k = 0; k < media.size(); ++k)
+        if (k != slash && !IsTokenChar(media[k])) return false;
+    if (semi == std::string_view::npos) return true;
+    std::string name;
+    std::string_view cs;
+    bool q = false;
+    if (ReadParam(v, semi, true, &name, &cs, &q) != v.size() || name != "charset") return false;
+    std::string l = Lower(std::string(cs));
+    *asciiOnly = l != "utf-8";
+    return l == "utf-8" || l == "us-ascii" || l == "iso-8859-1";
+}
+}  // namespace
+
+bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated) {
+    const size_t npos = std::string_view::npos;
+    const size_t kMaxHeaderBlock = 8192;
+    std::string ct = Trim(contentType);
+    if (!StartsWithI(ct, "multipart")) return false;
+    std::string boundary;
+    if (!CanonicalContentType(ct, &boundary)) return true;
+    // One forward pass: "--B" only at offset 0 or right after CRLF, each followed by CRLF (a part) or "--"
+    // (the close). A body cut short (truncated) is judged up to the cut.
+    const std::string open = "--" + boundary + "\r\n", close = "--" + boundary + "--";
+    const std::string_view delim(open.data(), open.size() - 2);
+    // An empty form: "--B--" (browsers, fetch) or Go's "\r\n--B--", each with an optional CRLF. No part bytes.
+    size_t pos = body.substr(0, 2) == "\r\n" && body.substr(2, close.size()) == close ? 2 : 0;
+    for (;;) {
+        std::string_view rest = body.substr(pos);
+        if (rest.substr(0, close.size()) == close) {
+            std::string_view epilogue = rest.substr(close.size());
+            return !(epilogue.empty() || epilogue == "\r\n" || (truncated && epilogue == "\r"));
+        }
+        if (rest.substr(0, open.size()) != open) {
+            bool cut = truncated && rest.size() < close.size() &&
+                       (open.compare(0, rest.size(), rest) == 0 || close.compare(0, rest.size(), rest) == 0);
+            return !cut;
+        }
+        // Part headers: CRLF lines up to an empty one, at most 8 KB; exactly one Content-Disposition, at
+        // most one each of Content-Type, Content-Length (OkHttp, Guzzle, Spring; no parser here reads it) and
+        // Content-Transfer-Encoding 8bit or binary (Apache HttpClient; Go decodes quoted-printable).
+        size_t ls = pos + open.size(), h = ls;
+        int dispositions = 0, types = 0, lengths = 0, encodings = 0;
+        bool file = false, asciiOnly = false;
+        for (;;) {
+            size_t le = body.find("\r\n", ls);
+            if (le == npos) return !(truncated && body.size() - h <= kMaxHeaderBlock);
+            if (le - h > kMaxHeaderBlock) return true;
+            std::string_view line = body.substr(ls, le - ls);
+            ls = le + 2;
+            if (line.empty()) break;
+            for (char ch : line) {
+                unsigned char c = static_cast<unsigned char>(ch);
+                if (c < 0x20 || c == 0x7F) return true;  // bare CR or LF, tab (folding), NUL...
+            }
+            size_t colon = line.find(':');
+            if (colon == npos || line.find(delim) != npos) return true;
+            std::string hname = Lower(std::string(line.substr(0, colon)));
+            std::string_view v = line.substr(colon + 1);
+            if (!v.empty() && v[0] == ' ') v.remove_prefix(1);
+            if (hname == "content-disposition") {
+                if (++dispositions > 1 || !CanonicalDisposition(v, &file)) return true;
+            } else if (hname == "content-type") {
+                if (++types > 1 || !CanonicalPartType(v, &asciiOnly)) return true;
+            } else if (hname == "content-length") {
+                if (++lengths > 1 || v.empty() || v.size() > 19 || v.find_first_not_of("0123456789") != npos)
+                    return true;
+            } else if (hname != "content-transfer-encoding" || ++encodings > 1 ||
+                       (Lower(std::string(v)) != "8bit" && Lower(std::string(v)) != "binary")) {
+                return true;
+            }
+        }
+        if (dispositions != 1) return true;
+        // ASP.NET Core decodes a form field (not a file) with the charset of a byte-order mark at its start.
+        std::string_view value = body.substr(ls);
+        if (!file && (value.substr(0, 3) == "\xEF\xBB\xBF" || value.substr(0, 2) == "\xFF\xFE" ||
+                      value.substr(0, 2) == "\xFE\xFF" || value.substr(0, 4) == std::string_view("\0\0\xFE\xFF", 4)))
+            return true;
+        size_t next = body.find(delim, ls);
+        if (!file && asciiOnly) {
+            for (char c : body.substr(ls, next == npos ? npos : next - ls))
+                if (static_cast<unsigned char>(c) >= 0x80) return true;
+        }
+        if (next == npos) return !truncated;  // no close delimiter
+        if (next < ls + 2 || body.substr(next - 2, 2) != "\r\n") return true;
+        pos = next;
+    }
+}
+
+bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
+    return !chunked && bodyLen < contentLength;
 }
 
 }  // namespace csb

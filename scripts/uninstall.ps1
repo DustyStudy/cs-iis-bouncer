@@ -4,52 +4,185 @@
   Removes the CrowdSec AppSec bouncer module from IIS (run elevated).
 .PARAMETER RemoveConfig
   Also delete the config file (it holds the API key) and the bouncer from CrowdSec.
+  Both are kept (exit 1) while the module is still registered in IIS or its registration
+  cannot be checked; to revoke the key anyway, run cscli bouncers delete crowdsec-iis-bouncer.
 #>
 param([switch]$RemoveConfig)
 $ErrorActionPreference = 'Stop'
-
-$Name       = 'CrowdSecAppSecBouncer'
-$InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
-$ConfigPath = Join-Path $env:ProgramData 'CrowdSec\bouncers\crowdsec-iis-bouncer.yaml'
-$AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
-$Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
-
-if (Test-Path $AppCmd) {
-    foreach ($n in $Name, "${Name}32") {
-        & $AppCmd set config /section:system.webServer/modules "/-[name='$n']" /commit:apphost | Out-Null
-        & $AppCmd set config /section:system.webServer/globalModules "/-[name='$n']" /commit:apphost | Out-Null
-    }
-    Write-Host 'Removed IIS module registration'
+# A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    throw "Run this in 64-bit PowerShell (from a 32-bit host: $env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe)."
 }
 
-Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
-# The bouncer's own log (its .evtx file stays in winevt\Logs) and the Application source of older installs.
-foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
-    Remove-Item -Recurse -Force "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k" -ErrorAction SilentlyContinue
+# Windows and ProgramData as IIS and the module find them (see install.ps1), not from this process's environment.
+$WinDir = Split-Path ([Environment]::SystemDirectory)
+$ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
+if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path." }
+
+$Name      = 'CrowdSecAppSecBouncer'
+$InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
+$ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
+$ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
+$AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
+$Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
+
+# IIS Shared Configuration: appcmd edits the farm's shared applicationHost.config, so removing the registration
+# here would take the module off every node (same check as install.ps1).
+function Test-SharedConfig([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    ([xml][IO.File]::ReadAllText($Path)).configuration.configurationRedirection.enabled -eq 'true'
+}
+if (Test-SharedConfig (Join-Path $WinDir 'system32\inetsrv\config\redirection.config')) {
+    throw "IIS Shared Configuration is enabled; this script does not support it. Removing the $Name registration here would remove it from the shared applicationHost.config, for every farm node. To take only this node out: turn off Shared Configuration on it and run this script; do not turn it back on while the shared file lists $Name (this node's app pools would fail without the DLLs). To remove the bouncer from the whole farm: delete the $Name globalModules and modules entries from the shared applicationHost.config, then run this script on each node with Shared Configuration off."
+}
+
+$left = @()  # what could not be removed; listed at the end, with exit code 1
+if (Test-Path $AppCmd) {
+    $sections = 'system.webServer/modules', 'system.webServer/globalModules'
+    foreach ($n in $Name, "${Name}32") {
+        foreach ($s in $sections) {
+            # Fails, with an error on stderr, also when the entry is already absent; the listing below decides.
+            # try: 5.1 + Stop throws on that stderr in hosts such as ISE and remoting.
+            try { & $AppCmd set config "/section:$s" "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
+            catch { Write-Verbose "appcmd removal of $n from $s failed: $_" }
+        }
+    }
+    foreach ($s in $sections) {
+        $out = $null
+        try { $out = & $AppCmd list config "/section:$s" | Out-String } catch { Write-Verbose "appcmd list $s failed: $_" }
+        if ($null -eq $out -or $LASTEXITCODE -ne 0) { $left += "IIS module registration: could not list $s (appcmd exit $LASTEXITCODE)" }
+        elseif ($out -match "name=`"$Name") { $left += "IIS module registration: $Name is still in $s" }
+    }
+    if (-not $left) { Write-Host 'Removed IIS module registration' }
+}
+$registered = [bool]$left  # registration still present, or unknown
+
+
+# While the module is registered its workers still log: without the log's key (and its CustomSD) their events go to
+# the Application log, which local users can read. Keep the keys, and the task with them, until it is gone.
+if ($registered) {
+    $left += "scheduled task 'CrowdSec hub upgrade' and Event Log keys (kept: the module is still registered in IIS)"
+} else {
+    # Removal errors (including 'not found') are suppressed; the checks afterwards decide.
+    Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
+    if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += "scheduled task 'CrowdSec hub upgrade'" }
+    # The bouncer's own log (its .evtx file stays in winevt\Logs) and the Application source of older installs.
+    foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k"
+        Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue
+        if (Test-Path $key) { $left += "Event Log registry key $key" }
+    }
 }
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
-$paths = @($InstallDir) + ('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+$dlls = @('System32', 'SysWOW64' | ForEach-Object { Join-Path $WinDir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+# A globalModules entry naming a deleted DLL fails every app pool (503): keep the DLLs, and IIS running, until it is gone.
+$delDlls = @(if (-not $registered) { $dlls })
+if ($registered) { $left += @($dlls | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { "$_ (kept: the module is still registered in IIS)" }) }
+# Also what a rolled-back install keeps: .bak DLLs, IIS config backups (restoring one would re-register
+# the module) and Event Log key exports.
+# Only our exact names, never a link: the config folder may be one users can write to (CrowdSec or another
+# bouncer made it), and Remove-Item -Recurse in 5.1 follows a junction. The exports are deleted with
+# File.Delete, which neither recurses nor follows a link swapped in after this listing.
+$guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+# The folder itself, and its parent, must be real folders owned by Administrators, SYSTEM or TrustedInstaller (as
+# install.ps1 checks): ProgramData lets any user create folders, so a missing CrowdSec folder could be recreated with
+# bouncers as a junction (to \RPC Control, say), and every delete below would hit a file of the user's choice.
+# Users cannot rename or replace a folder an admin owns there, so the check holds until the deletes.
+$trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # Administrators, SYSTEM, TrustedInstaller
+function Test-TrustedFolder([string]$Path) {
+    $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    try { return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -in $trusted } catch { return $false }
+}
+$cfgDirOk = $true
+foreach ($d in (Split-Path $ConfigDir), $ConfigDir) {
+    if (-not (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue)) { $cfgDirOk = $false; break }  # nothing of ours in it
+    if (-not (Test-TrustedFolder $d)) {
+        $cfgDirOk = $false
+        $left += "$d is a link or not owned by Administrators, SYSTEM or TrustedInstaller: nothing in $ConfigDir was deleted"
+        break
+    }
+}
+$regs = @(if ($cfgDirOk) { Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName } })
+$paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) +
+    @(Get-ChildItem -LiteralPath (Join-Path $WinDir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
+if ($registered) {
+    # An incomplete install rollback names the .bak DLLs, config backups and key exports as its restore sources,
+    # and the kept task runs the hub script in $InstallDir: keep them all while the module is registered.
+    $left += @($paths + $regs | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { "$_ (kept: the module is still registered in IIS)" })
+    $paths = @(); $regs = @()
+}
 $iisStopped = $false
-if ((Test-Path $AppCmd) -and ($paths | Where-Object { Test-Path $_ })) {
+# Only services running now must be running again afterwards: an admin may have stopped one on purpose.
+# With IIS already stopped nothing has the DLL loaded: no stop, and no start that would undo the admin's stop.
+$wasUp = @('WAS', 'W3SVC' | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
+# iisreset /stop also stops FTP, logging, management and WAS-activated (net.tcp, MSMQ) services: restart exactly those that ran.
+$iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorAction SilentlyContinue | ForEach-Object { $_; $_.DependentServices } |
+    Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+if ($wasUp -and (Test-Path $AppCmd) -and ($delDlls | Where-Object { Test-Path $_ })) {
+    $iisStopped = $true  # also when /stop fails: it may have stopped some services
     iisreset /stop | Out-Null
-    $iisStopped = $LASTEXITCODE -eq 0
+    if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE); files still in use are listed at the end." }
 }
 try {
     foreach ($p in $paths) {
-        if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction Continue }
-        if (Test-Path $p) { Write-Warning "Could not delete $p (in use). Run iisreset /stop, delete it, then iisreset /start." }
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Continue }
+        if (Test-Path -LiteralPath $p) { $left += "$p (in use? Run iisreset /stop, delete it, then start the IIS services)" }
+    }
+    foreach ($f in $regs) {
+        try { [IO.File]::Delete($f) } catch { $left += "$f ($($_.Exception.Message))" }
     }
 } finally {
-    if ($iisStopped) { iisreset /start | Out-Null; Write-Host 'IIS started again' }
+    if ($iisStopped) {
+        # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
+        Start-Service $iisUp -ErrorAction SilentlyContinue
+        $down = @($iisUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
+        if ($down) { $left += "IIS did not start (services not running: $($down -join ', ')): start them with Start-Service" }
+        else { Write-Host 'IIS started again' }
+    }
 }
 
-if ($RemoveConfig) {
-    Remove-Item -Force $ConfigPath -ErrorAction SilentlyContinue
-    # cmd /c keeps cscli's stderr (bouncer already gone) from stopping the script.
-    if (Test-Path $Cscli) { cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer >nul 2>&1" }
-    Write-Host 'Removed config and CrowdSec bouncer entry'
+# While the module is registered its w3wp still loads the config: with the file gone, a user who can create files in
+# an inherited-ACL bouncers folder could plant one (its own appsec_url), and a deleted API key would pass everything.
+if ($RemoveConfig -and $registered) {
+    $left += "config $ConfigPath and CrowdSec bouncer crowdsec-iis-bouncer (kept: the module is still registered in IIS)"
+} elseif ($RemoveConfig) {
+    if ($cfgDirOk) {  # otherwise listed in $left above
+        # Only a regular file: Remove-Item on a user-made folder there prompts (or, non-interactive, throws and ends the script).
+        $i = Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
+        if ($i -and ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint))) { $left += "$ConfigPath is not a regular file: not deleted" }
+        else {
+            if ($i) { try { [IO.File]::Delete($ConfigPath) } catch { Write-Verbose "delete $ConfigPath failed: $_" } }
+            if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
+            else { Write-Host "Removed $ConfigPath" }
+        }
+    }
+    if (Test-Path $Cscli) {
+        # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
+        # already gone, so the list afterwards decides.
+        $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
+        if ($LASTEXITCODE -ne 0) { Write-Verbose "cscli bouncers delete exited $LASTEXITCODE`: $out" }
+        $json = cmd /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String
+        $names = $null  # stays $null when the list cannot be read
+        if ($LASTEXITCODE -eq 0) {
+            try { $names = @($json | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object { $_.name }) }
+            catch { Write-Verbose "cscli bouncers list output is not JSON: $json" }
+        }
+        if ($null -eq $names) { $left += "CrowdSec bouncer crowdsec-iis-bouncer: could not check, cscli bouncers list failed" }
+        elseif ($names -contains 'crowdsec-iis-bouncer') {
+            $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: $($out.Trim())"
+        } else { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
+    } else {
+        $left += "CrowdSec bouncer crowdsec-iis-bouncer: not deleted, $Cscli not found (its API key may still work)"
+    }
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"
+}
+if ($left) {
+    Write-Warning "Uninstall incomplete. Still present:`n  $($left -join "`n  ")"
+    exit 1
 }
 Write-Host 'Done.'

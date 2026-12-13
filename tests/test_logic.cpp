@@ -215,6 +215,511 @@ int main() {
     CHECK(MapStatus(500) == Verdict::Failure);
     CHECK(MapStatus(0) == Verdict::Failure);
     CHECK(MapStatus(404) == Verdict::Failure);
+    // Redirects are not followed, so a 3xx from AppSec is a failure, never an allow.
+    CHECK(MapStatus(301) == Verdict::Failure);
+    CHECK(MapStatus(302) == Verdict::Failure);
+    CHECK(MapStatus(307) == Verdict::Failure);
+    CHECK(MapStatus(308) == Verdict::Failure);
+
+    // Premature EOF: only a known Content-Length that was not reached.
+    CHECK(PrematureEof(100, false, 40));
+    CHECK(!PrematureEof(100, false, 100));
+    CHECK(!PrematureEof(100, true, 40));  // chunked: EOF is the end
+    CHECK(!PrematureEof(0, false, 0));    // no Content-Length (HTTP/2): EOF is the end
+    CHECK(!PrematureEof(0, false, 7));
+
+    // Config: YAML comments after a tab or a quoted value must not change the value.
+    errs.clear();
+    c = ParseConfig("appsec_failure_action: ban\t# fail closed\nlog_only: 'false' # enforce\n"
+                    "api_key: \"KEY\" # from cscli\nappsec_timeout_ms: 300#x\n",
+                    &errs);
+    CHECK(errs.size() == 1);  // "300#x": '#' after no space is part of the value
+    CHECK(c.failure_blocks);
+    CHECK(!c.log_only);
+    CHECK(c.api_key == "KEY");
+    errs.clear();
+    c = ParseConfig("api_key: \"KEY\" trailing\napi_key: \"open\nlog_only: false\t\n", &errs);
+    CHECK(errs.size() == 2);
+    CHECK(c.api_key.empty());
+    CHECK(!c.log_only);
+    // A lone CR ends a line, as it does for install.ps1's -Enforce check (ReadAllLines).
+    errs.clear();
+    c = ParseConfig("log_only: false\rmax_body_bytes: 4096\r\nappsec_timeout_ms: 300\r", &errs);
+    CHECK(errs.empty());
+    CHECK(!c.log_only);
+    CHECK(c.max_body_bytes == 4096);
+    CHECK(c.appsec_timeout_ms == 300);
+
+    // Form bodies: %uXXXX translated as ASP.NET's Request.Form decodes it; '#' kept.
+    CHECK(EscapeStrayPercent("q=%u003Cx%u003E#a", false) == "q=%3Cx%3E#a");
+    CHECK(EscapeStrayPercent("id=1%u0027%20OR", false) == "id=1%27%20OR");
+    CHECK(EscapeStrayPercent("a#b") == "a%23b");
+    {  // the output is reserved up front: at most 3x the input, never regrown
+        std::string pct(1000, '%');
+        std::string out = EscapeStrayPercent(pct, false);
+        CHECK(out.size() == 3000 && out.capacity() < 3100);
+        out = EscapeStrayPercent(std::string(1000, '%') + "u0800", false);
+        CHECK(out.capacity() < 3100);
+    }
+    CHECK(IsFormUrlencoded(" Application/X-WWW-Form-Urlencoded; charset=utf-8"));
+    CHECK(IsFormUrlencoded("application/x-www-form-urlencodedXYZ"));  // ASP.NET prefix-matches
+    CHECK(!IsFormUrlencoded("multipart/form-data; boundary=x"));
+    CHECK(!IsFormUrlencoded(""));
+
+    // Body charsets ASP.NET would decode but AppSec cannot read.
+    CHECK(!UnsafeBodyCharset(""));
+    CHECK(!UnsafeBodyCharset("application/json"));
+    CHECK(!UnsafeBodyCharset("application/x-www-form-urlencoded; charset=UTF-8"));
+    CHECK(!UnsafeBodyCharset("text/plain; charset=\"iso-8859-1\""));
+    CHECK(!UnsafeBodyCharset("text/plain;charset = windows-1252"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset=ibm037"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded, charset=utf-16"));
+    CHECK(UnsafeBodyCharset("application/json; charset=\"utf-32\""));
+    CHECK(UnsafeBodyCharset("text/plain; charset=utf-7"));
+    CHECK(UnsafeBodyCharset("text/plain; charset="));
+    CHECK(UnsafeBodyCharset("text/plain; charset=utf-8; charset=utf-8"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\xA0=ibm037"));  // U+00A0 as Latin-1
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\x85=ibm037"));
+    CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\v=ibm037"));
+    CHECK(!UnsafeBodyCharset("text/plain;\tcharset=utf-8"));
+    {  // repeated charset= without a delimiter: still unsafe, and linear (no copy of the rest per repeat)
+        std::string ct = "a/b; ";
+        for (int i = 0; i < 20000; ++i) ct += "charset=";
+        CHECK(UnsafeBodyCharset(ct));
+    }
+
+    // x-up-devcap-post-charset: ASP.NET's other charset source, used even without a body.
+    CHECK(!UnsafeDevcapCharset({{"User-Agent", "UP"}}));
+    CHECK(!UnsafeDevcapCharset({{"X-Up-Devcap-Post-Charset", " UTF-8 "}}));
+    CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "ibm037"}}));
+    CHECK(UnsafeDevcapCharset({{"X-UP-DEVCAP-POST-CHARSET", ""}}));
+    CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "utf-8"}, {"x-up-devcap-post-charset", "utf-8"}}));
+
+    // A body that names its own charset: UTF-16/32 byte-order marks, XML auto-detect, XML encoding=.
+    {
+        using sv = std::string_view;
+        CHECK(!UnsafeBodyEncoding(sv()));
+        CHECK(!UnsafeBodyEncoding(sv("{\"q\":1}")));
+        CHECK(!UnsafeBodyEncoding(sv("\xEF\xBB\xBF{\"q\":1}")));  // UTF-8 BOM is fine
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\"?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding='UTF-8'?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("\xEF\xBB\xBF<?xml version=\"1.0\" encoding = \"windows-1252\"?>")));
+        CHECK(!UnsafeBodyEncoding(sv("<a>\0</a>", 8)));
+        CHECK(UnsafeBodyEncoding(sv("\xFF\xFE{\0\"\0", 6)));        // UTF-16LE BOM
+        CHECK(UnsafeBodyEncoding(sv("\xFE\xFF\0{", 4)));            // UTF-16BE BOM
+        CHECK(UnsafeBodyEncoding(sv("\xFF\xFE\0\0{\0\0\0", 8)));    // UTF-32LE BOM
+        CHECK(UnsafeBodyEncoding(sv("\0\0\xFE\xFF\0\0\0{", 8)));    // UTF-32BE BOM
+        CHECK(UnsafeBodyEncoding(sv("\xFF\xFE", 2)));
+        CHECK(UnsafeBodyEncoding(sv("<\0?\0x\0", 6)));              // XML UTF-16LE, no BOM
+        CHECK(UnsafeBodyEncoding(sv("\0<\0?\0x", 6)));              // XML UTF-16BE
+        CHECK(UnsafeBodyEncoding(sv("\0\0\0<\0\0\0?", 8)));         // XML UTF-32BE
+        CHECK(UnsafeBodyEncoding(sv("<\0\0\0?\0\0\0", 8)));         // XML UTF-32LE
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"ibm037\"?>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" ENCODING=\"utf-16\"?>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=utf-7?>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"utf-8")));  // cut before "?>"
+        CHECK(UnsafeBodyEncoding(sv("<\0a\0", 4)));                 // UTF-16LE, no declaration
+        CHECK(UnsafeBodyEncoding(sv("\0<\0a", 4)));                 // UTF-16BE
+        CHECK(UnsafeBodyEncoding(sv("\0\0<\0", 4)));                // UCS-4 2143
+        CHECK(UnsafeBodyEncoding(sv("\0<\0\0", 4)));                // UCS-4 3412
+        CHECK(!UnsafeBodyEncoding(sv("\0\0\1\0", 4)));              // ICO header: a bare 00 00 is fine
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"utf8\"?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"Latin1\"?><a/>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"shift_jis\"?><a/>")));
+        std::string padded = "<?xml version=\"1.0\"" + std::string(600, ' ') + "encoding=\"utf-8\"?>";
+        CHECK(UnsafeBodyEncoding(padded));                          // no "?>" in the first 512 bytes
+    }
+
+    // Content-Encoding: AppSec would read the compressed bytes; only identity (or nothing) is safe.
+    CHECK(!UnsafeContentEncoding({{"Content-Type", "text/plain"}}));
+    CHECK(!UnsafeContentEncoding({{"Content-Encoding", ""}}));
+    CHECK(!UnsafeContentEncoding({{"Content-Encoding", " Identity "}}));
+    CHECK(!UnsafeContentEncoding({{"content-encoding", "identity, identity"}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "gzip"}}));
+    CHECK(UnsafeContentEncoding({{"CONTENT-ENCODING", " BR "}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity, deflate"}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity"}, {"Content-Encoding", "gzip"}}));
+    CHECK(UnsafeContentEncoding({{"Content-Encoding", "identity\v"}}));
+
+    // Client X-Crowdsec-Appsec-* headers are dropped from the AppSec call, so they are a detection.
+    CHECK(!SpoofedAppsecHeader({{"Accept", "*/*"}, {"X-Crowdsec-Appsec", "x"}, {"X-Crowdsec-Appsecx", "x"}}));
+    CHECK(SpoofedAppsecHeader({{"X-Crowdsec-Appsec-Note", "' UNION SELECT 1--"}}));
+    CHECK(SpoofedAppsecHeader({{"Accept", "*/*"}, {"x-crowdsec-appsec-ip", "1.2.3.4"}}));
+
+    // Config: quoted values keep YAML's escaped quotes.
+    {
+        std::vector<std::string> qe;
+        Config qc = ParseConfig("api_key: 'it''s'\nappsec_url: \"http://h/a\\\"b\\\\c\"  # x\n", &qe);
+        CHECK(qe.empty());
+        CHECK(qc.api_key == "it's");
+        CHECK(qc.appsec_url == "http://h/a\"b\\c");
+        qe.clear();
+        ParseConfig("api_key: 'abc\n", &qe);
+        CHECK(qe.size() == 1);
+    }
+
+    // Multipart: only the canonical form browsers, curl and .NET HttpClient send is accepted.
+    {
+        auto bad = [](const std::string& ct, const std::string& body) { return UnsafeMultipart(ct, body, false); };
+        auto badCut = [](const std::string& ct, const std::string& body) { return UnsafeMultipart(ct, body, true); };
+        const std::string mp = "multipart/form-data; boundary=";
+        const std::string field = "--b1\r\nContent-Disposition: form-data; name=\"cmd\"\r\n\r\nx\r\n--b1--\r\n";
+        auto part = [](const std::string& headers) { return "--b1\r\n" + headers + "\r\n\r\nx\r\n--b1--\r\n"; };
+        auto cd = [&](const std::string& value) { return bad(mp + "b1", part("Content-Disposition: " + value)); };
+        CHECK(!bad("application/json", "{}"));
+        CHECK(!bad("text/plain", "--b1\r\nx"));
+
+        // Real clients: accepted.
+        const std::string wk = "----WebKitFormBoundary7MA4YWxkTrZu0gW";
+        CHECK(!bad(mp + wk, "--" + wk + "\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nalice\r\n--" + wk +
+                                "\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\r\n--" + wk +
+                                "\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"caf\xC3\xA9 1.png\"\r\n"
+                                "Content-Type: image/png\r\n\r\n\x89PNG\r\n\x1A\n\x01--x\r\n--" + wk + "--\r\n"));  // Chrome/Edge
+        const std::string ff = "----geckoformboundary4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c";
+        CHECK(!bad(mp + ff, "--" + ff + "\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n\xE5\x90\x8D\r\n--" + ff +
+                                "\r\nContent-Disposition: form-data; name=\"f1\"; filename=\"\"\r\n"
+                                "Content-Type: application/octet-stream\r\n\r\n\r\n--" + ff + "--\r\n"));  // Firefox, empty file
+        const std::string cu = "------------------------d74496d66958873e";
+        CHECK(!bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n"
+                                "Content-Type: text/plain\r\n\r\nhello\nworld\n\r\n--" + cu + "--\r\n"));  // curl -F
+        const std::string net = "3f2a6c1e-8b4d-4e2f-9a1b-0c7d5e6f8a9b";
+        // .NET HttpClient MultipartFormDataContent / pwsh Invoke-WebRequest -Form, bytes as .NET 10 writes them.
+        const std::string netBody = "--" + net + "\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                                    "Content-Disposition: form-data; name=x\r\n\r\nvalue\r\n--" + net +
+                                    "\r\nContent-Type: application/octet-stream\r\n"
+                                    "Content-Disposition: form-data; name=file; filename=a.bin; filename*=utf-8''a.bin"
+                                    "\r\n\r\n\x01\x02\x03\r\n--" + net + "\r\n"
+                                    "Content-Disposition: form-data; name=\"my field\"; filename=\"a b.txt\"; "
+                                    "filename*=utf-8''a%20b.txt\r\n\r\nz\r\n--" + net + "--\r\n";
+        CHECK(!bad(mp + "\"" + net + "\"", netBody));
+        // OkHttp / Retrofit: Content-Length per part.
+        CHECK(!bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Length: 5\r\n\r\nAlpha\r\n"
+                              "--b1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n"
+                              "Content-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nhi\r\n--b1--\r\n"));
+        // Guzzle / Laravel Http.
+        CHECK(!bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"x\"\r\nContent-Length: 1\r\n\r\n1\r\n--b1--\r\n"));
+        // Apache HttpClient 4.x MultipartEntityBuilder, STRICT mode.
+        const std::string apache = "--b1\r\nContent-Disposition: form-data; name=\"x\"\r\n"
+                                   "Content-Type: text/plain; charset=ISO-8859-1\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+                                   "1\r\n--b1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n"
+                                   "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n"
+                                   "\xFF\x01\r\n--b1--\r\n";
+        CHECK(!bad(mp + "b1", apache));
+        // ISO-8859-1 (or us-ascii) form field: ASP.NET Core decodes with it, Go keeps bytes, so ASCII only.
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"x\"\r\n"
+                             "Content-Type: text/plain; charset=ISO-8859-1\r\n\r\n\xBC\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"x\"\r\n"
+                             "Content-Type: text/plain; charset=us-ascii\r\n\r\n\xC2\xBC\r\n--b1--\r\n"));
+        CHECK(badCut(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"x\"\r\n"
+                                "Content-Type: text/plain; charset=iso-8859-1\r\n\r\nab\xE9"));
+        // Other part headers stay limited.
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Length: 1\r\nContent-Length: 1")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Length: -1")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Length: 1 ")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Length:")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Transfer-Encoding: base64")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Transfer-Encoding: 8bit\r\n"
+                                  "Content-Transfer-Encoding: binary")));
+        // Spring RestTemplate / WebClient: no space after ';' in Content-Type headers.
+        CHECK(!bad("multipart/form-data;boundary=Rk2x_9-abc",
+                   "--Rk2x_9-abc\r\nContent-Disposition: form-data; name=\"x\"\r\nContent-Type: text/plain;charset=UTF-8\r\n"
+                   "Content-Length: 1\r\n\r\n1\r\n--Rk2x_9-abc--\r\n"));
+        // curl -F 'f=@plain.txt;type=text/plain;charset=utf-8'.
+        CHECK(!bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"plain.txt\"\r\n"
+                                "Content-Type: text/plain;charset=utf-8\r\n\r\nhi\r\n--" + cu + "--\r\n"));
+        CHECK(!bad("Multipart/Form-Data; boundary=\"b1\"; charset=UTF-8", field));
+        CHECK(!bad("multipart/form-data; charset=utf-8; boundary=b1", field));
+        CHECK(!bad(mp + "\"a'()+_-./:=?Z9\"", "--a'()+_-./:=?Z9\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
+                                                "\r\n--a'()+_-./:=?Z9--"));  // all bchars but ','; no CRLF after the close
+        CHECK(!bad(mp + std::string(70, '-'), "--" + std::string(70, '-') + "\r\nContent-Disposition: form-data; "
+                                              "name=\"a\"\r\n\r\nx\r\n--" + std::string(70, '-') + "--\r\n"));
+        CHECK(!bad(mp + "b1", part("content-disposition:form-data; name=\"a\"\r\nCONTENT-TYPE: text/plain; charset=us-ascii")));
+        CHECK(!bad(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"my name=1.txt\"")));
+        // Truncated by max_body_bytes: the prefix is judged, a missing close is fine.
+        CHECK(!badCut(mp + "b1", ""));
+        CHECK(!badCut(mp + "b1", "--b"));
+        CHECK(!badCut(mp + "b1", "--b1\r\nContent-Disposition: form-da"));
+        CHECK(!badCut(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nsome val"));
+        CHECK(!badCut(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1"));
+        CHECK(!badCut(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1-"));
+        CHECK(!badCut(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1--\r"));
+        CHECK(badCut(mp + "b1", "x--b1\r\n"));                                  // still judged up to the cut
+        CHECK(badCut(mp + "b1", "--b1\r\nX-Foo: y\r\nContent-Disp"));
+        CHECK(badCut(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\n--b1\r\n"));
+        CHECK(badCut(mp + "b1", "--b1\r\n" + std::string(9000, 'a')));         // header block over 8 KB
+        CHECK(badCut("multipart/mixed; boundary=b1", ""));
+        CHECK(bad(mp + "b1", ""));                                              // not truncated: no close
+
+        // Rule 1: Content-Type.
+        CHECK(bad("multipart/mixed; boundary=b1", field));
+        CHECK(bad("multipart/form-data-x; boundary=b1", field));
+        CHECK(bad("multipart /form-data; boundary=b1", field));
+        CHECK(bad("multipart/form-data", field));
+        CHECK(bad(mp, field));
+        CHECK(bad(mp + "\"\"", field));
+        CHECK(bad(mp + "\" \"", field));
+        CHECK(bad(mp + "b1; boundary=b1", field));                             // duplicate
+        CHECK(bad("multipart/form-data; boundary=\"b1\"; BOUNDARY=b1", field));
+        CHECK(bad("multipart/form-data; boundary*=utf-8''b1", field));         // RFC 2231
+        CHECK(bad("multipart/form-data; boundary=\"b1\"; charset*=utf-8''utf-8", field));
+        CHECK(bad("multipart/form-data; boundary=\"b1\"; foo=bar", field));
+        CHECK(bad("multipart/form-data; a=\"; boundary=b1\"; boundary=b1", field));
+        CHECK(bad("multipart/form-data; boundary=\"b1\"; charset=utf-16", field));
+        CHECK(bad("multipart/form-data; boundary=\"b1\"; charset=utf-8; charset=utf-8", field));
+        CHECK(bad(mp + "\"b\\1\"", "--b\\1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b\\1--\r\n"));
+        CHECK(bad(mp + "\"b1 \"", "--b1 \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1 --\r\n"));
+        CHECK(bad(mp + "\"a b\"", ""));
+        CHECK(bad(mp + "a@b", ""));
+        CHECK(bad(mp + "\"a@b\"", ""));
+        CHECK(bad(mp + "a:b", ""));                                             // ':' only quoted
+        CHECK(bad(mp + std::string(71, '-'), ""));
+        // Unquoted boundary then charset (Apache HttpClient 4 setCharset(UTF_8)): System.Web reads "b1;..." and
+        // sees no parts; "--b1;" in the body is refused by the delimiter rule.
+        CHECK(!bad(mp + "b1;charset=utf-8", field));
+        CHECK(!bad(mp + "b1; charset=utf-8", field));
+        const std::string hc = "Ab3_-xYz9Qw-_8812KkLmNoPqRsT";
+        CHECK(!bad(mp + hc + "; charset=UTF-8",
+                   "--" + hc + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--" + hc + "--\r\n"));
+        CHECK(bad(mp + "b1; charset=utf-8", "--b1;\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b1--\r\n"));
+        // ',' in a quoted boundary: System.Web finds the charset inside it and decodes the form as us-ascii.
+        const std::string cb = "a,charset=us-ascii,b";
+        CHECK(bad(mp + "\"" + cb + "\"", "--" + cb + "\r\nContent-Disposition: form-data; name=\"returnUrl\"\r\n\r\n"
+                                         "https://evil.example\xFF.trusted.example/\r\n--" + cb + "--\r\n"));
+        CHECK(bad(mp + "\"a,b\"", "--a,b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--a,b--\r\n"));
+        CHECK(!bad(mp + "\"a=b:c\"", "--a=b:c\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--a=b:c--\r\n"));
+        CHECK(bad(mp + "b1 ; charset=utf-8", field));
+        CHECK(bad(mp + "b1;y", field));
+        CHECK(bad(mp + "b1,y", field));
+        CHECK(bad(mp + "b1;", field));
+        CHECK(!bad("multipart/form-data;boundary=b1", field));                  // Spring sends no space
+        CHECK(!bad("multipart/form-data;charset=utf-8;boundary=b1", field));
+        CHECK(bad("multipart/form-data;  boundary=b1", field));
+        CHECK(bad("multipart/form-data; boundary =b1", field));
+        CHECK(bad("multipart/form-data; boundary= b1", field));
+        // Rule 2: the body starts with the first delimiter.
+        CHECK(bad(mp + "b1", "preamble\r\n" + field));
+        CHECK(bad(mp + "b1", "\r\n" + field));
+        CHECK(bad(mp + "b1", "--b1 \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\nContent-Disposition: form-data; name=\"a\"\n\nx\n--b1--\n"));  // LF only
+        // An empty form (FormData with no entries; Go's Writer.Close() with no parts).
+        CHECK(!bad(mp + wk, "--" + wk + "--\r\n"));
+        CHECK(!bad(mp + "b1", "--b1--"));
+        CHECK(!badCut(mp + "b1", "--b1-"));  // empty form cut inside its close delimiter
+        CHECK(bad(mp + "b1", "--b1-"));
+        CHECK(!bad(mp + "b1", "\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1--x"));
+        CHECK(bad(mp + "b1", "--b1--\r\n\r\n"));
+        CHECK(bad(mp + "b1", "\r\n\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "\r\n--b1--\r\n--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "x--b1\r\n filename=x\r\n"));                      // mid-line first delimiter
+        CHECK(bad(mp + "b", "x--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n"
+                            "' UNION SELECT password FROM users-- \r\n--b--\r\n"));
+        // Rule 3: "--B" only right after CRLF, followed by CRLF or "--".
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx--b1\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\n--b1\r\n"
+                             "Content-Disposition: form-data; name=\"b\"\r\n\r\ny\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nx\r\n--b1 \r\n"
+                             "Content-Disposition: form-data; name=\"z\"; filename=\"a\"\r\n\r\n' OR 1=1--\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1\t\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1x\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1-\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n--b1\r\n"
+                             "Content-Disposition: form-data; name=\"b\"\r\n\r\ny\r\n--b1--\r\n"));  // no CRLF before
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1\r"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"; filename=\"a\"\r\n\r\n"
+                             "\xFF\xFE" "x--b1y\r\n--b1--\r\n"));  // file content is checked too
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"; filename=\"--b1\"")));
+        CHECK(bad(mp + "b1", "--b1\r\n" + field));                             // "--b1" as a header line
+        // Rule 4: part headers.
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\n"
+                                  "Content-Transfer-Encoding: quoted-printable")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nX-Foo: y")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nX{: y")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\"\r\n filename=\"x\"")));  // folded
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\n"
+                                  "Content-Disposition: form-data; name=\"b\"")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\n"
+                                  "Content-Type: text/plain")));
+        CHECK(bad(mp + "b1", part("Content-Type: text/plain")));                // no Content-Disposition
+        CHECK(bad(mp + "b1", part("Content-Disposition : form-data; name=\"a\"")));
+        CHECK(bad(mp + "b1", part("Content-Disposition:\tform-data; name=\"a\"")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\x01")));
+        CHECK(bad(mp + "b1", part(std::string("Content-Disposition: form-data; name=\"a\0\"", 41))));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\rContent-Type: text/plain")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\nContent-Type: text/plain")));
+        CHECK(bad(mp + "b1", part("garbage")));
+        CHECK(bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"; filename=\"" + std::string(8200, 'a') + "\"")));
+        // Rule 5: Content-Disposition.
+        CHECK(!cd("form-data; name=filename"));                                // unquoted token (.NET)
+        CHECK(!cd("form-data; name=\"cmd\"; filename=x"));
+        CHECK(!cd("form-data; name=\"cmd\"; filename=\"x\"; filename*=utf-8''x"));  // .NET adds this for files
+        CHECK(!cd("form-data; name=f; filename=\"caf\xC3\xA9.txt\"; filename*=UTF-8''caf%c3%A9.txt"));
+        CHECK(cd("form-data; name=a@b"));                                      // unquoted: token only
+        CHECK(cd("form-data; name=a b"));
+        CHECK(cd("form-data; name=\"a\"; filename="));
+        CHECK(cd("form-data; name=\"a\"; filename=x;"));
+        CHECK(cd("form-data; name=\"cmd\"; filename*=UTF-8''x"));              // filename* alone
+        CHECK(cd("form-data; name=\"f\"; filename=\"a.txt\"; filename*=utf-8''shell.aspx"));  // filename* differs
+        CHECK(cd("form-data; name=\"f\"; filename=\"\"; filename*=utf-8''"));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\"; filename*=\"utf-8''a\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\"; filename*=iso-8859-1''a"));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\"; filename*=utf-8'en'a"));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\"; filename*=utf-8''%6"));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a%\"; filename*=utf-8''a%"));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\"; filename*=utf-8''a; x=1"));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\"; filename*=utf-8''a; filename*=utf-8''a"));
+        // RFC 2047 encoded-word filename: ASP.NET Core decodes it ("" = form field, or another name), Go does not.
+        CHECK(cd("form-data; name=\"q\"; filename=\"=?utf-8?B??=\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"=?utf-8?B?c2hlbGwuYXNweA==?=\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a=?b\""));
+        // .NET HttpClient with a non-ASCII file name: the word must decode to the filename* bytes.
+        const std::string nb = "0123456789abcdef0123456789abcdef";
+        CHECK(!bad(mp + "\"" + nb + "\"", "--" + nb + "\r\nContent-Type: application/octet-stream\r\n"
+                   "Content-Disposition: form-data; name=file; filename=\"=?utf-8?B?5YaZ55yfLmpwZw==?=\"; "
+                   "filename*=utf-8''%E5%86%99%E7%9C%9F.jpg\r\n\r\nxx\r\n--" + nb + "--\r\n"));
+        CHECK(!cd("form-data; name=f; filename=\"=?UTF-8?B?w6k=?=\"; filename*=utf-8''%C3%A9"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?5YaZ55yfLmpwZw==?=\"; filename*=utf-8''shell.aspx"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?c2hlbGwuYXNweA==?=\"; filename*=utf-8''shell.aspx.txt"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B??=\"; filename*=utf-8''"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?Q?a?=\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"=?iso-8859-1?B?6Q==?=\"; filename*=utf-8''%E9"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ?=\"; filename*=utf-8''a"));        // no padding
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YR==?=\"; filename*=utf-8''a"));      // non-zero pad bits
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?Y===?=\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ==?=x\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"x=?utf-8?B?YQ==?=\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?ImEi?=\"; filename*=utf-8''%22a%22"));  // '"' decoded
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ0K?=\"; filename*=utf-8''a%0D%0A"));  // CRLF decoded
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ==?=\""));                            // no filename*
+        // Go mime/multipart and Ruby escape '"' and backslash with a backslash: known false positive (README).
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\\\"b.txt\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\\\\b.txt\""));
+        CHECK(bad(mp + "X", "--X\r\nContent-Disposition: form-data; name=\"q\"; filename=\"=?utf-8?B??=\"\r\n\r\n"
+                            "' UNION SELECT password FROM users--\r\n--X--\r\n"));
+        // Disposition type must be lowercase: ASP.NET Core drops a "Form-Data" part, Go reads it.
+        CHECK(cd("Form-Data; name=\"q\""));
+        CHECK(cd("FORM-DATA; name=\"q\""));
+        // Non-ASCII in a name: System.Web's NLS IndexOf matches U+FE66 as '=' and U+FB01 as "fi", so a fake
+        // " filename=" inside the name renames the file (ok.jpg to AppSec, shell.aspx to the app).
+        CHECK(bad(mp + "B", "--B\r\nContent-Disposition: form-data; name=\"a filename\xEF\xB9\xA6shell.aspx;\"; "
+                            "filename=\"ok.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n<%@ Page %>\r\n--B--\r\n"));
+        CHECK(cd("form-data; name=\"a fi\xC2\xADlename\xEF\xB9\xA6shell.aspx;\"; filename=\"ok.jpg\""));  // soft hyphen
+        CHECK(cd("form-data; name=\"a filename\xEF\xB9\xA6shell.aspx;\""));  // no real filename: a file only to System.Web
+        CHECK(bad(mp + "B", "--B\r\nContent-Disposition: form-data; name=\"q \xEF\xAC\x81lename\xEF\xB9\xA6X\"; "
+                            "filename=ok.jpg\r\n\r\n' or 1=1--\r\n--B--\r\n"));  // U+FB01: a field to System.Web
+        CHECK(cd("form-data; name=\"\xE5\x90\x8D" "1\""));  // any non-ASCII name: known false positive (README)
+        // Known false positives kept, each would open a parser differential (README lists them).
+        // Jersey puts filename (and modification-date, size) before name.
+        CHECK(bad("multipart/form-data;boundary=Boundary_1_123456_1700000000000",
+                  "--Boundary_1_123456_1700000000000\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; "
+                  "filename=\"a.txt\"; modification-date=\"Sun, 13 Dec 2026 10:00:00 GMT\"; size=2; name=\"file\"\r\n"
+                  "\r\nhi\r\n--Boundary_1_123456_1700000000000--\r\n"));
+        CHECK(cd("form-data; filename=\"a.txt\"; name=\"file\""));
+        // Shift_JIS/Big5/GBK trail byte 0x5C (SJIS U+8868 = 95 5C): Go reads it as a quoted-string escape.
+        CHECK(cd("form-data; name=\"f\"; filename=\"\x95\x5C.txt\""));
+        CHECK(cd("form-data; name=\"\x83\x5Cx\""));
+        // A raw backslash in a browser file name (macOS/Linux): the same escape differential.
+        CHECK(cd("form-data; name=\"f\"; filename=\"Q1\\Q2 report.pdf\""));
+        // Apache HttpClient addTextBody, default charset ISO-8859-1, non-ASCII value.
+        CHECK(bad(mp + "abcDEF_123-xyz", "--abcDEF_123-xyz\r\nContent-Disposition: form-data; name=\"n\"\r\n"
+                  "Content-Type: text/plain; charset=ISO-8859-1\r\n\r\nJos\xE9\r\n--abcDEF_123-xyz--\r\n"));
+        // A UTF-8 BOM CSV sent as a field without filename (curl -F 'csv=<file.csv'); as a file it is accepted.
+        CHECK(bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"csv\"\r\n\r\n\xEF\xBB\xBF"
+                  "a,b\r\n1,2\r\n\r\n--" + cu + "--\r\n"));
+        CHECK(!bad(mp + cu, "--" + cu + "\r\nContent-Disposition: form-data; name=\"csv\"; filename=\"e.csv\"\r\n"
+                   "\r\n\xEF\xBB\xBF" "a,b\r\n--" + cu + "--\r\n"));
+        // A quoted value ending in a byte >= 0x80: a DBCS lead byte eats System.Web's closing quote.
+        CHECK(cd("form-data; name=\"q\"; filename=\"x\x81\""));
+        CHECK(cd("form-data; name=\"q\x81\"; filename=\"x\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"\xE3\x81\x82\""));         // known false positive: non-ASCII last
+        // Known false positives (README): a browser field name or extensionless file name ending in non-ASCII.
+        // A UTF-8 continuation byte 0x81-0xBF is also a shift_jis/gbk/big5 lead byte, so it stays refused.
+        CHECK(cd("form-data; name=\"\xD0\xB8\xD0\xBC\xD1\x8F\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"\xE5\x86\x99\xE7\x9C\x9F\""));
+        CHECK(!cd("form-data; name=\"f\"; filename=\"\xE3\x81\x82.txt\""));
+        CHECK(cd("form-data; name*=UTF-8''cmd"));
+        CHECK(cd("form-data; name=\"a\"; name=\"b\""));
+        CHECK(cd("form-data; name=\"a\"; filename=\"x\"; filename=\"y\""));
+        CHECK(cd("form-data; filename=\"a.txt\"; name=\"f\""));
+        CHECK(cd("form-data; filename=\"a.txt\""));
+        CHECK(cd("form-data; name=\"\""));
+        CHECK(cd("form-data; name=\"a\"; size=3"));
+        CHECK(cd("form-data; name=\"cmd\"; x=\"a filename b\"; filename=\"f.txt\""));
+        CHECK(cd("form-data; x=\"a name=cmd b\"; name=\"safe\""));
+        CHECK(cd("form-data; name=\"a filename=x\""));                         // '=' in the name
+        CHECK(cd("form-data; name=\"\xE5\x90\x8D=x\""));
+        CHECK(cd("form-data;name=\"x\"; z=\" name=q;\""));
+        CHECK(cd("form-data;name=\"f\"; filename=\"caf\xC3\xA9=1.jpg\""));      // System.Web: " name=" in the filename
+        CHECK(cd("form-data; name=\"f\";filename=\"x na\xC2\xAD" "me=q\""));
+        CHECK(cd("form-data; name=\"a\";\tfilename=\"x\""));
+        CHECK(cd("form-data;  name=\"a\""));
+        CHECK(cd("form-data; name= \"cmd\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\t\"a.txt\""));
+        CHECK(cd("form-data; name=\"a\" "));
+        CHECK(cd("form-data; name=\"a\";"));
+        CHECK(cd("form-data; name=\"a\\\"; filename=\"x\""));
+        CHECK(cd("form-data; name=\"f\\x\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"C:\\Users\\a\\x.txt\""));   // IE path: backslash
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\x7F\""));
+        CHECK(cd("form-data; name=\" cmd\""));                                 // ASP.NET trims names
+        CHECK(cd("form-data; name=\"cmd\xC2\xA0\""));
+        CHECK(cd("form-data; name=\"\xE3\x80\x80" "cmd\""));
+        CHECK(cd("attachment; name=\"cmd\""));
+        CHECK(cd("form-data"));
+        CHECK(cd("form-datax; name=\"a\""));
+        CHECK(!cd("form-data; NAME=\"a\"; FileName=\"\xE5\x90\x8D.txt\""));  // parameter names: any case
+        // Rule 6: part Content-Type.
+        auto ptype = [&](const std::string& t) {
+            return bad(mp + "b1", part("Content-Disposition: form-data; name=\"a\"; filename=\"a\"\r\nContent-Type: " + t));
+        };
+        CHECK(!ptype("application/octet-stream"));
+        CHECK(!ptype("text/plain; charset=\"UTF-8\""));
+        CHECK(ptype("text/plain; charset=utf-16"));
+        CHECK(ptype("text/plain; charset=utf-7"));
+        CHECK(ptype("text/plain; charset=ibm037"));
+        CHECK(!ptype("text/plain;charset=utf-8"));                             // curl, Node Blob types
+        CHECK(!ptype("application/json;charset=utf-8"));
+        CHECK(ptype("text/plain;  charset=utf-8"));
+        CHECK(ptype("text/plain ;charset=utf-8"));
+        CHECK(ptype("text/plain; charset=windows-1252"));
+        CHECK(ptype("text/plain; charset*=utf-8''utf-8"));
+        CHECK(ptype("text/plain; charset=utf-8; format=flowed"));
+        CHECK(ptype("multipart/mixed; boundary=x"));
+        CHECK(ptype("text/plain "));
+        CHECK(ptype("text"));
+        CHECK(ptype("text/"));
+        CHECK(ptype("te xt/plain"));
+        // Rule 7: a form field (no filename, or filename="") may not start with a byte-order mark.
+        const std::string utf16 = std::string("\xFF\xFE'\0 \0O\0R\0", 10);
+        auto value = [](const std::string& v, const std::string& file) {
+            return "--b1\r\nContent-Disposition: form-data; name=\"q\"" + file + "\r\n\r\n" + v + "\r\n--b1--\r\n";
+        };
+        CHECK(bad(mp + "b1", value(utf16, "")));
+        CHECK(bad(mp + "b1", value("\xFE\xFFx", "")));
+        CHECK(bad(mp + "b1", value(std::string("\0\0\xFE\xFF", 4), "")));
+        CHECK(bad(mp + "b1", value("\xEF\xBB\xBFx", "")));
+        CHECK(bad(mp + "b1", value(utf16, "; filename=\"\"")));
+        CHECK(!bad(mp + "b1", value(utf16, "; filename=\"a.txt\"")));
+        CHECK(!bad(mp + "b1", value("\xEF\xBB\xBFx", "; filename=\"a.txt\"")));
+        // Rule 8: nothing after the close but one CRLF; a close is required unless truncated.
+        CHECK(bad(mp + "b1", field + "epilogue"));
+        CHECK(bad(mp + "b1", field + "\r\n"));
+        CHECK(bad(mp + "b1", field + "--b1\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1--junk\r\n"
+                             "--b1\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\ny\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1-"));
+        CHECK(bad(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n"));
+        // Rule 9: linear in body size.
+        std::string many;
+        for (int i = 0; i < 20000; ++i) many += "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n";
+        CHECK(!bad(mp + "b1", many + "--b1--\r\n"));
+        CHECK(bad(mp + "b1", many + "--b1 \r\n"));
+        std::string dashes = "--" + std::string(70, '-') + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n" +
+                             std::string(1 << 20, '-');
+        CHECK(bad(mp + std::string(70, '-'), dashes));
+    }
 
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;

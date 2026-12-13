@@ -8,6 +8,9 @@
   that updates the CrowdSec hub (Windows has no hub auto-update).
 .PARAMETER ApiKeyFile
   File holding a bouncer API key. If omitted, one is created with 'cscli bouncers add'.
+  An existing config is kept: if its api_key differs, the install stops (edit api_key in the config instead).
+.PARAMETER AppsecUrl
+  AppSec endpoint, default http://127.0.0.1:7422/. Like -ApiKeyFile, it must match an existing config's appsec_url.
 .PARAMETER Enforce
   Block requests (log_only: false). Default is log only.
 #>
@@ -18,35 +21,70 @@ param(
     [string]$SourceDir = (Join-Path $PSScriptRoot '..\out')
 )
 $ErrorActionPreference = 'Stop'
+# A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    throw "Run this in 64-bit PowerShell (from a 32-bit host: $env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe)."
+}
+# The module is x64/x86 only. ARM64 Windows passes the check above (x64 PowerShell runs emulated there), but its
+# native w3wp cannot load an x64 DLL and every app pool would fail. The registry shows the native CPU, not the emulated one.
+$osArch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+if ($osArch -ne 'AMD64') { throw "This module supports x64 (AMD64) Windows only; this OS is $osArch." }
 
-$Name       = 'CrowdSecAppSecBouncer'
+# Windows and ProgramData as IIS and the module find them, not from this process's environment, which the admin's
+# HKCU\Environment or a deployment agent can change: the config and DLLs would go where the module never looks.
+$WinDir = Split-Path ([Environment]::SystemDirectory)
+# As module.cpp ConfigPath: HKLM ProfileList, %SystemDrive% is the Windows drive.
+$ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
+if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
+
+$Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
-$ConfigDir  = Join-Path $env:ProgramData 'CrowdSec\bouncers'
+$ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
-$AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
+$AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 $TaskName   = 'CrowdSec hub upgrade'
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
-
-# A loaded module DLL cannot be overwritten: stop IIS while copying, start it again even on failure.
-$Dlls = 'System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" }
-$iisStopped = $false
-if ($Dlls | Where-Object { Test-Path $_ }) {
-    iisreset /stop | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
-    $iisStopped = $true
+# IIS Shared Configuration: appcmd and Microsoft.Web.Administration would register the module in the farm's shared
+# applicationHost.config, but the DLLs are copied to this server only; every other node's app pools would fail (503).
+function Test-SharedConfig([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    ([xml][IO.File]::ReadAllText($Path)).configuration.configurationRedirection.enabled -eq 'true'
 }
-try {
-# 1. Binaries, next to IIS's own modules: 64-bit pools load System32\inetsrv, and WOW64 redirects
+if (Test-SharedConfig (Join-Path $WinDir 'system32\inetsrv\config\redirection.config')) {
+    # Every node needs the DLLs, the locked config with an api_key and the Event Log source; without the config the module passes everything.
+    throw "IIS Shared Configuration is enabled; this script does not support it. Every farm node needs the DLLs, its own $ConfigPath (locked ACL, valid api_key) and the 'CrowdSec IIS Bouncer' Event Log source, or the module inspects nothing. On each node: turn off Shared Configuration, run this script, turn Shared Configuration back on. Then copy the $Name globalModules and modules entries (with lockItem) from a node's local applicationHost.config into the shared one."
+}
+
+# 1. Binaries go next to IIS's own modules: 64-bit pools load System32\inetsrv, and WOW64 redirects
 #    32-bit pools to SysWOW64\inetsrv. One module entry then serves both, with no spaces in its path.
-New-Item -ItemType Directory -Force $InstallDir | Out-Null
-foreach ($t in @(@{ arch = 'x64'; dir = 'System32' }, @{ arch = 'x86'; dir = 'SysWOW64' })) {
-    $src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
-    if (-not (Test-Path $src)) { throw "Missing $src. Run build.cmd first." }
-    $dst = Join-Path $env:windir "$($t.dir)\inetsrv"
-    if (Test-Path $dst) { Copy-Item $src $dst -Force }
+#    Both are checked here, before anything changes: present, a PE DLL, built for the right CPU.
+function Assert-PeDll([string]$Path, [int]$Machine) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "Missing $Path. Run build.cmd first." }
+    $b = [IO.File]::ReadAllBytes($Path)
+    $pe = if ($b.Length -ge 64 -and $b[0] -eq 0x4D -and $b[1] -eq 0x5A) { [BitConverter]::ToInt32($b, 0x3C) } else { -1 }
+    if ($pe -lt 0 -or $pe + 24 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$Path is not a PE file." }
+    $m = [BitConverter]::ToUInt16($b, $pe + 4)
+    if ($m -ne $Machine) { throw ('{0} is built for machine 0x{1:X4}, expected 0x{2:X4}.' -f $Path, $m, $Machine) }
+    if (-not ([BitConverter]::ToUInt16($b, $pe + 22) -band 0x2000)) { throw "$Path is not a DLL." }
+}
+$Targets = @(@{ arch = 'x64'; dir = 'System32'; machine = 0x8664 }, @{ arch = 'x86'; dir = 'SysWOW64'; machine = 0x14C })
+foreach ($t in $Targets) {
+    $t.src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
+    $t.dst = Join-Path $WinDir "$($t.dir)\inetsrv\crowdsec-iis-bouncer.dll"
+    Assert-PeDll $t.src $t.machine
+    # A .bak that differs from the installed DLL is either an incomplete rollback's restore source or the old DLL
+    # left by an install that committed but skipped cleanup (IIS did not start, or it was interrupted). The
+    # transaction below would delete it, so the admin decides. One equal to the DLL is a stale copy.
+    $t.bak = "$($t.dst).bak"
+    if ((Test-Path -LiteralPath $t.bak) -and -not ((Test-Path -LiteralPath $t.dst) -and
+            (Get-FileHash -LiteralPath $t.bak).Hash -eq (Get-FileHash -LiteralPath $t.dst).Hash)) {
+        throw ("$($t.bak) differs from $($t.dst). If the last install warned 'ROLLBACK INCOMPLETE', copy the .bak over the DLL " +
+            "(it is the module that ran before). Otherwise that install completed (for example 'Installed, but IIS did not start') " +
+            "and the .bak is the old module: delete it. Then rerun.")
+    }
 }
 
 # 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
@@ -77,38 +115,185 @@ Assert-NoLink (Split-Path $ConfigDir), $ConfigDir, $ConfigPath
 Assert-TrustedOwner (Split-Path $ConfigDir) 'folder'
 Assert-TrustedOwner $ConfigDir 'folder'
 # Owner Administrators and a protected ACL holding only SYSTEM:F, Administrators:F, IIS_IUSRS:RX;
-# every other entry, explicit or inherited, is dropped.
+# every other entry, explicit or inherited, is dropped. On the folder, IIS_IUSRS is not inherited: other
+# bouncers keep their API keys in this shared folder, and app pools must not read them. Our config gets its own ACL.
 function Set-LockedAcl([string]$Path, [switch]$Directory) {
+    Set-Acl -LiteralPath $Path -AclObject (Get-LockedAcl -Directory:$Directory)
+}
+function Get-LockedAcl([switch]$Directory) {
     if ($Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity; $inherit = 'ContainerInherit, ObjectInherit' }
     else { $acl = New-Object Security.AccessControl.FileSecurity; $inherit = 'None' }
     $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
     $acl.SetAccessRuleProtection($true, $false)
-    foreach ($r in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-568', 'ReadAndExecute'))) {
+    foreach ($r in @(@('S-1-5-18', 'FullControl', $inherit), @('S-1-5-32-544', 'FullControl', $inherit), @('S-1-5-32-568', 'ReadAndExecute', 'None'))) {
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
-            [Security.Principal.SecurityIdentifier]$r[0], $r[1], $inherit, 'None', 'Allow')))
+            [Security.Principal.SecurityIdentifier]$r[0], $r[1], $r[2], 'None', 'Allow')))
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    $acl
 }
+$dirExisted = Test-Path -LiteralPath $ConfigDir
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
-# Again: a user may have created the folder since the first check. Ours is owned by Administrators.
+# Again: a user may have created the folder, or its missing parent, since the first check. Ours are owned by Administrators.
+Assert-NoLink (Split-Path $ConfigDir)
+Assert-TrustedOwner (Split-Path $ConfigDir) 'folder'
 Assert-TrustedOwner $ConfigDir 'folder'
 # Links are checked right before each Set-LockedAcl: Set-Acl follows a link swapped in after an earlier check.
 Assert-NoLink $ConfigDir
-Set-LockedAcl $ConfigDir -Directory
+# A folder that already existed (CrowdSec or another bouncer made it) keeps its ACL: replacing it would cut
+# off sibling bouncers' services that read their config through an inherited entry. Our config has its own
+# protected ACL, an admin owner and the link checks, which do not depend on the folder's ACL.
+if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
 Assert-NoLink $ConfigDir, $ConfigPath
-$logOnly = if ($Enforce) { 'false' } else { 'true' }
-$text = $null
-if (Test-Path -LiteralPath $ConfigPath) {
-    Assert-TrustedOwner $ConfigPath 'config'
-    Write-Host "Keeping existing config $ConfigPath"
-} else {
-    if ($ApiKeyFile) {
-        $key = (Get-Content -Raw $ApiKeyFile).Trim()
-    } else {
-        $key = (& $Cscli bouncers add crowdsec-iis-bouncer -o raw | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $key) { throw "cscli bouncers add failed. Pass -ApiKeyFile instead." }
+# Everything from here to the scheduled task is one transaction: record what exists now, and the catch
+# block below puts back whatever was changed (config bytes, Event Log keys, IIS config, DLLs, hub script).
+# A single token: an empty key (whitespace-only file) makes the module pass everything; a newline or '#' breaks the config.
+function Assert-ApiKey([string]$Key, [string]$From) {
+    # -c: with IgnoreCase, [A-Za-z] also matches U+212A (Kelvin) and U+0130.
+    if ($Key -cnotmatch '\A[A-Za-z0-9+/=_-]+\z') { throw "$From does not hold a single-line API key." }
+}
+# The values of one key in file order, parsed as logic.cpp's ParseConfig does (the module keeps the last valid one).
+# Key case folded for A-Z only, as ParseConfig: -match would also take U+212A (Kelvin) for k or U+017F for s.
+function Get-ConfigValue([string]$Text, [string]$Key) {
+    $k = [regex]::Replace($Key, '[a-z]', { param($m) "[$($m.Value.ToUpperInvariant())$($m.Value)]" })
+    foreach ($l in $Text -split '\r\n|\r|\n') {
+        if ($l -cnotmatch "^[ \t]*$k[ \t]*:(.*)$") { continue }
+        $v = $Matches[1].Trim(" `t")
+        if ($v -match "^'((?:[^']|'')*)'[ \t]*(#.*)?$") { $v = $Matches[1] -replace "''", "'" }
+        elseif ($v -match '^"((?:[^"\\]|\\.)*)"[ \t]*(#.*)?$') { $v = $Matches[1] -replace '\\(["\\])', '$1' }
+        elseif ($v -match '^[''"]') { continue }  # bad quoting: the module skips the line
+        else { $v = ($v -replace '(^|[ \t])#.*$', '').Trim(" `t") }
+        $v
     }
-    $text = @"
+}
+# One request with the headers the module sends (logic.cpp). Returns the HTTP status, or 0 when nothing answers.
+function Get-AppsecStatus([string]$Url, [string]$Key) {
+    $resp = $null
+    try {
+        $req = [Net.WebRequest]::Create($Url)
+        $req.Proxy = $null  # like the module: straight to AppSec
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 5000
+        foreach ($h in @(@('Ip', '127.0.0.1'), @('Uri', '/'), @('Host', 'localhost'), @('Verb', 'GET'), @('Api-Key', $Key))) {
+            $req.Headers.Add("X-Crowdsec-Appsec-$($h[0])", $h[1])
+        }
+        $resp = $req.GetResponse()
+    } catch {
+        $e = $_.Exception
+        while ($e -and -not ($e -is [Net.WebException])) { $e = $e.InnerException }  # PowerShell wraps it
+        if ($e -and $e.Response) { $resp = $e.Response } else { return 0 }
+    }
+    try { [int]$resp.StatusCode } finally { $resp.Close() }
+}
+$fileKey = $null
+if ($ApiKeyFile) {
+    $fileKey = ([string](Get-Content -Raw -LiteralPath $ApiKeyFile)).Trim()
+    Assert-ApiKey $fileKey $ApiKeyFile
+}
+$configExisted = Test-Path -LiteralPath $ConfigPath
+$prevConfig = $null
+if ($configExisted) {
+    Assert-TrustedOwner $ConfigPath 'config'
+    $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
+    # ParseConfig reads UTF-8 only; BOM-sniffing readers would decode a UTF-16 BOM file differently (and drop api_key on rewrite).
+    if ($prevConfig.Length -ge 2 -and (($prevConfig[0] -eq 0xFF -and $prevConfig[1] -eq 0xFE) -or ($prevConfig[0] -eq 0xFE -and $prevConfig[1] -eq 0xFF))) { throw "$ConfigPath (kept) starts with a UTF-16 byte-order mark; the module reads UTF-8 only. Save it as UTF-8 and rerun." }
+    $prevText = [Text.Encoding]::UTF8.GetString($prevConfig)
+    # One BOM only, as ParseConfig. Index check, not StartsWith: on PS 5.1 that is culture-sensitive and always true for U+FEFF.
+    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { $prevText = $prevText.Substring(1) }
+    # A second BOM hides the first line from the module; the -Enforce rewrite (from $prevText, written without a BOM) would make it the only BOM and unhide that line.
+    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { throw "$ConfigPath (kept) starts with two BOMs, so the module ignores its first line. Remove one and rerun." }
+    # No cmdlet pipelines over config text: with Module Logging on, event 4103 records their input (the api_key line).
+    $urls = @(@(Get-ConfigValue $prevText 'appsec_url') -match '^https?://')
+    $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
+    $cfgKey = @(Get-ConfigValue $prevText 'api_key')
+    # The module uses the last api_key line; none (misspelled, bad quoting, a UTF-16 file) or a blank one makes it pass everything.
+    if (-not $cfgKey) { throw "$ConfigPath (kept) has no api_key line the module can read (it reads UTF-8 only). Fix it, or delete it, and rerun." }
+    Assert-ApiKey $cfgKey[-1] "The last api_key line of $ConfigPath (kept)"
+    $key = $cfgKey[-1]  # tested against AppSec at the end
+    # A kept config keeps its key and URL: ignoring a different explicit one would leave a stale key that fails open.
+    # The same values (a redeploy that passes them every time) are fine.
+    $ignored = @()
+    if ($PSBoundParameters.ContainsKey('AppsecUrl') -and $AppsecUrl -cne $cfgUrl) { $ignored += 'AppsecUrl' }
+    if ($fileKey -and -not ($cfgKey -and $fileKey -ceq $cfgKey[-1])) { $ignored += 'ApiKeyFile' }
+    if ($ignored) { throw "$ConfigPath exists and is kept, but holds a different value than -$($ignored -join ' and -'). Edit api_key/appsec_url in it, or delete it, and rerun." }
+    $AppsecUrl = $cfgUrl  # the reachability check at the end tests the URL the module will use
+}
+# The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
+# exist on it, not even one with only WRITE_DAC, and a file someone else created first makes this fail.
+function New-LockedFile([string]$Path, [byte[]]$Bytes) {
+    $acl = Get-LockedAcl
+    $fs = if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::Create([IO.FileInfo]$Path, 'CreateNew', 'Write', 'None', 4096, 'None', $acl) }
+          else { New-Object IO.FileStream($Path, 'CreateNew', 'Write', 'None', 4096, 'None', $acl) }
+    try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+}
+# w3wp opens the config (sharing read only) when a worker starts: retry a sharing violation for a few seconds.
+function Write-ConfigFile([string]$Path, [byte[]]$Bytes) {
+    for ($i = 1; ; $i++) {
+        try { [IO.File]::WriteAllBytes($Path, $Bytes); return }
+        catch [IO.IOException] { if ($i -ge 10 -or $_.Exception.HResult -ne -2147024864) { throw } }  # 0x80070020
+        Start-Sleep -Milliseconds 300
+    }
+}
+$utf8 = New-Object Text.UTF8Encoding $false  # as File.WriteAllText
+$logOnly = if ($Enforce) { 'false' } else { 'true' }
+# The module reads 'key: value' lines, key trimmed and case-insensitive; a missing log_only means true.
+function ConvertTo-LogOnlyFalse([string]$Text) {
+    # A line starts after CR or LF, as in ParseConfig: (?m)^ would miss one after a lone CR.
+    $re = '(?i)(?<=^|[\r\n])[ \t]*log_only[ \t]*:[^\r\n]*'
+    $n = [regex]::Matches($Text, $re).Count
+    if ($n -gt 1) { throw "$ConfigPath has $n log_only lines; keep one and rerun." }
+    if ($n -eq 1) { return [regex]::Replace($Text, $re, 'log_only: false') }
+    return $Text.TrimEnd() + "`r`nlog_only: false`r`n"
+}
+$evRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog'
+$logKey = "$evRoot\CrowdSec IIS Bouncer"
+$evKeys = "$evRoot\Application\crowdsec-iis-bouncer", $logKey
+function Invoke-AppCmd {
+    $out = & $AppCmd @args 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "appcmd $($args -join ' ') failed ($LASTEXITCODE): $out" }
+}
+function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is not an error
+    try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
+    catch { Write-Verbose "no $section entry '$n' to remove" }  # 5.1 + Stop throws on appcmd's stderr
+}
+# Backups stay in admin-only places (inetsrv\backup, inetsrv) or, for the Event Log exports, in the config
+# folder under a fresh GUID name (users there cannot change or replace a file we create), never in TEMP: when
+# run as SYSTEM, TEMP is C:\Windows\Temp, where any user can pre-create a folder and plant a file for the
+# rollback to copy in.
+$Backup = "crowdsec-iis-bouncer-$([guid]::NewGuid())"
+$hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
+$evSaved = @{}  # Event Log key -> its reg export; no entry when the key did not exist
+$bouncerAdded = $configTouched = $evTouched = $backedUp = $dllsTouched = $hubTouched = $false
+$iisStopped = $false
+$iisDown = $null
+$installed = $false
+$failed = @()
+try {
+    # 2. Config (kept if it already exists).
+    $text = $null
+    if ($configExisted) {
+        Write-Host "Keeping existing config $ConfigPath"
+    } else {
+        if ($ApiKeyFile) {
+            $key = $fileKey
+        } else {
+            # Own pipes: 5.1 + Stop (ISE, remoting) would throw on cscli's stderr before $bouncerAdded is set,
+            # and its error text is kept apart from the key on stdout.
+            $psi = New-Object Diagnostics.ProcessStartInfo $Cscli, 'bouncers add crowdsec-iis-bouncer -o raw'
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $psi.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($psi)
+            $errRead = $p.StandardError.ReadToEndAsync()
+            $key = $p.StandardOutput.ReadToEnd().Trim()
+            $p.WaitForExit()
+            if ($p.ExitCode -eq 0) { $bouncerAdded = $true }  # deleted again on rollback
+            if ($p.ExitCode -ne 0 -or -not $key) {
+                $e = $errRead.Result.Trim()
+                $hint = if ($e -match 'already exist') { "The bouncer exists without this config: run 'cscli bouncers delete crowdsec-iis-bouncer', or pass -ApiKeyFile with its key." } else { 'Pass -ApiKeyFile instead.' }
+                throw "cscli bouncers add failed ($($p.ExitCode)): $e $hint"
+            }
+            Assert-ApiKey $key 'cscli bouncers add'
+        }
+        $text = @"
 # CrowdSec IIS AppSec bouncer. Recycle the app pools (or iisreset) after editing.
 appsec_url: $AppsecUrl
 api_key: $key
@@ -120,72 +305,119 @@ log_only: $logOnly
 # the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
 "@
-    New-Item -ItemType File -Force $ConfigPath | Out-Null
-    Assert-TrustedOwner $ConfigPath 'config'
-}
-# Always (re)apply owner and ACL before the key is written, also on a pre-existing file.
-Assert-NoLink $ConfigDir, $ConfigPath
-Set-LockedAcl $ConfigPath
-Assert-NoLink $ConfigDir, $ConfigPath
-if ($text) {
-    [IO.File]::WriteAllText($ConfigPath, $text)
-    Write-Host "Wrote $ConfigPath (log_only: $logOnly)"
-} elseif ($Enforce) {
-    $c = [IO.File]::ReadAllText($ConfigPath) -replace '(?m)^\s*log_only\s*:.*$', 'log_only: false'
-    [IO.File]::WriteAllText($ConfigPath, $c)
-    Write-Host "Set log_only: false in $ConfigPath"
-}
+        Assert-NoLink $ConfigDir
+        New-LockedFile $ConfigPath $utf8.GetBytes($text)
+        $configTouched = $true  # only now: whatever else is at the path (CreateNew failed) is not ours to delete
+    }
+    # Always (re)apply owner and ACL, also on a pre-existing file. A handle opened on a kept config before
+    # this already had access to the same key; the -Enforce edit below adds nothing it could not read.
+    Assert-NoLink $ConfigDir, $ConfigPath
+    Set-LockedAcl $ConfigPath
+    Assert-NoLink $ConfigDir, $ConfigPath
+    if ($Enforce -and -not $text) {
+        $configTouched = $true
+        # From $prevText (UTF-8, one BOM stripped, as ParseConfig), not ReadAllText, whose BOM sniffing may decode differently.
+        Write-ConfigFile $ConfigPath $utf8.GetBytes((ConvertTo-LogOnlyFalse $prevText))
+    }
+    if ($text -or $Enforce) {
+        # Read back as ParseConfig does: UTF-8, one BOM stripped.
+        $after = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($ConfigPath)) -replace "\A$([char]0xFEFF)", ''
+        # An operator, not Where-Object: Module Logging (event 4103) would record every line piped in, api_key too.
+        $lines = @(($after -split '\r\n|\r|\n') -match '^[ \t]*log_only[ \t]*:')
+        if ($lines.Count -ne 1 -or $lines[0] -notmatch "^[ \t]*log_only[ \t]*:[ \t]*$logOnly[ \t]*$") {
+            throw "$ConfigPath does not hold exactly one 'log_only: $logOnly' line after writing it."
+        }
+        # The api_key must survive the write: without one the module passes every request.
+        $afterKey = @(Get-ConfigValue $after 'api_key')
+        if (-not $afterKey -or $afterKey[-1] -cne $key) { throw "$ConfigPath no longer holds the api_key after writing it." }
+        Write-Host "Set log_only: $logOnly in $ConfigPath"
+    }
 
-# 3. Event Log source in its own log, so a flood of attacker-triggered events cannot wrap the shared
-#    Application log; with the .NET message DLL so events read as plain text. A source can live in one
-#    log only: drop the Application one from earlier installs.
-$evRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog'
-Remove-Item -Recurse -Force "$evRoot\Application\crowdsec-iis-bouncer" -ErrorAction SilentlyContinue
-$logKey = "$evRoot\CrowdSec IIS Bouncer"
-New-Item -Force "$logKey\crowdsec-iis-bouncer" | Out-Null
-New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value 20971520 | Out-Null  # 20 MB
-# Events hold client URIs: only admins and Event Log Readers may read the log (the default lets
-# interactive and batch users read it). Rights: 0x1 read, 0x2 write, 0x4 clear.
-$sd = 'O:BAG:SYD:' +
-    '(A;;0xf0007;;;SY)' +         # SYSTEM: full
-    '(A;;0x7;;;BA)' +             # Administrators: read, write, clear
-    '(A;;0x1;;;S-1-5-32-573)' +   # Event Log Readers: read
-    '(A;;0x2;;;S-1-5-32-568)' +   # IIS_IUSRS: write (the app pools log through the module)
-    '(A;;0x2;;;SU)'               # SERVICE: write
-New-ItemProperty -Force $logKey -Name CustomSD -PropertyType String -Value $sd | Out-Null
-New-ItemProperty -Force "$logKey\crowdsec-iis-bouncer" -Name EventMessageFile -PropertyType ExpandString `
-    -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
+    # 3. Event Log source in its own log, so a flood of attacker-triggered events cannot wrap the shared
+    #    Application log; with the .NET message DLL so events read as plain text. A source can live in one
+    #    log only: drop the Application one from earlier installs. Both keys are exported first for the rollback.
+    foreach ($k in $evKeys) {
+        if (-not (Test-Path $k)) { continue }
+        $f = Join-Path $ConfigDir "eventlog-backup-$([guid]::NewGuid()).reg"
+        reg.exe export ($k -replace '^HKLM:', 'HKLM') $f /y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "reg export $k failed ($LASTEXITCODE)" }
+        $evSaved[$k] = $f
+    }
+    $evTouched = $true
+    Remove-Item -Recurse -Force "$evRoot\Application\crowdsec-iis-bouncer" -ErrorAction SilentlyContinue
+    New-Item -Force "$logKey\crowdsec-iis-bouncer" | Out-Null
+    # 20 MB at least; a larger size an admin set (wevtutil sl /ms) is kept on a re-run. A DWORD of 2 GB or more may read as a negative Int32.
+    $maxSize = (Get-ItemProperty $logKey -Name MaxSize -ErrorAction SilentlyContinue).MaxSize
+    if ($null -eq $maxSize -or ($maxSize -ge 0 -and $maxSize -lt 20971520)) { New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value 20971520 | Out-Null }
+    # Events hold client URIs: only admins and Event Log Readers may read the log (the default lets
+    # interactive and batch users read it). Rights: 0x1 read, 0x2 write, 0x4 clear.
+    $sd = 'O:BAG:SYD:' +
+        '(A;;0xf0007;;;SY)' +         # SYSTEM: full
+        '(A;;0x7;;;BA)' +             # Administrators: read, write, clear
+        '(A;;0x1;;;S-1-5-32-573)' +   # Event Log Readers: read
+        '(A;;0x2;;;S-1-5-32-568)' +   # IIS_IUSRS: write (the app pools log through the module)
+        '(A;;0x2;;;SU)'               # SERVICE: write
+    New-ItemProperty -Force $logKey -Name CustomSD -PropertyType String -Value $sd | Out-Null
+    New-ItemProperty -Force "$logKey\crowdsec-iis-bouncer" -Name EventMessageFile -PropertyType ExpandString `
+        -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
 
-# 4. IIS module, registered for all sites and locked so a site's web.config cannot <remove> it.
-function Invoke-AppCmd {
-    $out = & $AppCmd @args 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { throw "appcmd $($args -join ' ') failed ($LASTEXITCODE): $out" }
-}
-function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is not an error
-    try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
-    catch { Write-Verbose "no $section entry '$n' to remove" }  # 5.1 + Stop throws on appcmd's stderr
-}
-foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype installs
-    Remove-AppCmdEntry system.webServer/modules $n
-    Remove-AppCmdEntry system.webServer/globalModules $n
-}
-Invoke-AppCmd set config /section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
-Invoke-AppCmd set config /section:system.webServer/modules "/+[name='$Name']" /commit:apphost
-# appcmd cannot set lockItem; Microsoft.Web.Administration can. Uninstall still removes it at apphost.
-Add-Type -Path (Join-Path $env:windir 'system32\inetsrv\Microsoft.Web.Administration.dll')
-$sm = New-Object Microsoft.Web.Administration.ServerManager
-try {
-    $mods = $sm.GetApplicationHostConfiguration().GetSection('system.webServer/modules').GetCollection()
-    $entry = $mods | Where-Object { $_['name'] -eq $Name } | Select-Object -First 1
-    if (-not $entry) { throw "module entry $Name not found after adding it" }
-    $entry.SetMetadata('lockItem', $true)
-    $sm.CommitChanges()
-} finally { $sm.Dispose() }
-Write-Host "Registered IIS module $Name (locked)"
+    # 4. IIS module, registered for all sites and locked so a site's web.config cannot <remove> it.
+    #    DLLs and registration change together: back up the installed DLLs and applicationHost.config first.
+    Invoke-AppCmd add backup $Backup
+    $backedUp = $true
+    foreach ($t in $Targets) {
+        Remove-Item -LiteralPath $t.bak -Force -ErrorAction SilentlyContinue  # stale copy, equal to the DLL (checked in step 1)
+        if (Test-Path -LiteralPath $t.dst) { Copy-Item -LiteralPath $t.dst $t.bak -Force }
+    }
+    # A loaded module DLL cannot be overwritten: stop IIS while copying (started again in finally).
+    # Only services running now must be running again afterwards: an admin may have stopped one on purpose.
+    # With IIS already stopped nothing has the DLL loaded: no stop, and no start that would undo the admin's stop.
+    $wasUp = @('WAS', 'W3SVC' | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -eq 'Running' })
+    # iisreset /stop also stops FTP, logging, management and WAS-activated (net.tcp, MSMQ) services: restart exactly those that ran.
+    $iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorAction SilentlyContinue | ForEach-Object { $_; $_.DependentServices } |
+        Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
+    if ($wasUp -and ($Targets | Where-Object { Test-Path -LiteralPath $_.dst })) {
+        $iisStopped = $true  # also when /stop fails: it may have stopped some services
+        iisreset /stop | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
+    }
+    $dllsTouched = $true
+    foreach ($t in $Targets) { if (Test-Path -LiteralPath (Split-Path $t.dst)) { Copy-Item -LiteralPath $t.src $t.dst -Force } }
 
-# 5. Daily hub update so new virtual-patching rules arrive without manual work.
-$hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
-@"
+    foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype installs
+        Remove-AppCmdEntry system.webServer/modules $n
+        Remove-AppCmdEntry system.webServer/globalModules $n
+    }
+    Invoke-AppCmd set config /section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
+    Invoke-AppCmd set config /section:system.webServer/modules "/+[name='$Name']" /commit:apphost
+    # appcmd cannot set lockItem; Microsoft.Web.Administration can. Uninstall still removes it at apphost.
+    Add-Type -Path (Join-Path $WinDir 'system32\inetsrv\Microsoft.Web.Administration.dll')
+    $sm = New-Object Microsoft.Web.Administration.ServerManager
+    try {
+        $mods = $sm.GetApplicationHostConfiguration().GetSection('system.webServer/modules').GetCollection()
+        $entry = $mods | Where-Object { $_['name'] -eq $Name } | Select-Object -First 1
+        if (-not $entry) { throw "module entry $Name not found after adding it" }
+        $entry.SetMetadata('lockItem', $true)
+        $sm.CommitChanges()
+    } finally { $sm.Dispose() }
+    # Read the registration back the way IIS sees it.
+    $listed = & $AppCmd list module | Out-String
+    $globals = & $AppCmd list config /section:system.webServer/globalModules | Out-String
+    if ($listed -notmatch "`"$Name`"" -or $globals -notmatch "name=`"$Name`" image=`"[^`"]*crowdsec-iis-bouncer\.dll`"") {
+        throw "module $Name is not listed by appcmd after registering it"
+    }
+    Write-Host "Registered IIS module $Name (locked)"
+
+    # 5. Daily hub update so new virtual-patching rules arrive without manual work. Last step of the
+    #    transaction: Register-ScheduledTask is one call, so if it fails the previous task is unchanged and
+    #    only the hub script needs restoring; the whole install is rolled back.
+    $installDirExisted = Test-Path -LiteralPath $InstallDir
+    New-Item -ItemType Directory -Force $InstallDir | Out-Null
+    $hubExisted = Test-Path -LiteralPath $hubScript
+    $prevHub = $null
+    if ($hubExisted) { $prevHub = [IO.File]::ReadAllBytes($hubScript) }
+    $hubTouched = $true
+    @"
 # Restart CrowdSec only when the upgrade changed something: a restart briefly leaves sites uninspected.
 & '$Cscli' hub update
 `$before = & '$Cscli' hub list -o raw | Out-String
@@ -193,19 +425,119 @@ $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
 `$after = & '$Cscli' hub list -o raw | Out-String
 if (`$before -ne `$after) { Restart-Service crowdsec }
 "@ | Set-Content -Encoding UTF8 $hubScript
-$action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
-$trigger = New-ScheduledTaskTrigger -Daily -At 3am
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-Write-Host "Scheduled task '$TaskName' runs daily at 03:00"
+    $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
+    $trigger = New-ScheduledTaskTrigger -Daily -At 3am
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    Write-Host "Scheduled task '$TaskName' runs daily at 03:00"
+    $installed = $true
+} catch {
+    Write-Warning "Install failed, restoring what it changed: $_"
+} finally {
+    # The rollback and its report are here, not in catch: Ctrl+C (a pipeline stop) skips catch blocks, only finally runs.
+    if (-not $installed) {
+        $configRestored = $true
+        if ($backedUp) {
+            try { Invoke-AppCmd restore backup $Backup }
+            catch { $configRestored = $false; $failed += "IIS config (appcmd restore backup $Backup)"; Write-Warning "Could not restore the IIS config. $_" }
+        }
+        # With the config not restored, globalModules may name the new DLL: deleting it would fail every app pool (503).
+        if ($dllsTouched -and -not $configRestored) {
+            $failed += @($Targets | Where-Object { Test-Path -LiteralPath $_.dst } | ForEach-Object { "$($_.dst) (kept, matches the IIS registration: run uninstall.ps1, or iisreset /stop, restore the IIS config backup, copy back $($_.bak) or delete it if there is no .bak, then start the IIS services)" })
+        } elseif ($dllsTouched) {
+            if (-not $iisStopped -and $wasUp) {  # fresh install: a recycled w3wp may have loaded the new DLL
+                $iisStopped = $true
+                iisreset /stop | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE)" }
+            }
+            foreach ($t in $Targets) {
+                try {
+                    if (Test-Path -LiteralPath $t.bak) { Copy-Item -LiteralPath $t.bak $t.dst -Force }
+                    elseif (Test-Path -LiteralPath $t.dst) { Remove-Item -LiteralPath $t.dst -Force }
+                } catch { $failed += "$($t.dst) (copy back $($t.bak), or delete it if there is no .bak)"; Write-Warning "Could not restore $($t.dst). $_" }
+            }
+        }
+        if ($hubTouched) {
+            try {
+                if ($hubExisted) { [IO.File]::WriteAllBytes($hubScript, $prevHub) }
+                elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
+                # A folder this run created goes too, but only while empty (never a recursive delete).
+                if (-not $installDirExisted -and (Test-Path -LiteralPath $InstallDir -PathType Container) -and
+                    -not (Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-Item -LiteralPath $InstallDir -Force }
+            } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
+        }
+        # Config not restored: the module may still be registered and loaded. Keep what it needs, as uninstall.ps1 does
+        # while registered: without its Event Log keys it logs to the readable Application log, without its config it passes everything.
+        if (-not $configRestored) {
+            $why = 'kept, the IIS registration could not be restored: run uninstall.ps1'
+            if ($evTouched) { $failed += @($evKeys | ForEach-Object { "Event Log key $_ ($why)" }) }
+            if ($configTouched) { $failed += "$ConfigPath ($why)" }
+            if ($bouncerAdded) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer ($why)" }
+        }
+        if ($evTouched -and $configRestored) {
+            foreach ($k in $evKeys) {
+                try {
+                    if (Test-Path $k) { Remove-Item -Recurse -Force $k }
+                    if ($evSaved[$k]) {
+                        # cmd /c: reg import reports success on stderr, which 5.1 + Stop would turn into an error.
+                        cmd /c "reg import `"$($evSaved[$k])`" 2>nul" | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw "reg import $($evSaved[$k]) failed ($LASTEXITCODE)" }
+                        Remove-Item -LiteralPath $evSaved[$k] -Force
+                    }
+                } catch { $failed += "Event Log key $k (reg import $($evSaved[$k]), or delete the key if no file is named)"; Write-Warning "Could not restore $k. $_" }
+            }
+        }
+        if ($configTouched -and $configRestored) {
+            try {
+                if ($configExisted) { Write-ConfigFile $ConfigPath $prevConfig }
+                else {
+                    # Only a regular file: a folder or link a user put there during the install is not ours (and
+                    # Remove-Item on it prompts for a recursive delete, or throws).
+                    $i = Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
+                    if ($i -and ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint))) { $failed += "$ConfigPath is not a regular file (not created by this install): not deleted" }
+                    elseif ($i) { [IO.File]::Delete($ConfigPath) }
+                }
+            } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
+        }
+        if ($bouncerAdded -and $configRestored) {  # its key was only in the config, which is gone again
+            $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
+            if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
+        }
+    }
+    if ($iisStopped) {
+        # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
+        Start-Service $iisUp -ErrorAction SilentlyContinue
+        $down = @($iisUp | Where-Object { (Get-Service $_ -ErrorAction SilentlyContinue).Status -ne 'Running' })
+        if ($down) { $iisDown = "services not running: $($down -join ', ')" }
+        else { Write-Host 'IIS started again' }
+    }
+    $kept = @()
+    if ($backedUp) { $kept += "IIS config backup '$Backup' (appcmd restore backup $Backup)" }
+    $kept += @($Targets | ForEach-Object { $_.bak } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    $kept += @($evSaved.Values | Where-Object { Test-Path -LiteralPath $_ })
+    if (-not $installed) {
+        if ($iisDown) { $failed += "IIS did not start ($iisDown): start them with Start-Service" }
+        if ($failed) { Write-Warning "ROLLBACK INCOMPLETE: restore these manually:`n  $($failed -join "`n  ")" }
+        else { Write-Warning 'Install did not complete and was rolled back (see warnings above).' }
+        if ($kept) { Write-Warning "Backups kept:`n  $($kept -join "`n  ")" }
+    }
+}
+if (-not $installed) { exit 1 }
+if ($iisDown) {
+    Write-Warning "Installed, but IIS did not start ($iisDown). Start them with Start-Service. Backups kept:`n  $($kept -join "`n  ")"
+    exit 1
+}
+# Commit: everything succeeded, drop the backups.
+try { Invoke-AppCmd delete backup $Backup } catch { Write-Warning "Could not delete IIS config backup '$Backup'. $_" }
+foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 
-# 6. Is AppSec listening?
-$u = [Uri]$AppsecUrl
-$tcp = New-Object Net.Sockets.TcpClient
-try { $tcp.Connect($u.Host, $u.Port); Write-Host "AppSec reachable at $AppsecUrl" }
-catch { Write-Warning "Nothing listens on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
-finally { $tcp.Dispose() }
+# 6. Does AppSec answer, and accept the key? A rejected key (401) sends every request to appsec_failure_action.
+$code = Get-AppsecStatus $AppsecUrl $key
+if ($code -eq 0) { Write-Warning "Nothing answers on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
+elseif ($code -eq 401) {
+    Write-Warning "AppSec at $AppsecUrl rejected the api_key in $ConfigPath (401): no request is inspected. Put a valid bouncer key there ('cscli bouncers add'), then recycle the app pools."
+    exit 1
+}
+elseif ($code -ne 200) { Write-Warning "AppSec at $AppsecUrl answered $code to a test request; check the CrowdSec AppSec setup." }
+else { Write-Host "AppSec at $AppsecUrl accepts the API key" }
 
 Write-Host "Done. IIS recycles app pools on config change; new worker processes load the module."
-} finally {
-    if ($iisStopped) { iisreset /start | Out-Null; Write-Host 'IIS started again' }
-}

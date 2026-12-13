@@ -4,15 +4,33 @@
 #     (regression check for PowerShell splitting '-section:x' into two arguments).
 # Needs python on PATH as a stand-in for appcmd.exe that prints the argv it receives.
 #  3. with -Lint: PSScriptAnalyzer over scripts\ and tests\; Error findings fail, warnings are listed.
+#  4. install.ps1's log_only edit for -Enforce, its PE check of the source DLLs (python3*.dll as sample),
+#     its API key check, config parsing, the config created with its locked ACL, the retried config write,
+#     and the refusal of a different -ApiKeyFile/-AppsecUrl on a kept config.
+#  5. iisreset exit codes are checked, /stop runs only when IIS was running and only the services that ran
+#     are started again; install.ps1 commits only after its scheduled task is registered; uninstall.ps1's
+#     appcmd calls are in a try and its cleanup skips links; the folder ACL does not pass IIS_IUSRS read on
+#     to other bouncers' files and is replaced only on a folder install.ps1 created; both scripts refuse a
+#     32-bit host; uninstall.ps1 keeps the DLLs while the module is still registered.
+#  6. install.ps1 tests the key against a stand-in AppSec (401), rolls back in finally (Ctrl+C), refuses non-AMD64
+#     Windows, a differing .bak and a kept config without a usable api_key; uninstall.ps1 deletes in the config
+#     folder only when it and its parent are real admin-owned folders, and with -RemoveConfig keeps the config
+#     while the module is registered and deletes it only if it is a regular file.
+#  7. install.ps1 pipes no config text or key into a cmdlet (Module Logging), rechecks the config folder's parent
+#     after creating it, and both scripts take ProgramData from HKLM ProfileList (as the module) and Windows from
+#     the system folder, not from the environment; Get-ConfigValue folds ASCII case only.
+#  8. both scripts refuse IIS Shared Configuration before any appcmd call; install.ps1 keeps a larger Event Log MaxSize on a re-run.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $fail = 0
 
 if ($Lint) {
-    if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+    # Pinned: another installed version would report different findings.
+    if (-not (Get-Module -ListAvailable PSScriptAnalyzer | Where-Object Version -EQ '1.25.0')) {
         Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force -Repository PSGallery
     }
+    Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Force
     $findings = foreach ($d in 'scripts', 'tests') { Invoke-ScriptAnalyzer -Path (Join-Path $root $d) -Recurse }
     foreach ($f in $findings) { '{0,-11} {1}:{2} {3}: {4}' -f $f.Severity, $f.ScriptName, $f.Line, $f.RuleName, $f.Message }
     $errs = @($findings | Where-Object Severity -EQ 'Error')
@@ -36,6 +54,7 @@ else {
     $argvPy = Join-Path ([IO.Path]::GetTempPath()) 'argv-print.py'
     Set-Content -Encoding ASCII $argvPy 'import sys, json; print(json.dumps(sys.argv[1:])); sys.exit(1)'
     $Name = 'CrowdSecAppSecBouncer'
+    $Backup = 'crowdsec-iis-bouncer-0000'
     foreach ($c in $calls) {
         # Same call, with the printer script inserted as python's first argument.
         $text = $c.Extent.Text -replace '^Invoke-AppCmd', "Invoke-AppCmd '$argvPy'"
@@ -46,11 +65,407 @@ else {
         }
         $ok = $argv -and $argv.Count -eq 5 -and $argv[0] -eq 'set' -and $argv[1] -eq 'config' -and
               $argv[2] -like '/section:system.webServer/*' -and $argv[3] -like '/+`[*`]' -and $argv[4] -eq '/commit:apphost'
-        if ($ok) { "ok   argv $($argv[2]) $($argv[3])" }
+        if (-not $ok) { $ok = $argv -and $argv.Count -eq 3 -and $argv[0] -in 'add', 'restore', 'delete' -and $argv[1] -eq 'backup' -and $argv[2] -eq $Backup }
+        if ($ok) { "ok   argv $($argv -join ' ')" }
         else { $fail++; "FAIL argv for: $($c.Extent.Text)`n     got: $($argv -join ' | ')" }
     }
     Remove-Item $argvPy -ErrorAction SilentlyContinue
 }
+
+# 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
+$fns = @{}
+foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig') {
+    $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
+    if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
+}
+if ($fns['ConvertTo-LogOnlyFalse']) {
+    $ConfigPath = 'test.yaml'
+    $cases = @(
+        @("a: 1`r`nlog_only: true`r`nb: 2`r`n", "a: 1`r`nlog_only: false`r`nb: 2`r`n"),
+        @("a: 1`r`n  LOG_ONLY : yes`r`n", "a: 1`r`nlog_only: false`r`n"),
+        @("a: 1`r`n# log_only: true`r`n", "a: 1`r`n# log_only: true`r`nlog_only: false`r`n"),
+        @("a: 1`r`n`r`n", "a: 1`r`nlog_only: false`r`n"),
+        @("api_key: k`rlog_only: true`r`n", "api_key: k`rlog_only: false`r`n"))  # a lone CR ends a line in ParseConfig
+    foreach ($c in $cases) {
+        $got = ConvertTo-LogOnlyFalse $c[0]
+        if ($got -ceq $c[1]) { "ok   log_only $($c[0] -replace '\r\n', '\n')" } else { $fail++; "FAIL log_only $($c[0] -replace '\r\n', '\n') got: $($got -replace '\r\n', '\n')" }
+    }
+    $threw = $false
+    try { ConvertTo-LogOnlyFalse "log_only: true`r`nlog_only: true`r`n" | Out-Null } catch { $threw = $true }
+    if ($threw) { 'ok   log_only: two lines rejected' } else { $fail++; 'FAIL log_only: two lines accepted' }
+}
+if ($fns['Assert-PeDll']) {
+    # python's own DLL stands in for a built module: an x64 DLL on CI and dev machines.
+    $dll = Get-ChildItem (Split-Path $AppCmd) -Filter 'python3*.dll' | Select-Object -First 1
+    $expect = @(
+        @($dll.FullName, 0x8664, $true), @($dll.FullName, 0x14C, $false),
+        @($AppCmd, 0x8664, $false), @((Join-Path $root 'scripts\install.ps1'), 0x8664, $false))
+    foreach ($e in $expect) {
+        $ok = $true
+        try { Assert-PeDll $e[0] $e[1] } catch { $ok = $false }
+        if ($ok -eq $e[2]) { "ok   Assert-PeDll $(Split-Path -Leaf $e[0]) 0x$('{0:X}' -f $e[1]) -> $($e[2])" }
+        else { $fail++; "FAIL Assert-PeDll $($e[0]) 0x$('{0:X}' -f $e[1]): expected $($e[2])" }
+    }
+}
+if ($fns['Test-SharedConfig']) {
+    # IIS Shared Configuration (redirection.config enabled) puts the registration in a farm-wide file: install must refuse.
+    $rc = Join-Path ([IO.Path]::GetTempPath()) "redir-$([guid]::NewGuid()).xml"
+    $got = foreach ($x in '<configuration><configurationRedirection enabled="true" path="\\s\c" /></configuration>',
+                          '<configuration><configurationRedirection enabled="True" /></configuration>',
+                          '<configuration><configurationRedirection /></configuration>', '<configuration />', $null) {
+        if ($null -eq $x) { Remove-Item -LiteralPath $rc -Force } else { [IO.File]::WriteAllText($rc, $x) }
+        [bool](Test-SharedConfig $rc)
+    }
+    if (($got -join ',') -eq 'True,True,False,False,False') { 'ok   Test-SharedConfig detects an enabled redirection.config' } else { $fail++; "FAIL Test-SharedConfig got: $($got -join ',')" }
+}
+$maxIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item2.Extent.Text -match '-Name MaxSize' }, $true)
+$maxGet = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Extent.Text -match '^\$maxSize = ' }, $true)
+if (-not $maxIf -or -not $maxGet) { $fail++; 'FAIL install.ps1: MaxSize must be set only through an if after $maxSize = ...' }
+else {
+    # A re-run keeps an admin's larger Event Log size (HKCU stands in for the log key: no admin rights needed).
+    $logKey = "HKCU:\Software\cs-iis-bouncer-test-$([guid]::NewGuid())"
+    $got = foreach ($v in $null, 1048576, 209715200, -1) {
+        New-Item -Force $logKey | Out-Null
+        if ($null -ne $v) { New-ItemProperty -Force $logKey -Name MaxSize -PropertyType DWord -Value $v | Out-Null }
+        . ([scriptblock]::Create($maxGet.Extent.Text)); . ([scriptblock]::Create($maxIf.Extent.Text))
+        (Get-ItemProperty $logKey).MaxSize
+        Remove-Item -LiteralPath $logKey -Force
+    }
+    # 0xFFFFFFFF reads as UInt32 or Int32 depending on the host.
+    if (($got -join ',') -match '^20971520,20971520,209715200,(-1|4294967295)$') { 'ok   install.ps1 sets the Event Log MaxSize to 20 MB only when missing or smaller' }
+    else { $fail++; "FAIL install.ps1 MaxSize after re-run: $($got -join ',')" }
+}
+if ($fns['Assert-ApiKey']) {
+    foreach ($e in @(@('abcDEF09+/=_-', $true), @('', $false), @('a b', $false), @("a`nb", $false), @('a#b', $false), @("ab`n", $false),
+                       @("abc$([char]0x212A)", $false), @("abc$([char]0x130)", $false))) {  # non-ASCII letters that fold to k / i
+        $ok = $true
+        try { Assert-ApiKey $e[0] 'test' } catch { $ok = $false }
+        if ($ok -eq $e[1]) { "ok   Assert-ApiKey '$($e[0] -replace '\n', '\n')' -> $($e[1])" } else { $fail++; "FAIL Assert-ApiKey '$($e[0] -replace '\n', '\n')': expected $($e[1])" }
+    }
+}
+if ($fns['Get-ConfigValue']) {
+    # As logic.cpp's ParseConfig: comments, both quote styles, bad quoting skipped, lone CR ends a line.
+    $t = "a: 1`r`n  API_KEY : k1 # c`r`n# api_key: no`r`napi_key: 'k''2'  # c`rapi_key: `"k\`"3`"`napi_key: 'bad`napi_key: a#b"
+    $got = @(Get-ConfigValue $t 'api_key')
+    if (($got -join '|') -ceq "k1|k'2|k`"3|a#b") { 'ok   Get-ConfigValue parses as the module' } else { $fail++; "FAIL Get-ConfigValue got: $($got -join '|')" }
+    # A kept config whose last api_key is blank (the module then passes everything) must be refused.
+    $got = @(Get-ConfigValue "api_key: k1`r`napi_key:`r`n" 'api_key')
+    $ok = $true
+    try { Assert-ApiKey $got[-1] 'test' } catch { $ok = $false }
+    if ($got.Count -eq 2 -and -not $ok) { 'ok   a trailing blank api_key line fails Assert-ApiKey' } else { $fail++; "FAIL trailing blank api_key accepted: $($got -join '|')" }
+    # ParseConfig folds A-Z only: a key spelled with U+212A (Kelvin) or U+017F (long s) is unknown to the module.
+    $got = @(Get-ConfigValue "api_$([char]0x212A)ey: k1" 'api_key') + @(Get-ConfigValue "app$([char]0x17F)ec_url: http://x/" 'appsec_url') + @(Get-ConfigValue 'Api_Key: k2' 'api_key')
+    if (($got -join '|') -ceq 'k2') { 'ok   Get-ConfigValue folds ASCII case only' } else { $fail++; "FAIL Get-ConfigValue non-ASCII key names: $($got -join '|')" }
+    # ParseConfig strips one BOM: install.ps1 must strip exactly one too (an ordinal check, also on PS 5.1) and refuse a second.
+    $bomAst = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.StatementAst] -and $x.Extent.Text -match '^(\$prevText = \[Text\.Encoding\]|if \(\$prev(Text|Config)\.Length)' }, $true))
+    # Line 1 is a comment the BOM bytes garble; api_key on line 2 is still found by the module, so without the guards each case gives 'k1'.
+    # A UTF-16 BOM over ASCII lines: a BOM-sniffing rewrite would turn the file into garbage.
+    $bomCases = @(
+        @{ Name = 'no-BOM'; Bom = @(); Want = 'k1' },
+        @{ Name = 'single-BOM'; Bom = @(0xEF, 0xBB, 0xBF); Want = 'k1' },
+        @{ Name = 'double-BOM'; Bom = @(0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF); Want = 'refused' },
+        @{ Name = 'UTF-16LE-BOM'; Bom = @(0xFF, 0xFE); Want = 'refused' },
+        @{ Name = 'UTF-16BE-BOM'; Bom = @(0xFE, 0xFF); Want = 'refused' }
+    )
+    foreach ($c in $bomCases) {
+        $prevConfig = [byte[]]($c.Bom + [Text.Encoding]::ASCII.GetBytes("# comment`r`napi_key: k1`r`n"))
+        $got = try { foreach ($b in $bomAst) { . ([scriptblock]::Create($b.Extent.Text)) }; @(Get-ConfigValue $prevText 'api_key') -join '|' } catch { 'refused' }
+        # The -Enforce rewrite starts from $prevText: it must keep the key the module reads.
+        if ($got -ceq 'k1' -and (@(Get-ConfigValue (ConvertTo-LogOnlyFalse $prevText) 'api_key') -join '|') -cne 'k1') { $got = 'rewrite lost api_key' }
+        if ($bomAst.Count -eq 4 -and $got -ceq $c.Want) { "ok   a $($c.Name) kept config gives '$($c.Want)'" } else { $fail++; "FAIL $($c.Name) config: got '$got' (want '$($c.Want)', $($bomAst.Count) statements)" }
+    }
+}
+if ($fns['Get-AppsecStatus']) {
+    # A stand-in AppSec that answers 401 (key rejected) and hands back the request it got.
+    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+    $l.Start()
+    $port = $l.LocalEndpoint.Port
+    $ps = [powershell]::Create().AddScript({
+        param($l)
+        $c = $l.AcceptTcpClient(); $s = $c.GetStream(); $buf = New-Object byte[] 8192; $req = ''
+        while ($req -notmatch "`r`n`r`n") { $n = $s.Read($buf, 0, $buf.Length); if ($n -le 0) { break }; $req += [Text.Encoding]::ASCII.GetString($buf, 0, $n) }
+        $r = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 401 Unauthorized`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+        $s.Write($r, 0, $r.Length); $c.Close(); $req
+    }).AddArgument($l)
+    $job = $ps.BeginInvoke()
+    $code = Get-AppsecStatus "http://127.0.0.1:$port/" 'k3y'
+    $req = $ps.EndInvoke($job) | Out-String
+    $ps.Dispose(); $l.Stop()
+    if ($code -eq 401 -and $req -match '(?m)^X-Crowdsec-Appsec-Api-Key: k3y\r?$' -and $req -match '(?m)^X-Crowdsec-Appsec-Ip: ') { 'ok   Get-AppsecStatus sends the key and reports 401' }
+    else { $fail++; "FAIL Get-AppsecStatus got $code for: $req" }
+    $code = Get-AppsecStatus "http://127.0.0.1:$port/" 'k3y'  # listener stopped: nothing answers
+    if ($code -eq 0) { 'ok   Get-AppsecStatus reports 0 when nothing answers' } else { $fail++; "FAIL Get-AppsecStatus on a closed port: $code" }
+}
+if ($fns['New-LockedFile']) {
+    $tmp = [IO.Path]::GetTempFileName()
+    $threw = $false
+    try { New-LockedFile $tmp ([byte[]](65, 66)) } catch { $threw = $true }
+    if ($threw -and (Get-Item $tmp).Length -eq 0) { 'ok   New-LockedFile refuses an existing file' } else { $fail++; 'FAIL New-LockedFile wrote into an existing file' }
+    Remove-Item $tmp
+    # Setting the Administrators owner needs an elevated token (CI runners are).
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        New-LockedFile $tmp ([byte[]](65, 66))
+        $a = Get-Acl -LiteralPath $tmp
+        $ids = @($a.Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object)
+        if ([IO.File]::ReadAllText($tmp) -ceq 'AB' -and $a.AreAccessRulesProtected -and ($ids -join ',') -eq 'S-1-5-18,S-1-5-32-544,S-1-5-32-568' -and
+            $a.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') { 'ok   New-LockedFile creates the file with the locked ACL' }
+        else { $fail++; "FAIL New-LockedFile ACL: owner $($a.Owner), rules $($ids -join ',')" }
+        Remove-Item $tmp
+    } else { 'skip New-LockedFile ACL check (not elevated)' }
+}
+if ($fns['Write-ConfigFile']) {
+    # A reader like w3wp (sharing read only) for 0.7 s: the write is retried until it is gone.
+    $tmp = [IO.Path]::GetTempFileName()
+    $ps = [powershell]::Create().AddScript({ param($p) $h = [IO.File]::Open($p, 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 700; $h.Dispose() }).AddArgument($tmp)
+    $job = $ps.BeginInvoke()
+    Start-Sleep -Milliseconds 200
+    Write-ConfigFile $tmp ([byte[]](65, 66))
+    $ps.EndInvoke($job) | Out-Null
+    $ps.Dispose()
+    if ([IO.File]::ReadAllText($tmp) -ceq 'AB') { 'ok   Write-ConfigFile retries a sharing violation' } else { $fail++; 'FAIL Write-ConfigFile did not write' }
+    Remove-Item $tmp
+    $threw = $false
+    try { Write-ConfigFile (Join-Path $root 'no-such-dir\x') ([byte[]](65)) } catch { $threw = $true }
+    if ($threw) { 'ok   Write-ConfigFile rethrows other errors' } else { $fail++; 'FAIL Write-ConfigFile swallowed an error' }
+}
+$iText = Get-Content -Raw (Join-Path $root 'scripts\install.ps1')
+if ($iText -match '\[IO\.File\]::WriteAll\w+\(\$ConfigPath' -or $iText -match 'New-Item[^\r\n]*\$ConfigPath\b') { $fail++; 'FAIL install.ps1 must create the config with New-LockedFile and write it with Write-ConfigFile' }
+else { 'ok   install.ps1 creates the config only with New-LockedFile' }
+# Module Logging (event 4103) records what a cmdlet pipeline receives: none may carry config text or the key.
+$leaks = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.PipelineAst] -and $n.PipelineElements.Count -gt 1 -and
+    $n.PipelineElements[0].Extent.Text -match '\$ConfigPath\)|\$(key|fileKey|cfgKey|prevText|prevConfig|text)\b' }, $true) | ForEach-Object { $_.Extent.Text })
+if (-not $leaks) { 'ok   install.ps1 pipes no config text or key into a cmdlet' } else { $fail++; "FAIL install.ps1 pipes config text or the key (Module Logging records it): $($leaks -join ' ;; ')" }
+# The parent of the bouncers folder may have been created by a user after the first owner check: checked again after New-Item.
+$ni = $iText.IndexOf('New-Item -ItemType Directory -Force $ConfigDir')
+$po = $iText.LastIndexOf("Assert-TrustedOwner (Split-Path `$ConfigDir) 'folder'")
+if ($ni -ge 0 -and $po -gt $ni -and $iText.LastIndexOf('Assert-NoLink (Split-Path $ConfigDir)') -gt $ni) { 'ok   install.ps1 checks the config folder''s parent again after creating it' }
+else { $fail++; 'FAIL install.ps1 must check the owner and links of the config folder''s parent after New-Item' }
+# Both scripts find ProgramData and Windows as the module and IIS do, not from a changeable environment.
+$savedPd = $env:ProgramData
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $defs = @($sAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$WinDir', '$ProgramData' })
+    $env:ProgramData = 'Z:\elsewhere'
+    $WinDir = $ProgramData = $null
+    try { foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) } } finally { $env:ProgramData = $savedPd }
+    $sText = $sAst.Extent.Text
+    if ($defs.Count -eq 2 -and $ProgramData -match '^[A-Za-z]:\\' -and $ProgramData -ne 'Z:\elsewhere' -and $WinDir -eq (Split-Path ([Environment]::SystemDirectory)) -and
+        $sText -notmatch '\$env:ProgramData' -and $sText -notmatch 'Join-Path \$env:windir' -and $sText -match "\`$ConfigDir  = Join-Path \`$ProgramData ") { "ok   $s takes ProgramData ($ProgramData) from HKLM, not the environment" }
+    else { $fail++; "FAIL $s must build its paths from HKLM ProfileList ProgramData and the system Windows folder (got '$ProgramData', '$WinDir', $($defs.Count) defs)" }
+    # `Join-Path $WinDir"x"` parses as one argument, so Join-Path prompts for ChildPath: every call needs Path and ChildPath.
+    $badJoins = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Join-Path' }, $true) |
+        Where-Object { @($_.CommandElements | Select-Object -Skip 1 | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }).Count -ne 2 } |
+        ForEach-Object { $_.Extent.Text })
+    if (-not $badJoins) { "ok   $s passes Path and ChildPath to every Join-Path" } else { $fail++; "FAIL $s has Join-Path calls without exactly 2 arguments: $($badJoins -join ' ;; ')" }
+}
+Remove-Variable WinDir, ProgramData -ErrorAction SilentlyContinue
+if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
+else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
+
+# 5. Order checks: every iisreset is followed by a $LASTEXITCODE check, and install.ps1 deletes its backups
+#    (the commit) only after the scheduled task is registered, outside the transaction's try block.
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $resets = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'iisreset' }, $true))
+    if (-not $resets) { $fail++; "FAIL iisreset: no calls found in $s" }
+    foreach ($r in $resets) {
+        $stmt = $r.Parent  # the pipeline 'iisreset ... | Out-Null'
+        $list = @($stmt.Parent.Statements)
+        $next = $list[[array]::IndexOf($list, $stmt) + 1]
+        if ($next -and $next.Extent.Text -match 'LASTEXITCODE') { "ok   $s checks $($r.Extent.Text)" }
+        else { $fail++; "FAIL $s does not check `$LASTEXITCODE right after $($r.Extent.Text)" }
+        # IIS that was stopped stays stopped: /stop only when a service ran ($wasUp as a plain -and operand,
+        # not negated or inside another test), and no /start, which also starts services an admin stopped.
+        if ($r.Extent.Text -notmatch '/stop') { $fail++; "FAIL $s runs $($r.Extent.Text); start only the recorded services"; continue }
+        $guarded = $false
+        for ($p = $r.Parent; $p; $p = $p.Parent) {
+            if ($p -is [System.Management.Automation.Language.IfStatementAst] -and
+                $p.Clauses[0].Item1.Extent.Text -match '(^|-and\s+)\$wasUp\s*(-and\b|$)') { $guarded = $true }
+        }
+        if ($guarded) { "ok   $s runs $($r.Extent.Text) only if `$wasUp" } else { $fail++; "FAIL $s runs $($r.Extent.Text) without checking `$wasUp" }
+    }
+    # WOW64: a 32-bit host must stop before any path is checked (it sees the redirected System32).
+    $sText = $sAst.Extent.Text
+    $g = $sText.IndexOf('-not [Environment]::Is64BitProcess')
+    if ($g -ge 0 -and $g -lt $sText.IndexOf('Test-Path')) { "ok   $s refuses a 32-bit host first" } else { $fail++; "FAIL $s must refuse a 32-bit host before any Test-Path" }
+    $starts = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Start-Service' }, $true))
+    if ($starts.Count -eq 1 -and $starts[0].Extent.Text -match '^Start-Service \$iisUp\b') { "ok   $s starts only the services that ran" }
+    else { $fail++; "FAIL $s must restart IIS with one 'Start-Service `$iisUp'" }
+}
+# uninstall.ps1 deletes leftovers in a folder users may write to: no links, exact names, no recursion there.
+$uText = Get-Content -Raw (Join-Path $root 'scripts\uninstall.ps1')
+$gci = @([regex]::Matches($uText, '(?m)Get-ChildItem[^\r\n]*') | ForEach-Object { $_.Value })
+if ($gci.Count -ge 2 -and -not @($gci | Where-Object { $_ -notmatch '-Attributes !ReparsePoint' })) { 'ok   uninstall.ps1 lists no reparse points' }
+else { $fail++; "FAIL uninstall.ps1: every Get-ChildItem needs -Attributes !ReparsePoint: $gci" }
+if ($uText -match "-Filter 'eventlog-backup" -or $uText -notmatch '\[IO\.File\]::Delete\(\$f\)') { $fail++; 'FAIL uninstall.ps1: Event Log exports must be matched by exact name and removed with File.Delete' }
+else { 'ok   uninstall.ps1 removes Event Log exports with File.Delete' }
+# uninstall.ps1 keeps the DLLs (and IIS running) while the module is still registered: a missing image fails every pool.
+$stopIf = $uText -match '(?m)^if \(\$wasUp[^\r\n]*\$delDlls[^\r\n]*\) \{' -and $uText -notmatch '(?m)^if \(\$wasUp[^\r\n]*\$dlls\b'
+if ($stopIf -and $uText -match '\$delDlls = @\(if \(-not \$registered\) \{ \$dlls \}\)' -and $uText -match '\$paths = @\(\$InstallDir\) \+ \$delDlls ') {
+    'ok   uninstall.ps1 keeps the DLLs while the module is registered'
+} else { $fail++; 'FAIL uninstall.ps1 must delete DLLs and stop IIS only via $delDlls (empty when $registered)' }
+# install.ps1 replaces the bouncers folder's ACL only when it created the folder (siblings keep their access).
+$lockDir = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Set-LockedAcl \$ConfigDir -Directory$' }, $true)
+$cond = $false
+for ($p = $lockDir.Parent; $lockDir -and $p; $p = $p.Parent) {
+    if ($p -is [System.Management.Automation.Language.IfStatementAst] -and $p.Clauses[0].Item1.Extent.Text -match '^-not \$dirExisted$') { $cond = $true }
+}
+if ($cond) { 'ok   install.ps1 locks the bouncers folder only if it created it' }
+else { $fail++; 'FAIL install.ps1: Set-LockedAcl $ConfigDir -Directory must run only if -not $dirExisted' }
+# uninstall.ps1's appcmd removals fail when the entry is absent; 5.1 + Stop throws on their stderr outside a try.
+$uAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\uninstall.ps1'), [ref]$null, [ref]$null)
+$uCalls = @($uAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$AppCmd' }, $true))
+if (-not $uCalls) { $fail++; 'FAIL uninstall.ps1: no appcmd calls found' }
+foreach ($c in $uCalls) {
+    $inTry = $false
+    for ($p = $c.Parent; $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.TryStatementAst]) { $inTry = $true } }
+    if ($inTry) { "ok   uninstall.ps1 guards $($c.Extent.Text)" } else { $fail++; "FAIL uninstall.ps1: $($c.Extent.Text) is not in a try" }
+}
+# Under IIS Shared Configuration appcmd edits the farm-wide file: both scripts refuse it before any appcmd call.
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $fn = $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-SharedConfig' }, $true)
+    $guard = $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match '^Test-SharedConfig ' -and $n.Clauses[0].Item2.Extent.Text -match '^\{\s*(#[^\n]*\n\s*)*throw ' }, $true)
+    $first = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^(& \$AppCmd|Invoke-AppCmd|Remove-AppCmdEntry)\b' }, $true) | ForEach-Object { $_.Extent.StartOffset } | Sort-Object)[0]
+    if ($fn -and $fns['Test-SharedConfig'] -and $fn.Extent.Text -ceq $fns['Test-SharedConfig'].Extent.Text -and $guard -and $guard.Parent -eq $sAst.EndBlock -and $null -ne $first -and $guard.Extent.EndOffset -lt $first) {
+        "ok   $s refuses Shared Configuration before any appcmd call"
+    } else { $fail++; "FAIL $s must define install.ps1's Test-SharedConfig and throw on it at top level before any appcmd call" }
+}
+# Set-LockedAcl on the shared bouncers folder must not pass IIS_IUSRS read down to other bouncers' files.
+$lockFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-LockedAcl' }, $true)
+if (-not $lockFn) { $fail++; 'FAIL Set-LockedAcl not found in install.ps1' }
+else {
+    . ([scriptblock]::Create($lockFn.Extent.Text))
+    function Set-Acl { param($LiteralPath, $AclObject) $script:lockedAcl = $AclObject }  # stub: no admin rights needed
+    foreach ($dir in $true, $false) {
+        $script:lockedAcl = $null
+        Set-LockedAcl 'x' -Directory:$dir
+        $rules = @($script:lockedAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+        $iis = @($rules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-568' })
+        $ok = $rules.Count -eq 3 -and $iis.Count -eq 1 -and $iis[0].InheritanceFlags -eq 'None' -and $script:lockedAcl.AreAccessRulesProtected
+        if ($ok) { "ok   Set-LockedAcl -Directory:$dir gives IIS_IUSRS no inheritable access" }
+        else { $fail++; "FAIL Set-LockedAcl -Directory:${dir}: $($rules | ForEach-Object { "$($_.IdentityReference) $($_.InheritanceFlags)" })" }
+    }
+    Remove-Item function:Set-Acl
+}
+$reg = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Register-ScheduledTask' }, $true)
+$del = @($calls | Where-Object { $_.Extent.Text -match '^Invoke-AppCmd delete backup' })
+$inTry = $false
+if ($del -and $reg) {  # inside the try that also holds the task registration = the transaction
+    for ($p = $del[0].Parent; $p; $p = $p.Parent) {
+        if ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.Extent.StartOffset -lt $reg.Extent.StartOffset -and $p.Extent.EndOffset -gt $reg.Extent.EndOffset) { $inTry = $true }
+    }
+}
+if ($reg -and $del.Count -eq 1 -and $reg.Extent.StartOffset -lt $del[0].Extent.StartOffset -and -not $inTry) { 'ok   install.ps1 commits after the scheduled task' }
+else { $fail++; 'FAIL install.ps1: delete backup must come after Register-ScheduledTask, outside the transaction' }
+# Ctrl+C skips catch blocks: the rollback (appcmd restore backup) must be in the transaction's finally.
+$tx = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $reg -and
+    $n.Body.Extent.StartOffset -lt $reg.Extent.StartOffset -and $n.Body.Extent.EndOffset -gt $reg.Extent.EndOffset }, $true)
+$restore = @($calls | Where-Object { $_.Extent.Text -match '^Invoke-AppCmd restore backup' })
+if ($tx -and $tx.Finally -and $restore.Count -eq 1 -and $tx.Finally.Extent.StartOffset -lt $restore[0].Extent.StartOffset -and
+    $tx.Finally.Extent.EndOffset -gt $restore[0].Extent.EndOffset) { 'ok   install.ps1 rolls back in finally (also on Ctrl+C)' }
+else { $fail++; 'FAIL install.ps1: the rollback must be in the transaction''s finally block' }
+# ARM64 runs x64 PowerShell emulated: the native CPU (registry) must be AMD64, checked before any file is touched.
+$a = $iText.IndexOf('.PROCESSOR_ARCHITECTURE')
+if ($a -ge 0 -and $a -lt $iText.IndexOf('Assert-PeDll $t.src') -and $iText -match "\`$osArch -ne 'AMD64'\) \{ throw") { 'ok   install.ps1 refuses non-x64 Windows' }
+else { $fail++; 'FAIL install.ps1 must refuse a native CPU other than AMD64 before installing' }
+# A .bak that differs from the DLL (an incomplete rollback's restore source, or an uncleaned committed install) is refused before the transaction deletes it.
+$h = $iText.IndexOf('Get-FileHash -LiteralPath $t.bak')
+if ($h -ge 0 -and $h -lt $iText.IndexOf('Remove-Item -LiteralPath $t.bak')) { 'ok   install.ps1 keeps a .bak that differs from the DLL' }
+else { $fail++; 'FAIL install.ps1 must refuse a differing .bak before deleting it' }
+# A kept config's last api_key is checked like a new one.
+if ($iText -match 'Assert-ApiKey \$cfgKey\[-1\]' -and $iText -match 'if \(-not \$cfgKey\) \{ throw') { 'ok   install.ps1 checks a kept config''s api_key' }
+else { $fail++; 'FAIL install.ps1 must check the kept config''s last api_key' }
+# -Enforce rewrites the text ParseConfig sees (not a BOM-sniffing ReadAllText), and the written file must still hold the key.
+if ($iText -match 'ConvertTo-LogOnlyFalse \$prevText\)' -and $iText -notmatch 'ReadAll(Text|Lines)\(\$ConfigPath\)' -and
+    $iText -match '\$afterKey = @\(Get-ConfigValue \$after ''api_key''\)' -and $iText -match 'if \(-not \$afterKey -or \$afterKey\[-1\] -cne \$key\) \{ throw') { 'ok   install.ps1 -Enforce keeps the api_key the module reads' }
+else { $fail++; 'FAIL install.ps1 -Enforce must rewrite $prevText and re-check api_key in the written file' }
+# The rollback deletes a new config only once this run created it, and never a folder or link a user put there.
+$nl = $iText.IndexOf('New-LockedFile $ConfigPath')
+$ct = $iText.IndexOf('$configTouched = $true')
+if ($nl -ge 0 -and $ct -gt $nl -and $iText -notmatch 'Remove-Item -LiteralPath \$ConfigPath' -and $iText -match '\[IO\.File\]::Delete\(\$ConfigPath\)') { 'ok   install.ps1 rollback deletes only a config file it created' }
+else { $fail++; 'FAIL install.ps1: set $configTouched after New-LockedFile, delete the config with [IO.File]::Delete only' }
+# uninstall.ps1 deletes in the config folder only when it and its parent are real admin-owned folders.
+$tf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TrustedFolder' }, $true)
+$tr = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
+if (-not $tf -or -not $tr) { $fail++; 'FAIL uninstall.ps1: Test-TrustedFolder or $trusted not found' }
+else {
+    . ([scriptblock]::Create($tr.Extent.Text + "`n" + $tf.Extent.Text))
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "tf-$([guid]::NewGuid())"
+    $j = "$tmp-j"
+    New-Item -ItemType Directory $tmp | Out-Null
+    cmd /c "mklink /J `"$j`" `"$env:windir`"" | Out-Null
+    $got = @((Test-TrustedFolder $env:windir), (Test-TrustedFolder $j), (Test-TrustedFolder (Join-Path $tmp 'none')), (Test-TrustedFolder $PSCommandPath))
+    if ((Test-Path -LiteralPath $j) -and ($got -join ',') -eq 'True,False,False,False') { 'ok   uninstall.ps1 Test-TrustedFolder refuses links, files and missing folders' }
+    else { $fail++; "FAIL uninstall.ps1 Test-TrustedFolder (windir, junction, missing, file): $($got -join ',')" }
+    cmd /c "rmdir `"$j`"" | Out-Null
+    Remove-Item -LiteralPath $tmp
+}
+if ($uText -match '\$regs = @\(if \(\$cfgDirOk\) \{ Get-ChildItem' -and $uText -match '(?m)^    if \(\$cfgDirOk\) \{[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,2}[^\r\n]*Get-Item -LiteralPath \$ConfigPath') {
+    'ok   uninstall.ps1 deletes in the config folder only after Test-TrustedFolder'
+} else { $fail++; 'FAIL uninstall.ps1 must guard the .reg and config deletes with $cfgDirOk' }
+# -RemoveConfig keeps the config while the module is registered (a user could plant one), and deletes only a regular file
+# (Remove-Item on a user-made folder there ends a non-interactive run before the bouncer delete).
+$rc = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$RemoveConfig -and $registered' }, $true)
+if (-not $rc) { $fail++; 'FAIL uninstall.ps1: the -RemoveConfig block must start with if ($RemoveConfig -and $registered)' }
+else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "rc-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $tmp | Out-Null
+    $got = foreach ($case in 'registered', 'dir', 'file') {
+        $ConfigPath = Join-Path $tmp "$case.yaml"; $Cscli = Join-Path $tmp 'none.exe'; $RemoveConfig = $true; $cfgDirOk = $true
+        $registered = $case -eq 'registered'; $left = @()
+        if ($case -eq 'dir') { New-Item -ItemType Directory $ConfigPath | Out-Null; Set-Content (Join-Path $ConfigPath 'x') 'x' }
+        else { Set-Content $ConfigPath 'api_key: x' }
+        try { $l = & { $ErrorActionPreference = 'Stop'; . ([scriptblock]::Create($rc.Extent.Text)) 6>$null; $left }; $r = 'ran' } catch { $l = @(); $r = "threw: $_" }
+        $why = if ($l -match 'still registered') { 'kept' } elseif ($l -match 'not a regular file') { 'notfile' } else { 'none' }
+        "$case=$r,$(Test-Path -LiteralPath $ConfigPath),$why"
+    }
+    if (($got -join ';') -eq 'registered=ran,True,kept;dir=ran,True,notfile;file=ran,False,none') { 'ok   uninstall.ps1 -RemoveConfig keeps a registered module''s config and deletes only a regular file' }
+    else { $fail++; "FAIL uninstall.ps1 -RemoveConfig (case=ran/threw,config still there): $($got -join ';')" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+}
+# While the module is registered uninstall.ps1 keeps the task and Event Log keys (else its events go to the readable
+# Application log) and the restore sources an incomplete install rollback names (.bak DLLs, config backups, key exports).
+$evIf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$registered' -and
+    $n.ElseClause -and $n.ElseClause.Extent.Text -match 'Unregister-ScheduledTask' -and $n.ElseClause.Extent.Text -match 'Services\\EventLog' }, $true)
+if ($evIf -and ([regex]::Matches($uText, 'Unregister-ScheduledTask|Services\\EventLog')).Count -eq 2) { 'ok   uninstall.ps1 keeps the task and Event Log keys while the module is registered' }
+else { $fail++; 'FAIL uninstall.ps1: remove the scheduled task and Event Log keys only in the else of if ($registered)' }
+$keepIf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$registered' -and
+    $n.Clauses[0].Item2.Extent.Text -match '\$paths = @\(\); \$regs = @\(\)' }, $true)
+if (-not $keepIf -or $keepIf.Extent.StartOffset -lt $uText.IndexOf('$paths = @($InstallDir)') -or $keepIf.Extent.StartOffset -gt $uText.IndexOf('foreach ($p in $paths)')) {
+    $fail++; 'FAIL uninstall.ps1: clear $paths and $regs when $registered, between building them and the deletes'
+} else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "kp-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $tmp | Out-Null
+    Set-Content (Join-Path $tmp 'a.dll.bak') 'x'; Set-Content (Join-Path $tmp 'e.reg') 'x'
+    $got = foreach ($r in $true, $false) {
+        $registered = $r; $left = @(); $paths = @((Join-Path $tmp 'a.dll.bak'), (Join-Path $tmp 'gone')); $regs = @(Join-Path $tmp 'e.reg')
+        . ([scriptblock]::Create($keepIf.Extent.Text))
+        "$r=$($paths.Count),$($regs.Count),$(@($left | Where-Object { $_ -match 'kept: the module is still registered' }).Count)"
+    }
+    if (($got -join ';') -eq 'True=0,0,2;False=2,1,0') { 'ok   uninstall.ps1 keeps .bak DLLs, config backups and key exports while the module is registered' }
+    else { $fail++; "FAIL uninstall.ps1 keep-while-registered (registered=paths,regs,kept): $($got -join ';')" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+}
+# install.ps1's rollback leaves the new DLLs in place when the IIS config could not be restored: the registration still names them.
+$dllIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses.Count -eq 2 -and
+    $n.Clauses[0].Item1.Extent.Text -eq '$dllsTouched -and -not $configRestored' -and $n.Clauses[1].Item1.Extent.Text -eq '$dllsTouched' }, $true)
+$rmDst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Remove-Item -LiteralPath \$t\.dst' }, $true)
+$cpBak = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Copy-Item -LiteralPath \$t\.bak' }, $true)
+$inElse = { param($c) $c -and $dllIf -and $c.Extent.StartOffset -gt $dllIf.Clauses[1].Item2.Extent.StartOffset -and $c.Extent.EndOffset -lt $dllIf.Clauses[1].Item2.Extent.EndOffset }
+if ((& $inElse $rmDst) -and (& $inElse $cpBak) -and $iText -match 'catch \{ \$configRestored = \$false' -and $restore.Count -eq 1 -and $restore[0].Extent.StartOffset -lt $dllIf.Extent.StartOffset) {
+    'ok   install.ps1 rollback keeps the new DLLs when the IIS config restore failed'
+} else { $fail++; 'FAIL install.ps1: the rollback may replace or delete the DLLs only when the IIS config was restored ($configRestored)' }
+# Same for the Event Log keys, config and bouncer: a still-registered module needs them.
+$evKeepIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '-not $configRestored' }, $true)
+$undo = foreach ($v in 'evTouched', 'configTouched', 'bouncerAdded') {
+    @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Extent.StartOffset -gt $evKeepIf.Extent.EndOffset -and
+        $n.Clauses[0].Item1.Extent.Text -match "^\`$$v\b" }, $true) | ForEach-Object { $_.Clauses[0].Item1.Extent.Text })
+}
+if ($dllIf -and $evKeepIf -and $evKeepIf.Extent.StartOffset -gt $dllIf.Extent.StartOffset -and $evKeepIf.Extent.Text -match '\$why' -and
+    ($undo -join ';') -eq '$evTouched -and $configRestored;$configTouched -and $configRestored;$bouncerAdded -and $configRestored') {
+    'ok   install.ps1 rollback keeps Event Log keys, config and bouncer when the IIS config restore failed'
+} else { $fail++; "FAIL install.ps1: undo Event Log keys, config and bouncer only when `$configRestored (got: $($undo -join ';'))" }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

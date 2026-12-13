@@ -6,12 +6,13 @@ A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It give
 classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
 virtual-patching rules.
 
-**Status: v0.1 prototype.** Read [Limits](#limits) before you rely on it.
+**Status: v0.2.0.** Security-reviewed and live-tested on Windows Server 2022 (see [Tested](#tested)). Read [Limits](#limits) before you rely on it.
 
 ## What it does
 
 A native IIS module (C++, no .NET dependency) hooks `RQ_BEGIN_REQUEST` at priority `FIRST`,
-so it runs before URL Rewrite, authentication and ASP.NET. For each request it calls the
+so it runs before URL Rewrite site and application rules, authentication and ASP.NET (URL
+Rewrite global rules run earlier; see Limits). For each request it calls the
 local CrowdSec AppSec engine
 ([protocol](https://docs.crowdsec.net/docs/appsec/protocol)) with the client IP, raw URI,
 host, verb, user agent, HTTP version, the client's headers and (up to `max_body_bytes`) the
@@ -33,7 +34,7 @@ means an attack flood cannot wrap the shared Application log. Read it with
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
 | 1002 | AppSec failure or a bouncer failure (no memory, internal error), logged at most once a minute; or body inspection skipped because too many body reads were in progress |
-| 1003 | config problem (module disabled, all requests pass) |
+| 1003 | config problem (module disabled or init failed, with the Windows error code) |
 | 1004 | module started, with the active settings |
 
 Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
@@ -52,6 +53,38 @@ a valid `%XX` escape is sent as `%25` (AppSec rejects such a URI otherwise), and
 headers is 7-bit ASCII: bytes 0x80-0xFF in the URI, host, user agent and forwarded header values
 are sent as `%XX`. If WinHTTP still refuses to send a request's headers, the request is treated as
 a detection (event 1000/1001), not a failure.
+
+Bodies: for `Content-Type: application/x-www-form-urlencoded...` AppSec gets a copy of the body
+with `%uXXXX` and stray `%` translated the same way (`#` is left alone), because ASP.NET's
+`Request.Form` decodes `%uXXXX` too; the application still gets the original bytes. A stray `%`
+becomes `%25`, so that copy can be up to 3x the inspected body: AppSec's own request body limit
+must allow 3x `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
+A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`
+names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (or the aliases
+`utf8`, `ascii`, `latin1`, `cp1252`; any other label, such as `ibm037`, `utf-16`, `utf-7`, `UTF_8`), names `charset` more than once, or holds a byte outside printable
+ASCII, is treated as a detection without asking AppSec. So is any request, body or not, whose
+`x-up-devcap-post-charset` header names a charset outside that list or is sent twice (ASP.NET
+prefers that header for `UP...` user agents). ASP.NET would decode the body and the query string
+with that charset, which AppSec cannot read. So is a request whose inspected body starts with a
+UTF-16 or UTF-32 byte-order mark, with a `<` next to a NUL in its first 4 bytes (XML's UTF-16/UCS-4
+auto-detect; no declaration needed), or with an XML declaration whose `encoding=` is outside that
+list (or with no `?>` in its first 512 bytes, for example a body cut short by `max_body_bytes` or the
+body deadline): .NET's `StreamReader` and `XmlReader` decode such a body even with no charset in
+`Content-Type`. So a valid XML body declared as `Shift_JIS`, `ISO-8859-15` or any other label is
+blocked (unless `log_only`). A UTF-8
+byte-order mark is fine. The event says `charset AppSec cannot read`.
+A request with a body and a `Content-Encoding` other than `identity` (`gzip`, `br`, `deflate`...)
+is a detection too: AppSec would see only compressed bytes, while ASP.NET Core's request
+decompression (`UseRequestDecompression`) hands the application the inflated body. The event says
+`Content-Encoding AppSec cannot read`. This applies to every site, whatever the app: once
+`log_only` is off, every compressed request body is blocked, including clients that gzip uploads
+on purpose (OTLP and telemetry exporters, some SDKs, bulk-indexing clients). Run with `log_only`
+first to see who sends them, and remove the module from sites that must accept them.
+A request carrying any `X-Crowdsec-Appsec-*` header is a detection too: the module sets those
+headers itself for AppSec, so a client's copy is never sent to AppSec but would still reach the
+application. AppSec still inspects the rest of the request (minus those headers), so its rules
+still alert on it. The event says `client sent an X-Crowdsec-Appsec-* header`. A proxy in front of IIS
+must not add such headers.
 
 ## Install
 
@@ -76,12 +109,27 @@ component.
      type: appsec
    ```
 
-2. Build (`build.cmd`, needs Visual Studio Build Tools with C++) or take `out\x64` and
-   `out\x86` from a release / CI artifact.
-3. In an **elevated** PowerShell:
+2. Build (`build.cmd`, needs Visual Studio Build Tools with C++) or unzip the GitHub Release zip
+   (it unpacks to `out\`). Do not take DLLs from an Actions run artifact: pull request runs, forks
+   included, upload artifacts with the same name. Before installing a downloaded build, verify
+   every DLL against the release tag, and stop if any fails. Set `$out` to the `out` folder you
+   verify; step 3 installs from that same folder:
 
    ```powershell
-   .\scripts\install.ps1
+   $out = 'C:\path\to\unzipped\out'
+   Get-Command gh -ErrorAction Stop | Out-Null
+   $dlls = @(Get-ChildItem $out -Recurse -Filter *.dll -ErrorAction Stop)
+   if ($dlls.Count -ne 2) { throw "expected the x64 and x86 DLLs, found $($dlls.Count)" }
+   $dlls | ForEach-Object {
+       gh attestation verify $_.FullName --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
+       if ($LASTEXITCODE) { throw "attestation check failed: $($_.FullName)" }
+   }
+   ```
+3. In an **elevated** PowerShell, from a checkout of the same tag (after a local build, set
+   `$out = '.\out'` first):
+
+   ```powershell
+   .\scripts\install.ps1 -SourceDir $out
    ```
 
    This creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`), writes the
@@ -98,9 +146,14 @@ CrowdSec bouncer entry).
 
 ## Configuration
 
-`C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines.
-The file holds the API key: install.ps1 gives the folder and the file owner Administrators and
-an ACL with only SYSTEM, Administrators (full) and IIS_IUSRS (read). It refuses to run if the
+`C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines. The module
+finds ProgramData in HKLM (ProfileList), not in the worker's `%ProgramData%`, which an app pool
+identity can change for its own profile; if that lookup fails, init fails (event 1003, then 1002
+per request).
+The file holds the API key: install.ps1 gives the file owner Administrators and an ACL with only
+SYSTEM, Administrators (full) and IIS_IUSRS (read). The `bouncers` folder gets the same only when
+install.ps1 creates it; a folder that already exists (usually created by CrowdSec) keeps its own
+ACL, and so do the `eventlog-backup-*.reg` files written there. It refuses to run if the
 folder or file is a link (checked again after locking the folder and before writing), if the file
 has more than one hard link, or if `C:\ProgramData\CrowdSec`, the `bouncers` folder or an existing
 config is owned by anyone other than Administrators, SYSTEM or TrustedInstaller. Changes apply when
@@ -124,6 +177,16 @@ the app pools recycle.
   CVE-2026-105519, recent SharePoint bugs, Sitecore CVE-2025-53690 or ViewState abuse.
 - The CrowdSec NemesIIS rule misses a double-encoded variant. Keep IIS request filtering's
   `allowDoubleEscaping="false"` (the default).
+- **Query strings made by URL Rewrite (or ARR) rules are never inspected.** With site and
+  application rules, AppSec sees only the URL the client sent (and the path http.sys decoded from
+  it), not the rewritten one. Global (applicationHost) rules run before this module and change the
+  cooked URL, so there the second AppSec call carries the rewritten path, still without the
+  rewritten query string; the first call keeps the URL the client sent. A rule such as
+  `^product/(.+)$` -> `product.aspx?id={R:1}` turns a payload in the path into a query argument
+  that AppSec never sees as an argument: rules that look at arguments (ARGS, most CRS SQLi/XSS
+  rules, virtual patches keyed to a parameter) do not fire. With site or application rules, rules
+  anchored on the rewritten path (`/product.aspx`) do not match either. On sites with rewrite
+  rules, add AppSec rules that also match the path as clients send it.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
 - The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
@@ -141,22 +204,105 @@ the app pools recycle.
   request wait up to the entity-body timeout (120 s), with or without this module. Windows Server
   has no such limit: on Server 2022, 30 stalled uploads from one address left the site answering
   in 0.2 s (8 held, the rest got 503 from the per-client limit).
-- Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
-  buffer that grows up to `max_body_bytes` only as data arrives.
+- Bodies are read into a 16 KiB buffer that doubles, up to `max_body_bytes`, only as data
+  arrives (a large `Content-Length` alone costs nothing). While a buffer grows, old and new
+  briefly coexist, so a read can peak at about 2x `max_body_bytes`; once read, the body is kept in
+  request memory (its own size) until the request ends. A form body's inspection copy (see
+  Bodies above) adds up to 3x more while AppSec is asked, so a form request peaks at about 4x.
+- Multipart bodies are accepted (sent to AppSec) only in the canonical form browsers, curl and
+  common HTTP client libraries send. AppSec (Go), ASP.NET Core and classic ASP.NET (System.Web)
+  parse multipart differently, so any other shape could hide a form field from AppSec or rename
+  it; it is a detection (blocked unless `log_only`, event reason "multipart body not in canonical
+  form"). Any Content-Type starting with `multipart` is checked. Accepted means all of:
+  - Content-Type exactly `multipart/form-data; boundary=B`, optionally with `; charset=utf-8`
+    (case-insensitive; the space after `;` is optional, Spring omits it). B is 1-70 RFC 2046
+    characters (letters, digits and `'()+_-./:=?`, no space and no `,`), quoted or unquoted; an
+    unquoted B uses only letters, digits and `'+_-.`. (System.Web finds `charset=` after a `,` even
+    inside a quoted boundary and would decode the form with it.)
+  - The body starts with `--B` CRLF (no preamble), and `--B` appears only right after a CRLF,
+    followed by CRLF (next part) or `--` (close). After the close only one optional CRLF. An
+    empty form is the close alone (`--B--`), or Go's `CRLF--B--`.
+  - Part headers are CRLF lines (at most 8 KB per part): exactly one `Content-Disposition:
+    form-data; name=N` (`form-data` in lowercase: ASP.NET Core skips a `Form-Data` part, Go reads it), optionally followed by `; filename=F` and then (only after a non-empty F)
+    `; filename*=utf-8''F` with F percent-encoded (.NET `HttpClient`), each `; ` with one space.
+    For a non-ASCII file name .NET writes F as `=?utf-8?B?...?=`; that is accepted only when it
+    decodes to exactly the `filename*` bytes;
+    at most one `Content-Type` whose only allowed parameter is `charset=utf-8`, `us-ascii` or
+    `iso-8859-1` (space after `;` optional); at most one `Content-Length` (1 to 19 digits: OkHttp,
+    Guzzle, Spring); at most one `Content-Transfer-Encoding: 8bit` or `binary` (Apache
+    HttpClient).
+  - N and F are double-quoted with no backslash or control byte, or unquoted tokens. N is not
+    empty, is all ASCII (System.Web finds `filename=` with a linguistic match in which U+FE66 counts
+    as `=` and U+FB01 as `fi`, so a non-ASCII name could hold a fake filename), has no `=` and no leading or trailing whitespace (ASP.NET trims it, Go does not). F has
+    no `=?` (ASP.NET Core decodes an RFC 2047 `=?utf-8?B?...?=` filename, Go does not), except the
+    .NET form above. A quoted N or F does not end in a byte 0x80 or above (System.Web decodes part headers with the request
+    encoding, and in shift_jis, gbk, big5 or euc-kr such a byte can swallow the closing quote).
+  - A form field (no `filename`, or `filename=""`) does not start with a byte-order mark (UTF-8,
+    UTF-16 or UTF-32), and is all ASCII when its part charset is `us-ascii` or `iso-8859-1`
+    (ASP.NET Core decodes it with that charset, Go keeps the bytes).
+
+  So these are rejected: other `multipart/*` types; extra, duplicate or RFC 2231 (`boundary*`,
+  `name*`, a lone `filename*`, or one that differs from `filename`) parameters; a preamble,
+  leading CRLF, transport padding after a delimiter, bare LF line endings, `--B` in mid-line or
+  after a bare LF; any other part header (`Content-Transfer-Encoding: quoted-printable` or
+  `base64` included), folded or repeated headers, control bytes; empty names; part charsets such
+  as `utf-16`, `utf-7` or `windows-1252`; an epilogue; a body with no close delimiter, unless the
+  body was cut at `max_body_bytes` (or its read timed out or failed): then only the inspected
+  prefix is judged.
+  Known legitimate senders that are blocked: any client (every browser included) whose field name
+  has a non-ASCII character, for example `<input name="имя">`, or whose file name ends in one, for
+  example a Japanese file name with no ASCII extension (the last UTF-8 byte is also a shift_jis, gbk
+  or big5 lead byte); uploads from a shift_jis, big5 or gbk page whose field or file name has a
+  character with trail byte 0x5C (for example `表` or `ソ` in shift_jis), and browser uploads of a
+  macOS or Linux file whose name contains `\` (Go reads a backslash as an escape, System.Web does
+  not); Jersey (JAX-RS) file parts (`filename`, `modification-date` and `size` come before `name`);
+  a form field (no file name) that starts with a UTF-8 byte-order mark, such as an Excel "CSV UTF-8"
+  file sent with `curl -F 'csv=<file.csv'` or Python `files={'csv': (None, f)}`;
+  Internet Explorer and IE mode (the client path in `filename` has backslashes); Go
+  `mime/multipart`, Ruby `Net::HTTP` and Python `urllib3`/`requests` when a name contains `"` or `\` (they escape it with a
+  backslash, which System.Web reads differently); and Apache HttpClient text parts with non-ASCII
+  text in its default `ISO-8859-1` charset. If an application needs another multipart
+  shape, set `log_only: true`, or have an administrator remove the module
+  (`CrowdSecAppSecBouncer`) for that site or path in `applicationHost.config` (a `<location>` with
+  `<remove>`) and protect it another way.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
-  5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. Timeouts and
+  5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. A refused
+  loopback connect takes about 2 s on Windows (SYN retries) whatever `appsec_timeout_ms` is, so
+  while the engine is stopped the requests that probe it (the first 5, then 5 every 10 s, plus any
+  in flight with them) wait about 2 s each; a timeout while still connecting counts as refused.
+  Timeouts and
   error statuses from AppSec fail only that request. Connection errors do not count while any
   AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
   local ports and make connects fail; so a client cannot trip the breaker with timeouts.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when
-  it blocks), not a silent pass.
+  it blocks), not a silent pass. So does a request body that cannot be read (a read error, or the
+  body ending before its `Content-Length`): the URI, headers and the part that arrived are still
+  sent to AppSec and a 403 blocks; otherwise the failure action applies, since the part read is not
+  the whole body. When the request continues, its body is put back first. If the body cannot be put back,
+  the request gets 500 (also with `log_only: true`, since the application would see a truncated
+  body), logged as event 1002 at most once a minute.
+- If the module cannot start its AppSec client (`appsec_url` is not a valid URL, WinHTTP fails,
+  or an internal error during start-up), every request gets `appsec_failure_action` (503 with
+  `ban` and `log_only: false`), and event 1002 is logged at most once a minute. If the config file
+  does not exist or has no `api_key`, there is no policy to apply: the module is **disabled and
+  every request passes uninspected**; only event 1003 at app-pool start says so. Watch for it.
+  If the file exists but cannot be read (still locked after a 2 s retry, access denied), its policy
+  is unknown too: the default `passthrough` applies to every request, logged as event 1003 (with
+  the error code) and event 1002 at most once a minute.
+- AppSec redirects are never followed, and WinHTTP's automatic cookie handling is off (no
+  cookies are stored from AppSec or added to calls). The client's own `Cookie` header is still
+  forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
+  other than 200 and 403) from AppSec is an AppSec failure.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
   through uninspected. Watch event 1002.
 - Responses served from the http.sys kernel cache (static files) never reach the module.
 - The module entry is locked (`lockItem`) in `applicationHost.config`, so a site's
   `web.config` cannot `<remove>` it. An administrator can still remove or unlock it.
 - Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.
-  On shared hosting, any site's code can read the key.
+  On shared hosting, any site's code can read the key, and can also hold the file open without
+  sharing: every app pool that starts meanwhile cannot read it and passes requests uninspected
+  (event 1003 with error 32, then event 1002). Do not rely on the module to protect co-hosted sites
+  from each other's code.
 - The event log is readable only by SYSTEM, Administrators and Event Log Readers (install.ps1 sets
   its `CustomSD`), but every app pool (IIS_IUSRS) can write to it, so any site's code can add
   fake events or fill it.
@@ -177,6 +323,29 @@ On 2026-12-13, with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
   10 s, path tricks (`\`, dot segments, leading `//`), `%u` in the query and non-ASCII header
   bytes. http.sys itself rejects `%u` and control bytes in the path with 400 before any module runs.
   `uninstall.ps1` removed the locked module registration and the DLL; the site kept serving.
+- Retest on a fresh Windows Server 2022 instance after the security review rounds, using the CI build
+  of commit `3791acd`. Over TLS from outside:
+  - **Passed:** a plain GET, a form POST, a browser-shaped multipart upload and an empty multipart
+    form (200).
+  - **Blocked (403):**
+    - the CVE-2019-7276 body rule, sent urlencoded, `%u`-encoded and as multipart;
+    - non-canonical multipart: a preamble, `filename*`, LF-only line endings, a part charset, a
+      non-ASCII field name and `multipart/mixed`;
+    - an `ibm037` charset, a UTF-16 BOM body, a gzip-encoded body and a client
+      `X-Crowdsec-Appsec-Ip` header.
+  - **Stalled body:** the client sent 3 bytes and stopped. The URI was still inspected and blocked
+    (event 1000, `body=read-stopped-at-3-bytes`). IIS dropped the connection after 120 s without
+    sending a response.
+
+  On the server:
+  - **Re-running `install.ps1 -Enforce`** over the existing install: exit 0, with nothing changed.
+  - **A failure forced inside the install transaction:** exit 1 and a clean rollback. The DLL,
+    config, module registration and scheduled task were byte-identical afterwards, and blocking
+    kept working.
+  - **`uninstall.ps1`:** removed the registration, both DLLs, the `.bak` files, the IIS config
+    backups, the task, the Event Log and the install folder. It kept the config and the bouncer key.
+  - **`uninstall.ps1 -RemoveConfig`:** then removed the config and the bouncer key. No w3wp still
+    held the DLL, and IIS kept serving throughout.
 
 Windows Server 2012 / 2012 R2 are untested (AWS no longer offers images).
 
@@ -215,7 +384,7 @@ CI, all actions pinned to commit SHAs, with least-privilege tokens:
 
 | Workflow | Enforces |
 |---|---|
-| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` |
+| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes |
 

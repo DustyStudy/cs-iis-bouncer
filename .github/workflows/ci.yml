@@ -4,12 +4,15 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
 
 # Nothing by default; each job asks for the least it needs.
 permissions: {}
 
+# PRs share one group per PR so new pushes cancel old runs; pushes and tags get one group per
+# ref and commit, because a group keeps only one pending run and would drop a queued main commit.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || format('{0}@{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # harden-runner runs in audit mode: it records network egress for every job. Once the endpoints the
@@ -36,9 +39,13 @@ jobs:
       - name: SHA256SUMS
         shell: pwsh
         run: |
-          Get-ChildItem out/x64/crowdsec-iis-bouncer.dll, out/x86/crowdsec-iis-bouncer.dll | ForEach-Object {
+          $lines = Get-ChildItem out/x64/crowdsec-iis-bouncer.dll, out/x86/crowdsec-iis-bouncer.dll | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(), (Resolve-Path -Relative $_).TrimStart('.', '\', '/').Replace('\', '/')
-          } | Set-Content -Encoding ascii out/SHA256SUMS
+          }
+          # LF only: GNU sha256sum -c (coreutils 8.x) treats a trailing CR as part of the file name.
+          $sums = Join-Path $PWD out/SHA256SUMS
+          [IO.File]::WriteAllText($sums, (($lines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+          if ([IO.File]::ReadAllText($sums).Contains("`r")) { throw 'SHA256SUMS has CR line endings' }
           Get-Content out/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -79,7 +86,7 @@ jobs:
             if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $hash) { throw "checksum mismatch: $file" }
             "ok   $file"
           }
-      - name: Verify CFG, ASLR, DEP, CET, EH continuation, static CRT
+      - name: Verify CFG, ASLR, DEP, CET, EH continuation, SafeSEH (x86), /GS flags, static CRT
         shell: pwsh
         run: ./tests/check-binary.ps1 -OutDir artifact
 
@@ -130,9 +137,10 @@ jobs:
 
   provenance:
     name: Build provenance attestation
-    # Only for pushes to main: PR builds are never attested.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [build, hardening]
+    # Only for pushes to main and v* tags: PR builds are never attested.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    # Commits that fail the script checks or the secret scan are never attested (or released).
+    needs: [build, hardening, scripts, secrets]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -143,6 +151,16 @@ jobs:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+      # A v* tag must point at a commit already on main, so unmerged code is never attested or released.
+      - name: Tagged commit is on main
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          status=$(gh api "repos/${GH_REPO}/compare/${GITHUB_SHA}...main" --jq .status)
+          echo "main compared with ${GITHUB_SHA}: ${status}"
+          [ "$status" = identical ] || [ "$status" = ahead ] || { echo "::error::${GITHUB_REF_NAME} is not on main"; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crowdsec-iis-bouncer
@@ -150,3 +168,34 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: artifact/SHA256SUMS
+
+  release:
+    name: GitHub Release (v* tags)
+    # Publishes the attested CI artifact itself, so `gh attestation verify` works on the released DLLs.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, hardening, scripts, secrets, provenance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crowdsec-iis-bouncer
+          path: artifact
+      # The zip unpacks to out/ (x64, x86, SHA256SUMS): install.ps1's default -SourceDir and the out/...
+      # paths in SHA256SUMS both match, so `sha256sum -c out/SHA256SUMS` works from the unzip folder.
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir rel && cp -r artifact rel/out
+          # Prove the documented user check works before publishing.
+          (cd rel && sha256sum -c --strict out/SHA256SUMS)
+          (cd rel && zip -r "../crowdsec-iis-bouncer-${GITHUB_REF_NAME}.zip" out)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            "crowdsec-iis-bouncer-${GITHUB_REF_NAME}.zip" artifact/SHA256SUMS

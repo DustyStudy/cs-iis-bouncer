@@ -1,6 +1,7 @@
 // Pure logic of the bouncer, kept free of IIS and WinHTTP so it can be unit tested.
 #pragma once
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,8 +36,49 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
 // (that failure would let the request through uninspected) and hides anything after '#':
 // "%uXXXX" (a UTF-16 unit or surrogate pair, as ASP.NET decodes it) becomes the %XX-encoded UTF-8
-// bytes, any other stray '%' becomes "%25", and '#' becomes "%23".
-std::string EscapeStrayPercent(const std::string& uri);
+// bytes, any other stray '%' becomes "%25", and '#' becomes "%23" (unless escapeHash is false, as for
+// a form body, which ASP.NET's Request.Form decodes the same way, %uXXXX included).
+std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
+
+// True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
+bool IsFormUrlencoded(const std::string& contentType);
+
+// True when Content-Type names a charset other than utf-8, us-ascii, iso-8859-1 or windows-1252, or
+// names one more than once: ASP.NET decodes the body with it (ibm037, utf-16, utf-7...), AppSec does not.
+// A byte outside printable ASCII (tab allowed) in Content-Type is unsafe too.
+bool UnsafeBodyCharset(const std::string& contentType);
+
+// True when x-up-devcap-post-charset is sent more than once or names a charset outside that list:
+// ASP.NET prefers it to the Content-Type charset, for the body and the query string, body or not.
+bool UnsafeDevcapCharset(const Headers& headers);
+
+// True when the inspected body starts with a UTF-16/UTF-32 byte-order mark or XML's UTF-16/UTF-32
+// auto-detect pattern ("<\0?\0"...), or with an XML declaration whose encoding= is outside the
+// UnsafeBodyCharset list (or unreadable): .NET's StreamReader and XmlReader decode such a body with no
+// charset in Content-Type, AppSec reads raw bytes. A UTF-8 byte-order mark is fine.
+bool UnsafeBodyEncoding(std::string_view body);
+
+// True when a Content-Encoding header names anything but identity (gzip, br, deflate...): AppSec reads
+// the compressed bytes, while ASP.NET Core's request decompression hands the app the inflated body.
+bool UnsafeContentEncoding(const Headers& headers);
+
+// True when the client sent any X-Crowdsec-Appsec-* header: BuildAppsecHeaders drops them (they would
+// spoof the verdict inputs), so AppSec never sees them while the application still does.
+bool SpoofedAppsecHeader(const Headers& headers);
+
+// True when contentType starts with "multipart" and the request is not in the canonical form browsers,
+// curl and common HTTP client libraries send (anything else AppSec's Go parser and ASP.NET could read
+// differently): Content-Type exactly "multipart/form-data;boundary=B" (optional space after ';'; B: 1-70
+// RFC 2046 characters, quoted or a token; an unquoted one last), plus at most ";charset=utf-8"; the body
+// starts with "--B" CRLF; "--B" occurs only right after CRLF and is followed by CRLF or "--"; part headers
+// are CRLF lines (at most 8 KB) with exactly one Content-Disposition "form-data; name=N" (optionally
+// "; filename=F", then "; filename*=utf-8''F"; N and F quoted or tokens, no backslash or control byte, no
+// quoted value ending in a byte >= 0x80, N not empty, without '=' and nothing ASP.NET trims, F without
+// "=?"), at most one Content-Type with no parameter but charset utf-8, us-ascii or iso-8859-1, at most one
+// Content-Length (digits) and one Content-Transfer-Encoding (8bit or binary); no form field starts with a
+// byte-order mark or, under us-ascii/iso-8859-1, has a non-ASCII byte; nothing but one CRLF follows the
+// close. body is the inspected part of the body; truncated means it is only a prefix (no close needed).
+bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated);
 
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);
@@ -49,5 +91,9 @@ bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8)
 enum class Verdict { Allow, Block, Failure };
 // Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict.
 Verdict MapStatus(unsigned status);
+
+// True when the request body ended (EOF) after bodyLen bytes while a Content-Length (not chunked)
+// promised more: the part read must not be inspected as if it were the whole body.
+bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen);
 
 }  // namespace csb

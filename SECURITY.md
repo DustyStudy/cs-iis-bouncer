@@ -19,7 +19,7 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 
 | Version | Supported |
 |---|---|
-| `main` (v0.1 prototype) | yes |
+| `v0.2.x` and `main` | yes |
 | anything older | no |
 
 ## Security model you should know about
@@ -28,18 +28,29 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   through uninspected whenever the CrowdSec AppSec engine is down, slow (past
   `appsec_timeout_ms`) or rejects the API key. Set `appsec_failure_action: ban` if you prefer
   failing closed (an AppSec outage then blocks every request).
+  With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
+  WinHTTP failure) and when a request body cannot be read completely (the URI, headers and the
+  part that arrived are still inspected first, and a ban from AppSec blocks). A missing or unreadable
+  config file, or a missing `api_key`, means no policy: every request passes uninspected, and
+  an error event (1003, with the error code) at app-pool start tells you (an unreadable one also
+  logs event 1002 at most once a minute). Any app pool can read the config, so any site's code can
+  hold it open without sharing and make app pools that start meanwhile pass everything.
+- A request whose body cannot be put back after inspection gets 500, also in `log_only` mode.
 - **It starts in `log_only: true`**: nothing is blocked until you turn that off.
 - When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read,
   further requests with a body get 503 (in `log_only` mode they pass uninspected).
 - It is a mitigation, not a patch. It cannot see attacks on http.sys itself, responses served from
-  the kernel cache, or anything past the first `max_body_bytes` of a request body. See the README's
-  Limits section.
+  the kernel cache, query strings made by URL Rewrite (or ARR) rules, or anything past the first
+  `max_body_bytes` of a request body. See the README's Limits section.
 - The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
 - Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
-  (x64) and a static CRT, and CI checks those flags on every build. Published builds for `main`
-  come with a SHA256SUMS file and a GitHub build provenance attestation. Verify it pinned to this
-  repository's CI workflow on `main` and a GitHub-hosted runner:
+  (x64) and a static CRT, and CI checks those flags on every build. Builds pushed to `main` and
+  `v*` tags come with a SHA256SUMS file and a GitHub build provenance attestation; `v*` tags are
+  also published as a GitHub Release. Pull request runs (forks included) are never attested, so
+  do not install DLLs from an Actions run artifact. Verify each DLL pinned to this repository's
+  CI workflow, the ref it was built from (`refs/tags/<tag>` for a release, `refs/heads/main` for a
+  `main` build) and a GitHub-hosted runner:
 
   ```
-  gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/heads/main --deny-self-hosted-runners
+  gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
   ```
