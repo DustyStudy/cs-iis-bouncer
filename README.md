@@ -1,5 +1,7 @@
 # crowdsec-iis-bouncer
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/DustyStudy/cs-iis-bouncer/badge)](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/cs-iis-bouncer)
+
 A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It gives IIS and
 classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
 virtual-patching rules.
