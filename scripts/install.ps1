@@ -50,10 +50,33 @@ foreach ($t in @(@{ arch = 'x64'; dir = 'System32' }, @{ arch = 'x86'; dir = 'Sy
 }
 
 # 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
+#    ProgramData lets any local user create folders and files (CREATOR OWNER gets full control), so a
+#    user could pre-create the folder, the file or a link to steal the API key or plant a config.
+foreach ($p in (Split-Path $ConfigDir), $ConfigDir, $ConfigPath) {
+    $i = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+    if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$p is a reparse point (link or junction); remove it and rerun." }
+}
+# Owner Administrators and a protected ACL holding only SYSTEM:F, Administrators:F, IIS_IUSRS:RX;
+# every other entry, explicit or inherited, is dropped.
+function Set-LockedAcl([string]$Path, [switch]$Directory) {
+    if ($Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity; $inherit = 'ContainerInherit, ObjectInherit' }
+    else { $acl = New-Object Security.AccessControl.FileSecurity; $inherit = 'None' }
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($r in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-568', 'ReadAndExecute'))) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
+            [Security.Principal.SecurityIdentifier]$r[0], $r[1], $inherit, 'None', 'Allow')))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
+Set-LockedAcl $ConfigDir -Directory
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
 $text = $null
-if (Test-Path $ConfigPath) {
+if (Test-Path -LiteralPath $ConfigPath) {
+    $owner = (Get-Acl -LiteralPath $ConfigPath).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1851280739-524433950'  # Administrators, SYSTEM, TrustedInstaller
+    if ($owner -notin $trusted) { throw "untrusted pre-existing config $ConfigPath (owner $owner); delete it and rerun." }
     Write-Host "Keeping existing config $ConfigPath"
 } else {
     if ($ApiKeyFile) {
@@ -76,10 +99,8 @@ max_body_bytes: 65536
 "@
     New-Item -ItemType File -Force $ConfigPath | Out-Null
 }
-# Always (re)apply owner and ACL, also on a pre-existing file someone else may have created.
-& icacls $ConfigPath /setowner '*S-1-5-32-544' | Out-Null
-& icacls $ConfigPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-568:R' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls failed on $ConfigPath" }
+# Always (re)apply owner and ACL before the key is written, also on a pre-existing file.
+Set-LockedAcl $ConfigPath
 if ($text) {
     [IO.File]::WriteAllText($ConfigPath, $text)
     Write-Host "Wrote $ConfigPath (log_only: $logOnly)"
@@ -95,8 +116,7 @@ New-Item -Force $evKey | Out-Null
 New-ItemProperty -Force $evKey -Name EventMessageFile -PropertyType ExpandString `
     -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
 
-# 4. IIS module, registered for all sites.
-# shortcut: not locked, so a site's web.config can <remove> it; lock it (lockItem metadata) in v0.2.
+# 4. IIS module, registered for all sites and locked so a site's web.config cannot <remove> it.
 function Invoke-AppCmd {
     $out = & $AppCmd @args 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "appcmd $($args -join ' ') failed ($LASTEXITCODE): $out" }
@@ -111,7 +131,17 @@ foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype 
 }
 Invoke-AppCmd set config /section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
 Invoke-AppCmd set config /section:system.webServer/modules "/+[name='$Name']" /commit:apphost
-Write-Host "Registered IIS module $Name"
+# appcmd cannot set lockItem; Microsoft.Web.Administration can. Uninstall still removes it at apphost.
+Add-Type -Path (Join-Path $env:windir 'system32\inetsrv\Microsoft.Web.Administration.dll')
+$sm = New-Object Microsoft.Web.Administration.ServerManager
+try {
+    $mods = $sm.GetApplicationHostConfiguration().GetSection('system.webServer/modules').GetCollection()
+    $entry = $mods | Where-Object { $_['name'] -eq $Name } | Select-Object -First 1
+    if (-not $entry) { throw "module entry $Name not found after adding it" }
+    $entry.SetMetadata('lockItem', $true)
+    $sm.CommitChanges()
+} finally { $sm.Dispose() }
+Write-Host "Registered IIS module $Name (locked)"
 
 # 5. Daily hub update so new virtual-patching rules arrive without manual work.
 $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
