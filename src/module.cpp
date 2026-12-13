@@ -298,7 +298,10 @@ private:
         chunk.FromMemory.pBuffer = kBody;
         chunk.FromMemory.BufferLength = sizeof(kBody) - 1;
         DWORD sent = 0;
-        resp->WriteEntityChunks(&chunk, 1, FALSE, FALSE, &sent);
+        resp->WriteEntityChunks(&chunk, 1, FALSE, TRUE, &sent);
+        // Send it now: once the headers are out, ASP.NET cannot replace the 403 with its own error page
+        // (seen in testing: a 400 "invalid characters" page written later in the same request).
+        resp->Flush(FALSE, FALSE, &sent);
         return RQ_NOTIFICATION_FINISH_REQUEST;
     }
 };
