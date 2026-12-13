@@ -40,6 +40,8 @@ foreach ($arch in 'x64', 'x86') {
 
 # 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
 New-Item -ItemType Directory -Force $ConfigDir | Out-Null
+$logOnly = if ($Enforce) { 'false' } else { 'true' }
+$text = $null
 if (Test-Path $ConfigPath) {
     Write-Host "Keeping existing config $ConfigPath"
 } else {
@@ -49,7 +51,6 @@ if (Test-Path $ConfigPath) {
         $key = (& $Cscli bouncers add crowdsec-iis-bouncer -o raw | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or -not $key) { throw "cscli bouncers add failed. Pass -ApiKeyFile instead." }
     }
-    $logOnly = if ($Enforce) { 'false' } else { 'true' }
     $text = @"
 # CrowdSec IIS AppSec bouncer. Recycle the app pools (or iisreset) after editing.
 appsec_url: $AppsecUrl
@@ -59,14 +60,22 @@ appsec_timeout_ms: 200
 appsec_failure_action: passthrough
 # true: only log what would be blocked (Event Log, source crowdsec-iis-bouncer)
 log_only: $logOnly
-# request bodies up to this size are inspected; larger or chunked bodies are not
+# the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
 "@
     New-Item -ItemType File -Force $ConfigPath | Out-Null
-    & icacls $ConfigPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-568:R' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $ConfigPath" }
+}
+# Always (re)apply owner and ACL, also on a pre-existing file someone else may have created.
+& icacls $ConfigPath /setowner '*S-1-5-32-544' | Out-Null
+& icacls $ConfigPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-568:R' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls failed on $ConfigPath" }
+if ($text) {
     [IO.File]::WriteAllText($ConfigPath, $text)
     Write-Host "Wrote $ConfigPath (log_only: $logOnly)"
+} elseif ($Enforce) {
+    $c = [IO.File]::ReadAllText($ConfigPath) -replace '(?m)^\s*log_only\s*:.*$', 'log_only: false'
+    [IO.File]::WriteAllText($ConfigPath, $c)
+    Write-Host "Set log_only: false in $ConfigPath"
 }
 
 # 3. Event Log source, with the .NET message DLL so events read as plain text.
@@ -75,23 +84,27 @@ New-Item -Force $evKey | Out-Null
 New-ItemProperty -Force $evKey -Name EventMessageFile -PropertyType ExpandString `
     -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
 
-# 4. IIS module: 64-bit pools load the x64 DLL, 32-bit pools the x86 one.
+# 4. IIS module: 64-bit pools load the x64 DLL, 32-bit pools the x86 one. lockItem stops a
+#    site's web.config from removing it.
 function Invoke-AppCmd { & $AppCmd @args | Out-Null; $LASTEXITCODE }
 foreach ($m in @(@{ n = $Name; arch = 'x64'; pc = 'bitness64' }, @{ n = "${Name}32"; arch = 'x86'; pc = 'bitness32' })) {
     $img = Join-Path $InstallDir "$($m.arch)\crowdsec-iis-bouncer.dll"
     Invoke-AppCmd set config -section:system.webServer/modules "/-[name='$($m.n)']" /commit:apphost | Out-Null
     Invoke-AppCmd set config -section:system.webServer/globalModules "/-[name='$($m.n)']" /commit:apphost | Out-Null
     if (Invoke-AppCmd set config -section:system.webServer/globalModules "/+[name='$($m.n)',image='$img',preCondition='$($m.pc)']" /commit:apphost) { throw "appcmd globalModules failed for $($m.n)" }
-    if (Invoke-AppCmd set config -section:system.webServer/modules "/+[name='$($m.n)',preCondition='$($m.pc)']" /commit:apphost) { throw "appcmd modules failed for $($m.n)" }
+    if (Invoke-AppCmd set config -section:system.webServer/modules "/+[name='$($m.n)',preCondition='$($m.pc)',lockItem='true']" /commit:apphost) { throw "appcmd modules failed for $($m.n)" }
     Write-Host "Registered IIS module $($m.n) ($($m.pc))"
 }
 
 # 5. Daily hub update so new virtual-patching rules arrive without manual work.
 $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
 @"
+# Restart CrowdSec only when the upgrade changed something: a restart briefly leaves sites uninspected.
 & '$Cscli' hub update
+`$before = & '$Cscli' hub list -o raw | Out-String
 & '$Cscli' hub upgrade
-Restart-Service crowdsec
+`$after = & '$Cscli' hub list -o raw | Out-String
+if (`$before -ne `$after) { Restart-Service crowdsec }
 "@ | Set-Content -Encoding UTF8 $hubScript
 $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
 $trigger = New-ScheduledTaskTrigger -Daily -At 3am

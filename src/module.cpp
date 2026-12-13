@@ -28,6 +28,9 @@ std::wstring g_path;
 bool g_secure = false;
 HANDLE g_eventSource = nullptr;
 volatile LONG64 g_lastFailureLog = 0;
+volatile LONG g_failuresSinceLog = 0;
+volatile LONG g_consecutiveFailures = 0;
+volatile LONG64 g_skipUntil = 0;
 
 // Byte-for-byte widening: raw request bytes must reach AppSec unchanged, not re-encoded.
 // shortcut: WinHTTP narrows header chars back to one byte each; non-ASCII raw bytes untested.
@@ -141,6 +144,16 @@ std::string Known(const HTTP_REQUEST* raw, HTTP_HEADER_ID id) {
     return h.pRawValue ? std::string(h.pRawValue, h.RawValueLength) : std::string();
 }
 
+// The host http.sys routed on (absolute-form URI host wins over the Host header), as host[:port].
+std::string RoutedHost(const HTTP_REQUEST* raw) {
+    const HTTP_COOKED_URL& cu = raw->CookedUrl;
+    if (!cu.pHost || !cu.HostLength) return Known(raw, HttpHeaderHost);
+    int chars = cu.pAbsPath ? static_cast<int>(cu.pAbsPath - cu.pHost) : cu.HostLength / sizeof(wchar_t);
+    char buf[512];
+    int n = WideCharToMultiByte(CP_UTF8, 0, cu.pHost, chars, buf, sizeof(buf), nullptr, nullptr);
+    return n > 0 ? std::string(buf, n) : Known(raw, HttpHeaderHost);
+}
+
 // Sends the request to AppSec; returns its HTTP status, or 0 on timeout / transport error.
 unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen) {
     HINTERNET h = WinHttpOpenRequest(g_connect, bodyLen ? L"POST" : L"GET", g_path.c_str(), nullptr,
@@ -185,7 +198,7 @@ private:
         csb::RequestInfo ri;
         ri.ip = FormatIp(req->GetRemoteAddress());
         ri.uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
-        ri.host = Known(raw, HttpHeaderHost);
+        ri.host = RoutedHost(raw);
         ri.verb = req->GetHttpMethod();
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
         ri.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
@@ -201,29 +214,30 @@ private:
                 headers.emplace_back(std::string(uh.pName, uh.NameLength), std::string(uh.pRawValue, uh.RawValueLength));
         }
 
-        // Body: inspected only when Content-Length is known and within max_body_bytes. It is read in full,
-        // then put back with InsertEntityBody so the application still sees it.
-        // shortcut: chunked or oversized bodies are not inspected (headers/URI only); stream them in v0.2.
+        // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
+        // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
+        // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread; go async in v0.2.
         void* body = nullptr;
         DWORD bodyLen = 0;
         const char* bodyNote = "";
         std::string cl = Known(raw, HttpHeaderContentLength);
         unsigned long contentLength = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
-        if (!Known(raw, HttpHeaderTransferEncoding).empty()) {
-            bodyNote = " body=not-inspected(chunked)";
-        } else if (contentLength > g_cfg.max_body_bytes) {
-            bodyNote = " body=not-inspected(too-large)";
-        } else if (contentLength > 0) {
-            body = ctx->AllocateRequestMemory(contentLength);
+        bool chunked = !Known(raw, HttpHeaderTransferEncoding).empty();
+        // HTTP/2 bodies may come without Content-Length; reading returns EOF at once when there is none.
+        if (g_cfg.max_body_bytes && (contentLength > 0 || chunked || ri.http_version >= 20)) {
+            DWORD cap = g_cfg.max_body_bytes;
+            if (contentLength > 0 && !chunked && contentLength < cap) cap = contentLength;
+            body = ctx->AllocateRequestMemory(cap);
             if (!body) return RQ_NOTIFICATION_CONTINUE;
-            while (bodyLen < contentLength) {
+            while (bodyLen < cap) {
                 DWORD got = 0;
                 BOOL pending = FALSE;
-                HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, contentLength - bodyLen, FALSE,
-                                                 &got, &pending);
+                HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, cap - bodyLen, FALSE, &got, &pending);
                 if (FAILED(hr) || got == 0) break;
                 bodyLen += got;
             }
+            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
+                bodyNote = " body=truncated-to-max_body_bytes";
             if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
                 Log(EVENTLOG_ERROR_TYPE, kEvFailure, "InsertEntityBody failed; request body lost for uri=" + ri.uri);
             }
@@ -231,7 +245,21 @@ private:
 
         LARGE_INTEGER t0, t1, freq;
         QueryPerformanceCounter(&t0);
-        unsigned status = CallAppsec(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen);
+        LONG64 now = static_cast<LONG64>(GetTickCount64());
+        unsigned status = 0;
+        // Circuit breaker: after 5 failures in a row, skip AppSec for 10 s so a dead or blackholed engine
+        // does not cost every request its timeouts. Skipped requests get the failure action.
+        if (now >= g_skipUntil) {
+            status = CallAppsec(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), body, bodyLen);
+            if (csb::MapStatus(status) == csb::Verdict::Failure) {
+                if (InterlockedIncrement(&g_consecutiveFailures) >= 5) {
+                    g_consecutiveFailures = 0;
+                    g_skipUntil = now + 10000;
+                }
+            } else {
+                g_consecutiveFailures = 0;
+            }
+        }
         QueryPerformanceCounter(&t1);
         QueryPerformanceFrequency(&freq);
         long long us = (t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
@@ -248,12 +276,15 @@ private:
                 std::string(block ? "blocked" : "detected (log_only, not blocked)") + detail);
         } else {
             block = g_cfg.failure_blocks && !g_cfg.log_only;
-            // A dead engine fails every request: log at most once a minute.
-            LONG64 now = static_cast<LONG64>(GetTickCount64());
+            // A dead engine fails every request: log at most once a minute, with the count since the last log.
+            LONG failures = InterlockedIncrement(&g_failuresSinceLog);
             LONG64 last = g_lastFailureLog;
-            if (now - last > 60000 && InterlockedCompareExchange64(&g_lastFailureLog, now, last) == last)
+            if (now - last > 60000 && InterlockedCompareExchange64(&g_lastFailureLog, now, last) == last) {
+                InterlockedExchangeAdd(&g_failuresSinceLog, -failures);
                 Log(EVENTLOG_ERROR_TYPE, kEvFailure,
-                    std::string("appsec failure, request ") + (block ? "blocked" : "passed") + detail);
+                    std::string("appsec failure, request ") + (block ? "blocked" : "passed") +
+                        " failures_since_last_log=" + std::to_string(failures) + detail);
+            }
         }
         if (!block) return RQ_NOTIFICATION_CONTINUE;
 

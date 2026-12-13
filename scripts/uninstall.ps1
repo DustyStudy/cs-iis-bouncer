@@ -33,7 +33,8 @@ if (Test-Path $InstallDir) { Write-Warning "Could not delete $InstallDir (DLL in
 
 if ($RemoveConfig) {
     Remove-Item -Force $ConfigPath -ErrorAction SilentlyContinue
-    if (Test-Path $Cscli) { & $Cscli bouncers delete crowdsec-iis-bouncer 2>$null | Out-Null }
+    # cmd /c keeps cscli's stderr (bouncer already gone) from stopping the script.
+    if (Test-Path $Cscli) { cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer >nul 2>&1" }
     Write-Host 'Removed config and CrowdSec bouncer entry'
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"

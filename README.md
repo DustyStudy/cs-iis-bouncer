@@ -65,9 +65,10 @@ component.
    ```
 
    This creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`), writes the
-   config in log-only mode, registers the module for all sites (x64 and x86 app pools),
+   config in log-only mode, registers the module for all sites (x64 and x86 app pools; locked so
+   a site's web.config cannot remove it),
    and adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`,
-   `cscli hub upgrade`, restart CrowdSec), because CrowdSec on Windows does not update its
+   `cscli hub upgrade`, restart CrowdSec only if something changed), because CrowdSec on Windows does not update its
    rules by itself. Options: `-ApiKeyFile <file>` to use an existing key, `-Enforce` to start
    in blocking mode.
 4. Watch event 1001 for a few days. When nothing legitimate shows up, set `log_only: false`
@@ -89,7 +90,7 @@ IIS_IUSRS. Changes apply when the app pools recycle.
 | `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000) |
 | `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks |
-| `max_body_bytes` | `65536` | bodies with a Content-Length up to this are inspected |
+| `max_body_bytes` | `65536` | how much of each request body is inspected (0 = none) |
 
 ## Limits
 
@@ -100,8 +101,16 @@ IIS_IUSRS. Changes apply when the app pools recycle.
   CVE-2026-105519, recent SharePoint bugs, Sitecore CVE-2025-53690 or ViewState abuse.
 - The CrowdSec NemesIIS rule misses a double-encoded variant. Keep IIS request filtering's
   `allowDoubleEscaping="false"` (the default).
-- Bodies are inspected only with a Content-Length of at most `max_body_bytes`. Chunked and
-  larger bodies are not sent to AppSec (headers and URI still are).
+- Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
+  after them is not seen (logged as `body=truncated-to-max_body_bytes`).
+- The body read and the AppSec call are synchronous on the IIS thread. A client trickling a
+  body slowly holds a thread until IIS's entity-body timeout. If AppSec fails 5 times in a row,
+  it is skipped for 10 s and `appsec_failure_action` applies.
+- With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
+  through uninspected. Watch event 1002.
+- Responses served from the http.sys kernel cache (static files) never reach the module.
+- Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.
+  On shared hosting, any site's code can read the key.
 - The client IP is the TCP peer. Behind a load balancer or CDN, every request carries the
   proxy's IP (no `X-Forwarded-For` support yet).
 - Only `ban` is enforced; `captcha` and `challenge` verdicts are answered with 403.
