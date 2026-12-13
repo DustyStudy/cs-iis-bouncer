@@ -397,10 +397,15 @@ int main() {
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a\\\"; filename=\"x\"")));
         CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition : form-data; name=\"a\"")));
         CHECK(UnsafeMultipart(mp + "b1", part("garbage")));
-        // Later parts are checked too; a delimiter not at a line start and a header line cut by the cap are not.
+        // Later parts are checked too; a later delimiter not at a line start and a header line cut by the cap
+        // are not. A first delimiter mid-line opens a part for ASP.NET Core but is preamble to Go.
         CHECK(UnsafeMultipart(mp + "b1", field.substr(0, field.size() - 8) + part("Content-Disposition: form-data; "
                                                                                  "name=\"c\"; filename=x")));
-        CHECK(!UnsafeMultipart(mp + "b1", "x--b1\r\n filename=x\r\n"));
+        CHECK(UnsafeMultipart(mp + "b1", "x--b1\r\n filename=x\r\n"));
+        CHECK(UnsafeMultipart(mp + "b", "x--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n"
+                                        "' UNION SELECT password FROM users-- \r\n--b--\r\n"));
+        CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
+                                          "x--b1\r\n--b1--\r\n"));  // after the first delimiter: content to both
         CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; filename*=x"));
         std::string many;
         for (int i = 0; i < 20000; ++i) many += "--b1\na: --b1\n\n";  // each block read once: linear

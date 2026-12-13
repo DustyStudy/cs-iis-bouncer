@@ -413,11 +413,15 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
 } finally {
     # The rollback and its report are here, not in catch: Ctrl+C (a pipeline stop) skips catch blocks, only finally runs.
     if (-not $installed) {
+        $configRestored = $true
         if ($backedUp) {
             try { Invoke-AppCmd restore backup $Backup }
-            catch { $failed += "IIS config (appcmd restore backup $Backup)"; Write-Warning "Could not restore the IIS config. $_" }
+            catch { $configRestored = $false; $failed += "IIS config (appcmd restore backup $Backup)"; Write-Warning "Could not restore the IIS config. $_" }
         }
-        if ($dllsTouched) {
+        # With the config not restored, globalModules may name the new DLL: deleting it would fail every app pool (503).
+        if ($dllsTouched -and -not $configRestored) {
+            $failed += @($Targets | Where-Object { Test-Path -LiteralPath $_.dst } | ForEach-Object { "$($_.dst) (kept, matches the IIS registration: run uninstall.ps1, or iisreset /stop, restore the IIS config backup, copy back $($_.bak) or delete it if there is no .bak, then start the IIS services)" })
+        } elseif ($dllsTouched) {
             if (-not $iisStopped -and $wasUp) {  # fresh install: a recycled w3wp may have loaded the new DLL
                 $iisStopped = $true
                 iisreset /stop | Out-Null
@@ -436,7 +440,15 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
                 elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
             } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
         }
-        if ($evTouched) {
+        # Config not restored: the module may still be registered and loaded. Keep what it needs, as uninstall.ps1 does
+        # while registered: without its Event Log keys it logs to the readable Application log, without its config it passes everything.
+        if (-not $configRestored) {
+            $why = 'kept, the IIS registration could not be restored: run uninstall.ps1'
+            if ($evTouched) { $failed += @($evKeys | ForEach-Object { "Event Log key $_ ($why)" }) }
+            if ($configTouched) { $failed += "$ConfigPath ($why)" }
+            if ($bouncerAdded) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer ($why)" }
+        }
+        if ($evTouched -and $configRestored) {
             foreach ($k in $evKeys) {
                 try {
                     if (Test-Path $k) { Remove-Item -Recurse -Force $k }
@@ -449,7 +461,7 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
                 } catch { $failed += "Event Log key $k (reg import $($evSaved[$k]), or delete the key if no file is named)"; Write-Warning "Could not restore $k. $_" }
             }
         }
-        if ($configTouched) {
+        if ($configTouched -and $configRestored) {
             try {
                 if ($configExisted) { Write-ConfigFile $ConfigPath $prevConfig }
                 else {
@@ -461,7 +473,7 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
                 }
             } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
         }
-        if ($bouncerAdded) {  # its key was only in the config, which is gone again
+        if ($bouncerAdded -and $configRestored) {  # its key was only in the config, which is gone again
             $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
             if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
         }

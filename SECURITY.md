@@ -44,10 +44,13 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   Limits section.
 - The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
 - Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
-  (x64) and a static CRT, and CI checks those flags on every build. Published builds for `main`
-  come with a SHA256SUMS file and a GitHub build provenance attestation. Verify it pinned to this
-  repository's CI workflow on `main` and a GitHub-hosted runner:
+  (x64) and a static CRT, and CI checks those flags on every build. Builds pushed to `main` and
+  `v*` tags come with a SHA256SUMS file and a GitHub build provenance attestation; `v*` tags are
+  also published as a GitHub Release. Pull request runs (forks included) are never attested, so
+  do not install DLLs from an Actions run artifact. Verify each DLL pinned to this repository's
+  CI workflow, the ref it was built from (`refs/tags/<tag>` for a release, `refs/heads/main` for a
+  `main` build) and a GitHub-hosted runner:
 
   ```
-  gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/heads/main --deny-self-hosted-runners
+  gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
   ```

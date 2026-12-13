@@ -48,14 +48,20 @@ if (Test-Path $AppCmd) {
 $registered = [bool]$left  # registration still present, or unknown
 
 
-# Removal errors (including 'not found') are suppressed; the checks afterwards decide.
-Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
-if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += "scheduled task 'CrowdSec hub upgrade'" }
-# The bouncer's own log (its .evtx file stays in winevt\Logs) and the Application source of older installs.
-foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
-    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k"
-    Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue
-    if (Test-Path $key) { $left += "Event Log registry key $key" }
+# While the module is registered its workers still log: without the log's key (and its CustomSD) their events go to
+# the Application log, which local users can read. Keep the keys, and the task with them, until it is gone.
+if ($registered) {
+    $left += "scheduled task 'CrowdSec hub upgrade' and Event Log keys (kept: the module is still registered in IIS)"
+} else {
+    # Removal errors (including 'not found') are suppressed; the checks afterwards decide.
+    Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
+    if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += "scheduled task 'CrowdSec hub upgrade'" }
+    # The bouncer's own log (its .evtx file stays in winevt\Logs) and the Application source of older installs.
+    foreach ($k in 'CrowdSec IIS Bouncer', 'Application\crowdsec-iis-bouncer') {
+        $key = "HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\$k"
+        Remove-Item -Recurse -Force $key -ErrorAction SilentlyContinue
+        if (Test-Path $key) { $left += "Event Log registry key $key" }
+    }
 }
 
 # A loaded DLL cannot be deleted: stop IIS while removing files, start it again even on failure.
@@ -93,6 +99,12 @@ $regs = @(if ($cfgDirOk) { Get-ChildItem -LiteralPath $ConfigDir -File -Attribut
 $paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) +
     @(Get-ChildItem -LiteralPath (Join-Path $WinDir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
+if ($registered) {
+    # An incomplete install rollback names the .bak DLLs, config backups and key exports as its restore sources,
+    # and the kept task runs the hub script in $InstallDir: keep them all while the module is registered.
+    $left += @($paths + $regs | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { "$_ (kept: the module is still registered in IIS)" })
+    $paths = @(); $regs = @()
+}
 $iisStopped = $false
 # Only services running now must be running again afterwards: an admin may have stopped one on purpose.
 # With IIS already stopped nothing has the DLL loaded: no stop, and no start that would undo the admin's stop.

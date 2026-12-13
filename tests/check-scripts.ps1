@@ -374,6 +374,48 @@ else {
     else { $fail++; "FAIL uninstall.ps1 -RemoveConfig (case=ran/threw,config still there): $($got -join ';')" }
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
+# While the module is registered uninstall.ps1 keeps the task and Event Log keys (else its events go to the readable
+# Application log) and the restore sources an incomplete install rollback names (.bak DLLs, config backups, key exports).
+$evIf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$registered' -and
+    $n.ElseClause -and $n.ElseClause.Extent.Text -match 'Unregister-ScheduledTask' -and $n.ElseClause.Extent.Text -match 'Services\\EventLog' }, $true)
+if ($evIf -and ([regex]::Matches($uText, 'Unregister-ScheduledTask|Services\\EventLog')).Count -eq 2) { 'ok   uninstall.ps1 keeps the task and Event Log keys while the module is registered' }
+else { $fail++; 'FAIL uninstall.ps1: remove the scheduled task and Event Log keys only in the else of if ($registered)' }
+$keepIf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$registered' -and
+    $n.Clauses[0].Item2.Extent.Text -match '\$paths = @\(\); \$regs = @\(\)' }, $true)
+if (-not $keepIf -or $keepIf.Extent.StartOffset -lt $uText.IndexOf('$paths = @($InstallDir)') -or $keepIf.Extent.StartOffset -gt $uText.IndexOf('foreach ($p in $paths)')) {
+    $fail++; 'FAIL uninstall.ps1: clear $paths and $regs when $registered, between building them and the deletes'
+} else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "kp-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $tmp | Out-Null
+    Set-Content (Join-Path $tmp 'a.dll.bak') 'x'; Set-Content (Join-Path $tmp 'e.reg') 'x'
+    $got = foreach ($r in $true, $false) {
+        $registered = $r; $left = @(); $paths = @((Join-Path $tmp 'a.dll.bak'), (Join-Path $tmp 'gone')); $regs = @(Join-Path $tmp 'e.reg')
+        . ([scriptblock]::Create($keepIf.Extent.Text))
+        "$r=$($paths.Count),$($regs.Count),$(@($left | Where-Object { $_ -match 'kept: the module is still registered' }).Count)"
+    }
+    if (($got -join ';') -eq 'True=0,0,2;False=2,1,0') { 'ok   uninstall.ps1 keeps .bak DLLs, config backups and key exports while the module is registered' }
+    else { $fail++; "FAIL uninstall.ps1 keep-while-registered (registered=paths,regs,kept): $($got -join ';')" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+}
+# install.ps1's rollback leaves the new DLLs in place when the IIS config could not be restored: the registration still names them.
+$dllIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses.Count -eq 2 -and
+    $n.Clauses[0].Item1.Extent.Text -eq '$dllsTouched -and -not $configRestored' -and $n.Clauses[1].Item1.Extent.Text -eq '$dllsTouched' }, $true)
+$rmDst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Remove-Item -LiteralPath \$t\.dst' }, $true)
+$cpBak = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Copy-Item -LiteralPath \$t\.bak' }, $true)
+$inElse = { param($c) $c -and $dllIf -and $c.Extent.StartOffset -gt $dllIf.Clauses[1].Item2.Extent.StartOffset -and $c.Extent.EndOffset -lt $dllIf.Clauses[1].Item2.Extent.EndOffset }
+if ((& $inElse $rmDst) -and (& $inElse $cpBak) -and $iText -match 'catch \{ \$configRestored = \$false' -and $restore.Count -eq 1 -and $restore[0].Extent.StartOffset -lt $dllIf.Extent.StartOffset) {
+    'ok   install.ps1 rollback keeps the new DLLs when the IIS config restore failed'
+} else { $fail++; 'FAIL install.ps1: the rollback may replace or delete the DLLs only when the IIS config was restored ($configRestored)' }
+# Same for the Event Log keys, config and bouncer: a still-registered module needs them.
+$evKeepIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '-not $configRestored' }, $true)
+$undo = foreach ($v in 'evTouched', 'configTouched', 'bouncerAdded') {
+    @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Extent.StartOffset -gt $evKeepIf.Extent.EndOffset -and
+        $n.Clauses[0].Item1.Extent.Text -match "^\`$$v\b" }, $true) | ForEach-Object { $_.Clauses[0].Item1.Extent.Text })
+}
+if ($dllIf -and $evKeepIf -and $evKeepIf.Extent.StartOffset -gt $dllIf.Extent.StartOffset -and $evKeepIf.Extent.Text -match '\$why' -and
+    ($undo -join ';') -eq '$evTouched -and $configRestored;$configTouched -and $configRestored;$bouncerAdded -and $configRestored') {
+    'ok   install.ps1 rollback keeps Event Log keys, config and bouncer when the IIS config restore failed'
+} else { $fail++; "FAIL install.ps1: undo Event Log keys, config and bouncer only when `$configRestored (got: $($undo -join ';'))" }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

@@ -108,12 +108,27 @@ component.
      type: appsec
    ```
 
-2. Build (`build.cmd`, needs Visual Studio Build Tools with C++) or take `out\x64` and
-   `out\x86` from a release / CI artifact.
-3. In an **elevated** PowerShell:
+2. Build (`build.cmd`, needs Visual Studio Build Tools with C++) or unzip the GitHub Release zip
+   (it unpacks to `out\`). Do not take DLLs from an Actions run artifact: pull request runs, forks
+   included, upload artifacts with the same name. Before installing a downloaded build, verify
+   every DLL against the release tag, and stop if any fails. Set `$out` to the `out` folder you
+   verify; step 3 installs from that same folder:
 
    ```powershell
-   .\scripts\install.ps1
+   $out = 'C:\path\to\unzipped\out'
+   Get-Command gh -ErrorAction Stop | Out-Null
+   $dlls = @(Get-ChildItem $out -Recurse -Filter *.dll -ErrorAction Stop)
+   if ($dlls.Count -ne 2) { throw "expected the x64 and x86 DLLs, found $($dlls.Count)" }
+   $dlls | ForEach-Object {
+       gh attestation verify $_.FullName --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
+       if ($LASTEXITCODE) { throw "attestation check failed: $($_.FullName)" }
+   }
+   ```
+3. In an **elevated** PowerShell, from a checkout of the same tag (after a local build, set
+   `$out = '.\out'` first):
+
+   ```powershell
+   .\scripts\install.ps1 -SourceDir $out
    ```
 
    This creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`), writes the
@@ -303,7 +318,7 @@ CI, all actions pinned to commit SHAs, with least-privilege tokens:
 
 | Workflow | Enforces |
 |---|---|
-| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` |
+| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes |
 

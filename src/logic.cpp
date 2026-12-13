@@ -611,7 +611,12 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body) {
     while ((pos = body.find(delim, pos)) != std::string_view::npos) {
         size_t start = pos, after = pos + delim.size();
         pos = after;
-        if (start != 0 && body[start - 1] != '\n') continue;  // both read it as content
+        if (start != 0 && body[start - 1] != '\n') {
+            // Before the first delimiter ASP.NET Core matches "--b" anywhere (no leading CRLF), Go only at a
+            // line start, so a mid-line first delimiter opens parts Go skips as preamble.
+            if (nl.empty()) return true;
+            continue;  // both read it as content
+        }
         std::string_view rest = body.substr(after);
         bool final = rest.substr(0, 2) == "--";
         if (final) rest.remove_prefix(2);
