@@ -14,7 +14,7 @@ concurrency:
 
 # harden-runner runs in audit mode: it records network egress for every job. Once the endpoints the
 # jobs need are known from those reports, switch the Linux jobs to `egress-policy: block` with an
-# allowlist (Windows runners support audit mode only). Its free tier covers public repositories.
+# allowlist (Windows runners support audit mode only).
 
 jobs:
   build:
@@ -130,8 +130,8 @@ jobs:
 
   provenance:
     name: Build provenance attestation
-    # Only for main, and only where attestations exist: all public repos, private ones on GitHub Enterprise Cloud.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    # Only for pushes to main: PR builds are never attested.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [build, hardening]
     runs-on: ubuntu-24.04
     timeout-minutes: 10

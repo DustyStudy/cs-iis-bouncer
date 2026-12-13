@@ -158,8 +158,8 @@ CI, all actions pinned to commit SHAs, with least-privilege tokens:
 
 | Workflow | Enforces |
 |---|---|
-| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` (public repo only) |
-| `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows (runs once the repo is public) |
+| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` |
+| `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes |
 
 Dependabot keeps the pinned actions current, waiting 7 days after each release.
