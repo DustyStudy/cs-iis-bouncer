@@ -66,9 +66,7 @@ component.
 
    This creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`), writes the
    config in log-only mode, copies the DLLs to `System32\inetsrv` (x64) and `SysWOW64\inetsrv`
-   (x86), registers the module for all sites (locked so
-   a site's web.config cannot remove it),
-   and adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`,
+   (x86), registers the module for all sites, and adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`,
    `cscli hub upgrade`, restart CrowdSec only if something changed), because CrowdSec on Windows does not update its
    rules by itself. Options: `-ApiKeyFile <file>` to use an existing key, `-Enforce` to start
    in blocking mode.
@@ -110,6 +108,7 @@ IIS_IUSRS. Changes apply when the app pools recycle.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
   through uninspected. Watch event 1002.
 - Responses served from the http.sys kernel cache (static files) never reach the module.
+- The module entry is not locked yet: a site's `web.config` can `<remove>` it.
 - Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.
   On shared hosting, any site's code can read the key.
 - The client IP is the TCP peer. Behind a load balancer or CDN, every request carries the
