@@ -30,7 +30,9 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   failing closed (an AppSec outage then blocks every request).
 - **It starts in `log_only: true`**: nothing is blocked until you turn that off.
 - When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read,
-  further requests with a body get 503 (in `log_only` mode they pass uninspected).
+  further requests with a body get 503 (in `log_only` mode they pass uninspected). Bodies are read
+  asynchronously, so a slow or stalled upload holds one of those slots, not an IIS worker thread,
+  until it completes or http.sys times the read out (default 120 s).
 - It is a mitigation, not a patch. It cannot see attacks on http.sys itself, responses served from
   the kernel cache, or anything past the first `max_body_bytes` of a request body. See the README's
   Limits section.

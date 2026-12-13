@@ -124,16 +124,19 @@ the app pools recycle.
   `allowDoubleEscaping="false"` (the default).
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
-- The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
-  at once, and at most 8 from one client (an IPv4 address, or an IPv6 /64); past either limit, a
-  request with a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is
-  logged at most once a minute. Many clients behind one proxy or NAT address share that limit.
-- Reading one body may take at most 10 s. After that, the part that arrived is inspected as usual
-  (a 403 blocks; noted as `body=read-timeout-at-N-bytes`); if it passes, the client gets 408
-  Request Timeout (with `log_only: true` it continues); either way event 1002 is logged, at most
-  once a minute. A single read call can still block until
-  the IIS/http.sys entity-body timeout (default 120 s), so a client trickling a body can hold a
-  slot and a thread that long (the real fix, async reads, is planned for v0.2).
+- The body is read asynchronously: a client that sends its body slowly, or stops sending, holds
+  no IIS thread. The AppSec call is synchronous (bounded by `appsec_timeout_ms`). At most 32 body
+  reads run at once, and at most 8 from one client (an IPv4 address, or an IPv6 /64); a read holds
+  its slot (and up to `max_body_bytes` of memory) until it ends. Past either limit, a request with
+  a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is logged at most
+  once a minute. Many clients behind one proxy or NAT address share that limit.
+- Reading one body may take at most 10 s, checked each time a chunk of body arrives. Once a chunk
+  arrives after 10 s, the part read so far is inspected as usual (a 403 blocks; noted as
+  `body=read-timeout-at-N-bytes`); if it passes, the client gets 408 Request Timeout (with
+  `log_only: true` it continues); either way event 1002 is logged, at most once a minute. Nothing
+  wakes a request whose client stops sending: it keeps its slot (but no thread) until the
+  IIS/http.sys entity-body timeout (default 120 s) ends the read, and then the part read so far is
+  inspected (a 403 blocks, otherwise the request continues).
 - Bodies of unknown length (chunked, HTTP/2 without `Content-Length`) are read into a 16 KiB
   buffer that grows up to `max_body_bytes` only as data arrives.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)

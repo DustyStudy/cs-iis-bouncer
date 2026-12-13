@@ -8,6 +8,7 @@
 #include <httpserv.h>
 
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -38,8 +39,9 @@ volatile LONG64 g_skipUntil = 0;
 // then say nothing about the engine and must not trip the breaker.
 volatile LONG64 g_lastTimeout = 0;
 const LONG64 kTimeoutQuietMs = 150000;  // longer than the default 120 s TIME_WAIT
-// Synchronous body reads in progress; each holds an IIS thread, so cap them process-wide and per
-// client (one client must not take every slot).
+// Body reads in progress. Reads are async and hold no IIS thread, but each holds up to
+// max_body_bytes of request memory until its body is in, so cap them process-wide and per client
+// (one client must not take every slot).
 const LONG kMaxBodyReads = 32;
 const int kMaxBodyReadsPerIp = 8;
 volatile LONG g_bodyReads = 0;
@@ -379,109 +381,168 @@ REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, co
 
 class BouncerModule : public CHttpModule {
 public:
+    // IIS creates one module per request (BouncerFactory::GetHttpModule), so the read state below is
+    // per request. Dispose deletes through this type, which releases the slot on every path,
+    // including a request aborted while a read is pending.
+    void Dispose() override { delete this; }
+
     REQUEST_NOTIFICATION_STATUS OnBeginRequest(IHttpContext* ctx, IHttpEventProvider*) override {
         if (!g_enabled) return RQ_NOTIFICATION_CONTINUE;
         try {
-            return Check(ctx);
+            return Begin(ctx);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
             return ApplyFailure(ctx, "unexpected error in the bouncer", std::string());
         }
     }
 
+    // An async ReadEntityBody started from OnBeginRequest completed: IIS calls this for the
+    // notification that returned RQ_NOTIFICATION_PENDING, and its return value resumes that notification.
+    REQUEST_NOTIFICATION_STATUS OnAsyncCompletion(IHttpContext* ctx, DWORD notification, BOOL post,
+                                                  IHttpEventProvider*, IHttpCompletionInfo* info) override {
+        if (notification != RQ_BEGIN_REQUEST || post || !reading_) return RQ_NOTIFICATION_CONTINUE;
+        try {
+            DWORD got = info ? info->GetCompletionBytes() : 0;
+            HRESULT hr = info ? info->GetCompletionStatus() : E_FAIL;
+            if (FAILED(hr) || got == 0) return Finish(ctx);  // end of body (ERROR_HANDLE_EOF) or read error
+            bodyLen_ += got;
+            return ContinueRead(ctx);
+        } catch (...) {
+            reading_ = false;
+            return ApplyFailure(ctx, "unexpected error in the bouncer", std::string());
+        }
+    }
+
 private:
-    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx) {
+    csb::RequestInfo ri_;
+    csb::Headers headers_;
+    std::unique_ptr<BodyReadSlot> slot_;  // held from Begin until the body read ends
+    BYTE* body_ = nullptr;                // request memory, freed by IIS with the request
+    DWORD size_ = 0, cap_ = 0, bodyLen_ = 0;
+    unsigned long contentLength_ = 0;
+    bool chunked_ = false;
+    bool reading_ = false;  // an async read may be pending; OnAsyncCompletion continues it
+    bool readTimedOut_ = false;
+    const char* readFailure_ = nullptr;
+    ULONGLONG deadline_ = 0;
+
+    // Parses the request, takes a body-read slot and starts reading the body, or inspects at once.
+    REQUEST_NOTIFICATION_STATUS Begin(IHttpContext* ctx) {
         IHttpRequest* req = ctx->GetRequest();
         const HTTP_REQUEST* raw = req->GetRawHttpRequest();
 
-        csb::RequestInfo ri;
-        ri.ip = FormatIp(req->GetRemoteAddress());
-        ri.uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
-        ri.host = RoutedHost(raw);
-        ri.verb = req->GetHttpMethod();
-        ri.user_agent = Known(raw, HttpHeaderUserAgent);
-        ri.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
+        ri_.ip = FormatIp(req->GetRemoteAddress());
+        ri_.uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
+        ri_.host = RoutedHost(raw);
+        ri_.verb = req->GetHttpMethod();
+        ri_.user_agent = Known(raw, HttpHeaderUserAgent);
+        ri_.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
 
-        csb::Headers headers;
         for (int i = 0; i < HttpHeaderRequestMaximum; ++i) {
             const HTTP_KNOWN_HEADER& kh = raw->Headers.KnownHeaders[i];
-            if (kh.pRawValue && kh.RawValueLength) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
+            if (kh.pRawValue && kh.RawValueLength) headers_.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
         }
         for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i) {
             const HTTP_UNKNOWN_HEADER& uh = raw->Headers.pUnknownHeaders[i];
             if (uh.pName && uh.pRawValue)
-                headers.emplace_back(std::string(uh.pName, uh.NameLength), std::string(uh.pRawValue, uh.RawValueLength));
+                headers_.emplace_back(std::string(uh.pName, uh.NameLength), std::string(uh.pRawValue, uh.RawValueLength));
         }
 
-        // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
-        // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
-        // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread (at most
-        // kMaxBodyReads of them, kMaxBodyReadsPerIp per client, see SlotKey, for at most kBodyReadMs plus
-        // one ReadEntityBody call, which can block until IIS/http.sys entity-body timeout); go async in v0.2.
-        void* body = nullptr;
-        DWORD bodyLen = 0;
-        std::string bodyNote;
-        bool readTimedOut = false;
+        // Body: the first max_body_bytes (de-chunked by IIS) are read asynchronously (no IIS thread is
+        // held while the client sends), sent to AppSec, and put back with InsertEntityBody; any
+        // remainder stays queued in http.sys for the application to read.
         std::string cl = Known(raw, HttpHeaderContentLength);
-        unsigned long contentLength = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
-        bool chunked = !Known(raw, HttpHeaderTransferEncoding).empty();
+        contentLength_ = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
+        chunked_ = !Known(raw, HttpHeaderTransferEncoding).empty();
         // HTTP/2 bodies may come without Content-Length; http.sys flags requests that still have a body to read.
-        bool hasBody = contentLength > 0 || chunked || raw->EntityChunkCount > 0 ||
+        bool hasBody = contentLength_ > 0 || chunked_ || raw->EntityChunkCount > 0 ||
                        (raw->Flags & HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS) != 0;
-        if (g_cfg.max_body_bytes && hasBody) {
-            BodyReadSlot slot(SlotKey(req->GetRemoteAddress()));
-            if (!slot.taken) {
-                // Never let the request skip inspection: that would be a bypass anyone can trigger.
-                LONG dropped = 0;
-                bool logIt = ShouldLog(&g_busyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped);
-                std::string what = g_cfg.log_only ? "passed (log_only)" : "answered 503";
-                if (logIt)
-                    Log(EVENTLOG_WARNING_TYPE, kEvFailure,
-                        std::string("body inspection skipped: too many concurrent body reads") +
-                            (slot.ipFull ? " from this IP" : "") + "; request " + what + " ip=" + ri.ip +
-                            " uri=" + Cap(ri.uri) + Suppressed(dropped));
-                if (g_cfg.log_only) return RQ_NOTIFICATION_CONTINUE;
-                return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
+        if (!g_cfg.max_body_bytes || !hasBody) return Finish(ctx);
+
+        slot_.reset(new BodyReadSlot(SlotKey(req->GetRemoteAddress())));
+        if (!slot_->taken) {
+            bool ipFull = slot_->ipFull;
+            slot_.reset();
+            // Never let the request skip inspection: that would be a bypass anyone can trigger.
+            LONG dropped = 0;
+            bool logIt = ShouldLog(&g_busyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped);
+            std::string what = g_cfg.log_only ? "passed (log_only)" : "answered 503";
+            if (logIt)
+                Log(EVENTLOG_WARNING_TYPE, kEvFailure,
+                    std::string("body inspection skipped: too many concurrent body reads") +
+                        (ipFull ? " from this IP" : "") + "; request " + what + " ip=" + ri_.ip +
+                        " uri=" + Cap(ri_.uri) + Suppressed(dropped));
+            if (g_cfg.log_only) return RQ_NOTIFICATION_CONTINUE;
+            return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
+        }
+        cap_ = g_cfg.max_body_bytes;
+        bool knownLength = contentLength_ > 0 && !chunked_;
+        if (knownLength && contentLength_ < cap_) cap_ = contentLength_;
+        // Unknown length (chunked, HTTP/2 without Content-Length): start small and double as the
+        // body arrives, so a request that sends nothing does not cost max_body_bytes.
+        size_ = (knownLength || cap_ < kBodyStart) ? cap_ : kBodyStart;
+        body_ = static_cast<BYTE*>(ctx->AllocateRequestMemory(size_));
+        if (!body_) {
+            slot_.reset();
+            return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri_.ip + " uri=" + Cap(ri_.uri));
+        }
+        deadline_ = GetTickCount64() + kBodyReadMs;
+        reading_ = true;
+        return ContinueRead(ctx);
+    }
+
+    // Issues reads until the body is in, the deadline has passed, a read ends, or one goes pending
+    // (then OnAsyncCompletion calls back here). Reads that complete synchronously loop in this call.
+    // The deadline is only checked when a read completes: nothing wakes a request whose client
+    // stops sending, but it holds no thread, only its slot, until http.sys times the read out.
+    REQUEST_NOTIFICATION_STATUS ContinueRead(IHttpContext* ctx) {
+        IHttpRequest* req = ctx->GetRequest();
+        while (bodyLen_ < cap_) {
+            if (GetTickCount64() > deadline_) {  // a trickled body must not hold a slot for ever
+                readTimedOut_ = true;  // inspect what arrived; see the 408 in Pass
+                break;
             }
-            DWORD cap = g_cfg.max_body_bytes;
-            bool knownLength = contentLength > 0 && !chunked;
-            if (knownLength && contentLength < cap) cap = contentLength;
-            // Unknown length (chunked, HTTP/2 without Content-Length): start small and double as the
-            // body arrives, so a request that sends nothing does not cost max_body_bytes.
-            DWORD size = (knownLength || cap < kBodyStart) ? cap : kBodyStart;
-            body = ctx->AllocateRequestMemory(size);
-            if (!body) return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri.ip + " uri=" + Cap(ri.uri));
-            const char* readFailure = nullptr;
-            ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
-            while (bodyLen < cap) {
-                if (GetTickCount64() > deadline) {  // a trickled body must not hold a slot for ever
-                    readTimedOut = true;  // inspect what arrived; see the 408 below
+            if (bodyLen_ == size_) {
+                DWORD bigger = size_ > cap_ / 2 ? cap_ : size_ * 2;
+                BYTE* grown = static_cast<BYTE*>(ctx->AllocateRequestMemory(bigger));
+                if (!grown) {
+                    readFailure_ = "cannot grow the body buffer";
                     break;
                 }
-                if (bodyLen == size) {
-                    DWORD bigger = size > cap / 2 ? cap : size * 2;
-                    void* grown = ctx->AllocateRequestMemory(bigger);
-                    if (!grown) {
-                        readFailure = "cannot grow the body buffer";
-                        break;
-                    }
-                    memcpy(grown, body, bodyLen);
-                    body = grown;
-                    size = bigger;
-                }
-                DWORD got = 0;
-                BOOL pending = FALSE;
-                HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, size - bodyLen, FALSE, &got, &pending);
-                if (FAILED(hr) || got == 0) break;
-                bodyLen += got;
+                memcpy(grown, body_, bodyLen_);
+                body_ = grown;
+                size_ = bigger;
             }
-            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
+            DWORD got = 0;
+            BOOL pending = FALSE;
+            HRESULT hr = req->ReadEntityBody(body_ + bodyLen_, size_ - bodyLen_, TRUE, &got, &pending);
+            if (SUCCEEDED(hr) && pending) return RQ_NOTIFICATION_PENDING;  // nothing may touch ctx after this
+            if (FAILED(hr) || got == 0) break;  // ERROR_HANDLE_EOF, client gone, or another error
+            bodyLen_ += got;
+        }
+        return Finish(ctx);
+    }
+
+    // Everything after the body read: put the body back, ask AppSec, apply the verdict.
+    REQUEST_NOTIFICATION_STATUS Finish(IHttpContext* ctx) {
+        reading_ = false;
+        slot_.reset();
+        IHttpRequest* req = ctx->GetRequest();
+        const HTTP_REQUEST* raw = req->GetRawHttpRequest();
+        const csb::RequestInfo& ri = ri_;
+        const csb::Headers& headers = headers_;
+        const void* body = body_;
+        DWORD bodyLen = bodyLen_;
+        bool readTimedOut = readTimedOut_;
+        std::string bodyNote;
+        if (body_) {
+            if (bodyLen == g_cfg.max_body_bytes && (chunked_ || contentLength_ > bodyLen))
                 bodyNote = " body=truncated-to-max_body_bytes";
             if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
-            if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
+            if (bodyLen && FAILED(req->InsertEntityBody(body_, bodyLen))) {
                 Log(EVENTLOG_ERROR_TYPE, kEvFailure, "InsertEntityBody failed; request body lost for uri=" + Cap(ri.uri));
             }
-            if (readFailure)
-                return ApplyFailure(ctx, readFailure,
+            if (readFailure_)
+                return ApplyFailure(ctx, readFailure_,
                                     " ip=" + ri.ip + " uri=" + Cap(ri.uri) + " body=read-stopped-at-" +
                                         std::to_string(bodyLen) + "-bytes");
         }
