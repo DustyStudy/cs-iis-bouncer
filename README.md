@@ -205,21 +205,25 @@ the app pools recycle.
   form"). Any Content-Type starting with `multipart` is checked. Accepted means all of:
   - Content-Type exactly `multipart/form-data; boundary=B`, optionally with `; charset=utf-8`
     (case-insensitive; the space after `;` is optional, Spring omits it). B is 1-70 RFC 2046
-    characters (letters, digits and `'()+_,-./:=?`, no space), quoted or unquoted; an unquoted B
-    uses only letters, digits and `'+_-.` and must come last.
+    characters (letters, digits and `'()+_-./:=?`, no space and no `,`), quoted or unquoted; an
+    unquoted B uses only letters, digits and `'+_-.`. (System.Web finds `charset=` after a `,` even
+    inside a quoted boundary and would decode the form with it.)
   - The body starts with `--B` CRLF (no preamble), and `--B` appears only right after a CRLF,
-    followed by CRLF (next part) or `--` (close). After the close only one optional CRLF.
+    followed by CRLF (next part) or `--` (close). After the close only one optional CRLF. An
+    empty form is the close alone (`--B--`), or Go's `CRLF--B--`.
   - Part headers are CRLF lines (at most 8 KB per part): exactly one `Content-Disposition:
     form-data; name=N`, optionally followed by `; filename=F` and then (only after a non-empty F)
-    `; filename*=utf-8''F` with F percent-encoded (.NET `HttpClient`), each `; ` with one space;
+    `; filename*=utf-8''F` with F percent-encoded (.NET `HttpClient`), each `; ` with one space.
+    For a non-ASCII file name .NET writes F as `=?utf-8?B?...?=`; that is accepted only when it
+    decodes to exactly the `filename*` bytes;
     at most one `Content-Type` whose only allowed parameter is `charset=utf-8`, `us-ascii` or
     `iso-8859-1` (space after `;` optional); at most one `Content-Length` (digits only: OkHttp,
     Guzzle, Spring); at most one `Content-Transfer-Encoding: 8bit` or `binary` (Apache
     HttpClient).
   - N and F are double-quoted with no backslash or control byte, or unquoted tokens. N is not
     empty, has no `=` and no leading or trailing whitespace (ASP.NET trims it, Go does not). F has
-    no `=?` (ASP.NET Core decodes an RFC 2047 `=?utf-8?B?...?=` filename, Go does not). A quoted N
-    or F does not end in a byte 0x80 or above (System.Web decodes part headers with the request
+    no `=?` (ASP.NET Core decodes an RFC 2047 `=?utf-8?B?...?=` filename, Go does not), except the
+    .NET form above. A quoted N or F does not end in a byte 0x80 or above (System.Web decodes part headers with the request
     encoding, and in shift_jis, gbk, big5 or euc-kr such a byte can swallow the closing quote).
   - A form field (no `filename`, or `filename=""`) does not start with a byte-order mark (UTF-8,
     UTF-16 or UTF-32), and is all ASCII when its part charset is `us-ascii` or `iso-8859-1`
@@ -232,12 +236,14 @@ the app pools recycle.
   `base64` included), folded or repeated headers, control bytes; empty names; part charsets such
   as `utf-16`, `utf-7` or `windows-1252`; an epilogue; a body with no close delimiter, unless the
   body was cut at `max_body_bytes` (or its read timed out or failed): then only the inspected
-  prefix is judged. A body with no parts (`--B--`) is rejected too.
-  Known legitimate senders that are blocked: .NET `HttpClient` with a non-ASCII file name (it
-  writes `filename="=?utf-8?B?...?="`), any client whose field name or file name ends in a
-  non-ASCII character (for example a Japanese name with no ASCII extension), Internet Explorer and
-  IE mode (the client path in `filename` has backslashes), and Apache HttpClient text parts with
-  non-ASCII text in its default `ISO-8859-1` charset. If an application needs another multipart
+  prefix is judged.
+  Known legitimate senders that are blocked: any client (every browser included) whose field name
+  or file name ends in a non-ASCII character, for example `<input name="имя">` or a Japanese file
+  name with no ASCII extension (the last UTF-8 byte is also a shift_jis, gbk or big5 lead byte);
+  Internet Explorer and IE mode (the client path in `filename` has backslashes); Go
+  `mime/multipart`, Ruby `Net::HTTP` and Python `urllib3`/`requests` when a name contains `"` or `\` (they escape it with a
+  backslash, which System.Web reads differently); and Apache HttpClient text parts with non-ASCII
+  text in its default `ISO-8859-1` charset. If an application needs another multipart
   shape, set `log_only: true`, or have an administrator remove the module
   (`CrowdSecAppSecBouncer`) for that site or path in `applicationHost.config` (a `<location>` with
   `<remove>`) and protect it another way.

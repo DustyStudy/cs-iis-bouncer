@@ -492,7 +492,9 @@ size_t ReadParam(std::string_view s, size_t i, bool spaceOptional, std::string* 
 }
 
 // Content-Type "multipart/form-data; boundary=B", optionally with "; charset=utf-8", nothing else. The space
-// after ';' is optional (Spring sends none); every parser here skips it.
+// after ';' is optional (Spring sends none); every parser here skips it. An unquoted B may come before the
+// charset (Apache HttpClient 4): System.Web then reads B as "B;..." and finds no parts, while "--B;" in the
+// body is refused by the delimiter rule, so it sees no field AppSec did not.
 bool CanonicalContentType(const std::string& ct, std::string* boundary) {
     const size_t npos = std::string_view::npos;
     if (!StartsWithI(ct, "multipart/form-data")) return false;
@@ -507,14 +509,13 @@ bool CanonicalContentType(const std::string& ct, std::string* boundary) {
             charset = true;
             continue;
         }
-        // RFC 2046 bcharsnospace (unquoted: only those that are also token characters), 1-70 of them.
+        // RFC 2046 bcharsnospace (unquoted: only those that are also token characters), 1-70 of them, but no
+        // ',': System.Web finds "charset=" after a ',' even inside quotes (boundary="a,charset=us-ascii,b").
         if (name != "boundary" || !boundary->empty() || v.empty() || v.size() > 70) return false;
         for (char c : v) {
             bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-            if (!alnum && std::string_view(q ? "'()+_,-./:=?" : "'+_-.").find(c) == npos) return false;
+            if (!alnum && std::string_view(q ? "'()+_-./:=?" : "'+_-.").find(c) == npos) return false;
         }
-        // ASP.NET reads an unquoted boundary up to a space or ',': "b; charset=utf-8" would be "b;" there.
-        if (!q && i != ct.size()) return false;
         *boundary = std::string(v);
     }
     return !boundary->empty();
@@ -564,8 +565,44 @@ bool SameFileNameStar(std::string_view ext, std::string_view plain) {
     return out == plain;
 }
 
+// Strict base64 of an RFC 2047 "=?utf-8?B?...?=" word into *out (non-empty, no control byte, '"' or backslash).
+bool DecodeUtf8BWord(std::string_view w, std::string* out) {
+    if (w.size() < 12 || Lower(std::string(w.substr(0, 10))) != "=?utf-8?b?" || w.substr(w.size() - 2) != "?=")
+        return false;
+    std::string_view b = w.substr(10, w.size() - 12);
+    if (b.size() % 4 != 0) return false;
+    const std::string_view abc("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    out->clear();
+    unsigned acc = 0;
+    int bits = 0;
+    for (size_t k = 0; k < b.size(); ++k) {
+        if (b[k] == '=') {
+            // Padding only in the last two places, and the bits it drops must be zero.
+            if (k + 2 < b.size() || (k + 1 < b.size() && b[k + 1] != '=') || (acc & ((1u << bits) - 1)) != 0)
+                return false;
+            break;
+        }
+        size_t d = abc.find(b[k]);
+        if (d == std::string_view::npos) return false;
+        acc = (acc << 6) | static_cast<unsigned>(d);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out->push_back(static_cast<char>((acc >> bits) & 0xFF));
+            acc &= (1u << bits) - 1;
+        }
+    }
+    for (char ch : *out) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7F || c == '"' || c == '\\') return false;
+    }
+    return !out->empty();
+}
+
 // Content-Disposition value "form-data; name=N" with an optional "; filename=F", then (only after a
-// non-empty F) an optional "; filename*=utf-8''F" (.NET HttpClient), nothing else. N and F are quoted or
+// non-empty F) an optional "; filename*=utf-8''F" (.NET HttpClient), nothing else. For a non-ASCII name .NET
+// writes F as "=?utf-8?B?...?=": accepted only with a filename* of the same bytes (Go and ASP.NET Core take
+// filename*, System.Web the literal word; all see a non-empty file name). N and F are quoted or
 // tokens. The "; " separators are required: System.Web finds " name=" and " filename=" by text search, so
 // the real parameter must be its first match (no '=' in N keeps a fake " filename=" out of the name value).
 bool CanonicalDisposition(std::string_view v, bool* isFile) {
@@ -582,11 +619,14 @@ bool CanonicalDisposition(std::string_view v, bool* isFile) {
     if (i == v.size()) return true;
     i = ReadParam(v, i, false, &name, &f, &q);
     // ASP.NET Core decodes an RFC 2047 "=?cs?B?...?=" filename (Go does not): "" there makes it a form field.
-    if (i == npos || name != "filename" || !CleanValue(f, q) || f.find("=?") != npos) return false;
+    if (i == npos || name != "filename" || !CleanValue(f, q)) return false;
+    bool word = f.find("=?") != npos;
     *isFile = !f.empty();  // filename="" is a form field to ASP.NET Core
-    if (i == v.size()) return true;
+    if (i == v.size()) return !word;
     i = ReadParam(v, i, false, &name, &fs, &q);
-    return i == v.size() && name == "filename*" && !q && !f.empty() && SameFileNameStar(fs, f);
+    if (i != v.size() || name != "filename*" || q || f.empty()) return false;
+    std::string plain(f);
+    return (!word || DecodeUtf8BWord(f, &plain)) && SameFileNameStar(fs, plain);
 }
 
 // A part's Content-Type: type/subtype with an optional "; charset=" utf-8, us-ascii or iso-8859-1 (space
@@ -621,10 +661,11 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
     // (the close). A body cut short (truncated) is judged up to the cut.
     const std::string open = "--" + boundary + "\r\n", close = "--" + boundary + "--";
     const std::string_view delim(open.data(), open.size() - 2);
-    size_t pos = 0;
+    // An empty form: "--B--" (browsers, fetch) or Go's "\r\n--B--", each with an optional CRLF. No part bytes.
+    size_t pos = body.substr(0, 2) == "\r\n" && body.substr(2, close.size()) == close ? 2 : 0;
     for (;;) {
         std::string_view rest = body.substr(pos);
-        if (pos > 0 && rest.substr(0, close.size()) == close) {
+        if (rest.substr(0, close.size()) == close) {
             std::string_view epilogue = rest.substr(close.size());
             return !(epilogue.empty() || epilogue == "\r\n" || (truncated && epilogue == "\r"));
         }

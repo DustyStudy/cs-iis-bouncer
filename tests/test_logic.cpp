@@ -429,8 +429,8 @@ int main() {
                                 "Content-Type: text/plain;charset=utf-8\r\n\r\nhi\r\n--" + cu + "--\r\n"));
         CHECK(!bad("Multipart/Form-Data; boundary=\"b1\"; charset=UTF-8", field));
         CHECK(!bad("multipart/form-data; charset=utf-8; boundary=b1", field));
-        CHECK(!bad(mp + "\"a'()+_,-./:=?Z9\"", "--a'()+_,-./:=?Z9\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
-                                                "\r\n--a'()+_,-./:=?Z9--"));  // all bchars; no CRLF after the close
+        CHECK(!bad(mp + "\"a'()+_-./:=?Z9\"", "--a'()+_-./:=?Z9\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
+                                                "\r\n--a'()+_-./:=?Z9--"));  // all bchars but ','; no CRLF after the close
         CHECK(!bad(mp + std::string(70, '-'), "--" + std::string(70, '-') + "\r\nContent-Disposition: form-data; "
                                               "name=\"a\"\r\n\r\nx\r\n--" + std::string(70, '-') + "--\r\n"));
         CHECK(!bad(mp + "b1", part("content-disposition:form-data; name=\"a\"\r\nCONTENT-TYPE: text/plain; charset=us-ascii")));
@@ -473,8 +473,20 @@ int main() {
         CHECK(bad(mp + "\"a@b\"", ""));
         CHECK(bad(mp + "a:b", ""));                                             // ':' only quoted
         CHECK(bad(mp + std::string(71, '-'), ""));
-        CHECK(bad(mp + "b1;charset=utf-8", field));                             // ASP.NET "b1;charset=utf-8", Go "b1"
-        CHECK(bad(mp + "b1; charset=utf-8", field));                            // unquoted boundary not last
+        // Unquoted boundary then charset (Apache HttpClient 4 setCharset(UTF_8)): System.Web reads "b1;..." and
+        // sees no parts; "--b1;" in the body is refused by the delimiter rule.
+        CHECK(!bad(mp + "b1;charset=utf-8", field));
+        CHECK(!bad(mp + "b1; charset=utf-8", field));
+        const std::string hc = "Ab3_-xYz9Qw-_8812KkLmNoPqRsT";
+        CHECK(!bad(mp + hc + "; charset=UTF-8",
+                   "--" + hc + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--" + hc + "--\r\n"));
+        CHECK(bad(mp + "b1; charset=utf-8", "--b1;\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b1--\r\n"));
+        // ',' in a quoted boundary: System.Web finds the charset inside it and decodes the form as us-ascii.
+        const std::string cb = "a,charset=us-ascii,b";
+        CHECK(bad(mp + "\"" + cb + "\"", "--" + cb + "\r\nContent-Disposition: form-data; name=\"returnUrl\"\r\n\r\n"
+                                         "https://evil.example\xFF.trusted.example/\r\n--" + cb + "--\r\n"));
+        CHECK(bad(mp + "\"a,b\"", "--a,b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--a,b--\r\n"));
+        CHECK(!bad(mp + "\"a=b:c\"", "--a=b:c\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--a=b:c--\r\n"));
         CHECK(bad(mp + "b1 ; charset=utf-8", field));
         CHECK(bad(mp + "b1;y", field));
         CHECK(bad(mp + "b1,y", field));
@@ -489,7 +501,15 @@ int main() {
         CHECK(bad(mp + "b1", "\r\n" + field));
         CHECK(bad(mp + "b1", "--b1 \r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1--\r\n"));
         CHECK(bad(mp + "b1", "--b1\nContent-Disposition: form-data; name=\"a\"\n\nx\n--b1--\n"));  // LF only
-        CHECK(bad(mp + "b1", "--b1--\r\n"));                                    // no part
+        // An empty form (FormData with no entries; Go's Writer.Close() with no parts).
+        CHECK(!bad(mp + wk, "--" + wk + "--\r\n"));
+        CHECK(!bad(mp + "b1", "--b1--"));
+        CHECK(!bad(mp + "b1", "\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "--b1--x"));
+        CHECK(bad(mp + "b1", "--b1--\r\n\r\n"));
+        CHECK(bad(mp + "b1", "\r\n\r\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "\n--b1--\r\n"));
+        CHECK(bad(mp + "b1", "\r\n--b1--\r\n--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b1--\r\n"));
         CHECK(bad(mp + "b1", "x--b1\r\n filename=x\r\n"));                      // mid-line first delimiter
         CHECK(bad(mp + "b", "x--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n"
                             "' UNION SELECT password FROM users-- \r\n--b--\r\n"));
@@ -551,12 +571,38 @@ int main() {
         CHECK(cd("form-data; name=\"q\"; filename=\"=?utf-8?B??=\""));
         CHECK(cd("form-data; name=\"f\"; filename=\"=?utf-8?B?c2hlbGwuYXNweA==?=\""));
         CHECK(cd("form-data; name=\"f\"; filename=\"a=?b\""));
+        // .NET HttpClient with a non-ASCII file name: the word must decode to the filename* bytes.
+        const std::string nb = "0123456789abcdef0123456789abcdef";
+        CHECK(!bad(mp + "\"" + nb + "\"", "--" + nb + "\r\nContent-Type: application/octet-stream\r\n"
+                   "Content-Disposition: form-data; name=file; filename=\"=?utf-8?B?5YaZ55yfLmpwZw==?=\"; "
+                   "filename*=utf-8''%E5%86%99%E7%9C%9F.jpg\r\n\r\nxx\r\n--" + nb + "--\r\n"));
+        CHECK(!cd("form-data; name=f; filename=\"=?UTF-8?B?w6k=?=\"; filename*=utf-8''%C3%A9"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?5YaZ55yfLmpwZw==?=\"; filename*=utf-8''shell.aspx"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?c2hlbGwuYXNweA==?=\"; filename*=utf-8''shell.aspx.txt"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B??=\"; filename*=utf-8''"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?Q?a?=\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"=?iso-8859-1?B?6Q==?=\"; filename*=utf-8''%E9"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ?=\"; filename*=utf-8''a"));        // no padding
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YR==?=\"; filename*=utf-8''a"));      // non-zero pad bits
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?Y===?=\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ==?=x\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"x=?utf-8?B?YQ==?=\"; filename*=utf-8''a"));
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?ImEi?=\"; filename*=utf-8''%22a%22"));  // '"' decoded
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ0K?=\"; filename*=utf-8''a%0D%0A"));  // CRLF decoded
+        CHECK(cd("form-data; name=f; filename=\"=?utf-8?B?YQ==?=\""));                            // no filename*
+        // Go mime/multipart and Ruby escape '"' and backslash with a backslash: known false positive (README).
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\\\"b.txt\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"a\\\\b.txt\""));
         CHECK(bad(mp + "X", "--X\r\nContent-Disposition: form-data; name=\"q\"; filename=\"=?utf-8?B??=\"\r\n\r\n"
                             "' UNION SELECT password FROM users--\r\n--X--\r\n"));
         // A quoted value ending in a byte >= 0x80: a DBCS lead byte eats System.Web's closing quote.
         CHECK(cd("form-data; name=\"q\"; filename=\"x\x81\""));
         CHECK(cd("form-data; name=\"q\x81\"; filename=\"x\""));
         CHECK(cd("form-data; name=\"f\"; filename=\"\xE3\x81\x82\""));         // known false positive: non-ASCII last
+        // Known false positives (README): a browser field name or extensionless file name ending in non-ASCII.
+        // A UTF-8 continuation byte 0x81-0xBF is also a shift_jis/gbk/big5 lead byte, so it stays refused.
+        CHECK(cd("form-data; name=\"\xD0\xB8\xD0\xBC\xD1\x8F\""));
+        CHECK(cd("form-data; name=\"f\"; filename=\"\xE5\x86\x99\xE7\x9C\x9F\""));
         CHECK(!cd("form-data; name=\"f\"; filename=\"\xE3\x81\x82.txt\""));
         CHECK(cd("form-data; name*=UTF-8''cmd"));
         CHECK(cd("form-data; name=\"a\"; name=\"b\""));
