@@ -66,16 +66,19 @@ bool UnsafeContentEncoding(const Headers& headers);
 // spoof the verdict inputs), so AppSec never sees them while the application still does.
 bool SpoofedAppsecHeader(const Headers& headers);
 
-// True when contentType is multipart/* and Go's mime parser (AppSec) and ASP.NET might read it or
-// the body differently, so a form field could be hidden from AppSec or renamed: anything but exactly one
-// "boundary" parameter of RFC 2046 bchars (no leading or trailing space; an unquoted one ends at the end
-// or a space), any parameter syntax Go rejects or reads specially (duplicates, RFC 2231 "name*", backslash
-// in quotes except inside a part's filename), a delimiter line that is not exactly the delimiter (or the
-// close delimiter) and the newline style of the first one, and in a part header block: a folded line, a
-// header name that is not a token, Content-Transfer-Encoding, more than one Content-Disposition, or one
-// that is not form-data, has no name, an unquoted filename, a name ASP.NET would trim, or a "name" or
-// "filename" ASP.NET would find elsewhere. body is the inspected part of the body.
-bool UnsafeMultipart(const std::string& contentType, std::string_view body);
+// True when contentType starts with "multipart" and the request is not in the canonical form browsers,
+// curl and common HTTP client libraries send (anything else AppSec's Go parser and ASP.NET could read
+// differently): Content-Type exactly "multipart/form-data;boundary=B" (optional space after ';'; B: 1-70
+// RFC 2046 characters, quoted or a token; an unquoted one last), plus at most ";charset=utf-8"; the body
+// starts with "--B" CRLF; "--B" occurs only right after CRLF and is followed by CRLF or "--"; part headers
+// are CRLF lines (at most 8 KB) with exactly one Content-Disposition "form-data; name=N" (optionally
+// "; filename=F", then "; filename*=utf-8''F"; N and F quoted or tokens, no backslash or control byte, no
+// quoted value ending in a byte >= 0x80, N not empty, without '=' and nothing ASP.NET trims, F without
+// "=?"), at most one Content-Type with no parameter but charset utf-8, us-ascii or iso-8859-1, at most one
+// Content-Length (digits) and one Content-Transfer-Encoding (8bit or binary); no form field starts with a
+// byte-order mark or, under us-ascii/iso-8859-1, has a non-ASCII byte; nothing but one CRLF follows the
+// close. body is the inspected part of the body; truncated means it is only a prefix (no close needed).
+bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated);
 
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);

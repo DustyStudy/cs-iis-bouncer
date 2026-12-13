@@ -198,35 +198,49 @@ the app pools recycle.
   briefly coexist, so a read can peak at about 2x `max_body_bytes`; once read, the body is kept in
   request memory (its own size) until the request ends. A form body's inspection copy (see
   Bodies above) adds up to 3x more while AppSec is asked, so a form request peaks at about 4x.
-- A multipart form field (a part with no `filename` or `filename=""`) whose own `Content-Type` names a charset
-  outside the list above, or whose value starts with a UTF-16 or UTF-32 byte-order mark, is a
-  detection: ASP.NET Core decodes the field with it, AppSec reads the raw bytes. File parts are not
-  checked (ASP.NET Core hands them to the application undecoded).
-- Multipart bodies: AppSec (Go) and ASP.NET parse them differently, so a body they could split into
-  different form fields or give a field different names is a detection (blocked unless
-  `log_only`): a `multipart/` Content-Type without exactly one `boundary` parameter of 1-70 RFC 2046
-  characters (no leading or trailing space; an unquoted one must end the header or be followed by
-  a space), any parameter syntax Go rejects (duplicates, `name*`, backslash in quotes), a line
-  starting with the delimiter that is not exactly the delimiter or close delimiter followed by the
-  first delimiter's newline style (CRLF or LF), and, in the inspected part headers, folded lines,
-  header names that are not tokens, `Content-Transfer-Encoding`, a repeated or unparsable
-  Content-Disposition, a disposition type other than `form-data`, no `name`, a `name` with
-  leading or trailing whitespace (ASP.NET trims it) or an unquoted one not followed by a space or
-  the end, `filename*=`, an unquoted `filename=`, the text `name` or `filename` (after `;`, `,` or
-  whitespace) inside another parameter's quoted value before the real one, a first ` name=`,
-  `;name=` or `name=` (in that order; same for `filename=`) anywhere in the line that is not the real
-  parameter (classic ASP.NET's System.Web search), a non-ASCII byte before the `name` or `filename`
-  parameter, outside their quoted values, or in a value that also holds `=` unless both `name` and
-  `filename` are present and each follows a space (ASP.NET's searches are culture-sensitive),
-  whitespace between `=` and the opening quote of `name` or `filename` (System.Web then reads the
-  quotes as part of the value), or a control byte.
-  A backslash is allowed in a quoted `filename` (IE and IE mode send the client path, such as
-  `C:\Users\a\x.txt`) unless it ends the value or is doubled. Browsers send none of the rest,
-  with two exceptions that are blocked in enforce mode: a file field whose name is not ASCII
-  (`name="名前"; filename="a.txt"`), and a field name ending in a byte 0x85 or 0xA0 (such as `à`
-  in UTF-8), since ASP.NET may decode it as Latin-1 whitespace. Some HTTP libraries also send
-  blocked forms (.NET's `MultipartFormDataContent` sends `filename=x; filename*=utf-8''x`). Part
-  headers past `max_body_bytes` are not checked.
+- Multipart bodies are accepted (sent to AppSec) only in the canonical form browsers, curl and
+  common HTTP client libraries send. AppSec (Go), ASP.NET Core and classic ASP.NET (System.Web)
+  parse multipart differently, so any other shape could hide a form field from AppSec or rename
+  it; it is a detection (blocked unless `log_only`, event reason "multipart body not in canonical
+  form"). Any Content-Type starting with `multipart` is checked. Accepted means all of:
+  - Content-Type exactly `multipart/form-data; boundary=B`, optionally with `; charset=utf-8`
+    (case-insensitive; the space after `;` is optional, Spring omits it). B is 1-70 RFC 2046
+    characters (letters, digits and `'()+_,-./:=?`, no space), quoted or unquoted; an unquoted B
+    uses only letters, digits and `'+_-.` and must come last.
+  - The body starts with `--B` CRLF (no preamble), and `--B` appears only right after a CRLF,
+    followed by CRLF (next part) or `--` (close). After the close only one optional CRLF.
+  - Part headers are CRLF lines (at most 8 KB per part): exactly one `Content-Disposition:
+    form-data; name=N`, optionally followed by `; filename=F` and then (only after a non-empty F)
+    `; filename*=utf-8''F` with F percent-encoded (.NET `HttpClient`), each `; ` with one space;
+    at most one `Content-Type` whose only allowed parameter is `charset=utf-8`, `us-ascii` or
+    `iso-8859-1` (space after `;` optional); at most one `Content-Length` (digits only: OkHttp,
+    Guzzle, Spring); at most one `Content-Transfer-Encoding: 8bit` or `binary` (Apache
+    HttpClient).
+  - N and F are double-quoted with no backslash or control byte, or unquoted tokens. N is not
+    empty, has no `=` and no leading or trailing whitespace (ASP.NET trims it, Go does not). F has
+    no `=?` (ASP.NET Core decodes an RFC 2047 `=?utf-8?B?...?=` filename, Go does not). A quoted N
+    or F does not end in a byte 0x80 or above (System.Web decodes part headers with the request
+    encoding, and in shift_jis, gbk, big5 or euc-kr such a byte can swallow the closing quote).
+  - A form field (no `filename`, or `filename=""`) does not start with a byte-order mark (UTF-8,
+    UTF-16 or UTF-32), and is all ASCII when its part charset is `us-ascii` or `iso-8859-1`
+    (ASP.NET Core decodes it with that charset, Go keeps the bytes).
+
+  So these are rejected: other `multipart/*` types; extra, duplicate or RFC 2231 (`boundary*`,
+  `name*`, a lone `filename*`, or one that differs from `filename`) parameters; a preamble,
+  leading CRLF, transport padding after a delimiter, bare LF line endings, `--B` in mid-line or
+  after a bare LF; any other part header (`Content-Transfer-Encoding: quoted-printable` or
+  `base64` included), folded or repeated headers, control bytes; empty names; part charsets such
+  as `utf-16`, `utf-7` or `windows-1252`; an epilogue; a body with no close delimiter, unless the
+  body was cut at `max_body_bytes` (or its read timed out or failed): then only the inspected
+  prefix is judged. A body with no parts (`--B--`) is rejected too.
+  Known legitimate senders that are blocked: .NET `HttpClient` with a non-ASCII file name (it
+  writes `filename="=?utf-8?B?...?="`), any client whose field name or file name ends in a
+  non-ASCII character (for example a Japanese name with no ASCII extension), Internet Explorer and
+  IE mode (the client path in `filename` has backslashes), and Apache HttpClient text parts with
+  non-ASCII text in its default `ISO-8859-1` charset. If an application needs another multipart
+  shape, set `log_only: true`, or have an administrator remove the module
+  (`CrowdSecAppSecBouncer`) for that site or path in `applicationHost.config` (a `<location>` with
+  `<remove>`) and protect it another way.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
   5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. A refused
   loopback connect takes about 2 s on Windows (SYN retries) whatever `appsec_timeout_ms` is, so

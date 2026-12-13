@@ -509,6 +509,7 @@ private:
         DWORD bodyLen = 0;
         std::string bodyNote;
         bool readTimedOut = false;
+        bool bodyCut = true;  // only a prefix (maybe none) of the body was read: a multipart close may be missing
         const char* readFailure = nullptr;  // the body could not be read in full: inspect what arrived
         std::string cl = Known(raw, HttpHeaderContentLength);
         unsigned long contentLength = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
@@ -597,8 +598,10 @@ private:
             }
             *bodyHeld = false;
             // No Content-Length and not chunked is an HTTP/2 body of unknown length: cap reached counts as truncated.
-            if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength == 0 || contentLength > bodyLen))
-                bodyNote = " body=truncated-to-max_body_bytes";
+            bool capped = bodyLen == g_cfg.max_body_bytes && (chunked || contentLength == 0 || contentLength > bodyLen);
+            if (capped) bodyNote = " body=truncated-to-max_body_bytes";
+            // A timed-out or failed read was cut short too (it gets 408 or the failure action anyway).
+            bodyCut = capped || readTimedOut || readFailure != nullptr;
             if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
             // Returning here would skip the URI and headers too, a bypass any client can trigger by
             // cutting its body short: inspect what arrived; a 403 blocks, anything else is the failure action.
@@ -620,10 +623,11 @@ private:
                           (bodyLen && csb::UnsafeBodyEncoding(
                                           std::string_view(static_cast<const char*>(body), bodyLen)));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
-        // files; a multipart body they might read differently is a detection.
+        // files; a multipart body not in the canonical form browsers send is a detection.
         bool badMultipart =
             hasBody && csb::UnsafeMultipart(ct, bodyLen ? std::string_view(static_cast<const char*>(body), bodyLen)
-                                                        : std::string_view());
+                                                        : std::string_view(),
+                                            bodyCut);
         // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
         bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
         // Client X-Crowdsec-Appsec-* headers never reach AppSec (they would spoof its inputs) but do reach the app.
@@ -689,8 +693,7 @@ private:
                         std::string(block ? "blocked" : "detected (log_only, not blocked)") +
                             (badCharset ? ": charset AppSec cannot read (Content-Type, x-up-devcap-post-charset or body BOM/XML encoding)"
                                           " content_type=" + Cap(ct)
-                             : badMultipart ? ": multipart Content-Type or part header that AppSec and ASP.NET may read"
-                                              " differently content_type=" + Cap(ct)
+                             : badMultipart ? ": multipart body not in canonical form content_type=" + Cap(ct)
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
                              : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
