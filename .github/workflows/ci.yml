@@ -31,8 +31,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Build Release /MT DLLs and run unit tests
-        shell: cmd
-        run: build.cmd
+        shell: pwsh
+        run: ./build.cmd
       - name: SHA256SUMS
         shell: pwsh
         run: |

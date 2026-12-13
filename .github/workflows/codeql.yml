@@ -72,8 +72,8 @@ jobs:
           queries: security-extended
       - name: Build (same script as CI)
         if: matrix.build-mode == 'manual'
-        shell: cmd
-        run: build.cmd
+        shell: pwsh
+        run: ./build.cmd
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:${{ matrix.language }}
