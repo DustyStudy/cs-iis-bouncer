@@ -7,7 +7,8 @@ What it builds: a small VPC with one public subnet, a security group that allows
 from `allowed_cidr` only (no 22/3389; shell access is SSM Session Manager), a KMS key (rotation on,
 7-day deletion window) for the EBS root volume and the artifact bucket, an artifact bucket (SSE-KMS,
 versioned, TLS-only, access logs to a separate SSE-S3 log bucket), and one `t3.medium` with IMDSv2
-and an instance role limited to SSM plus reading that bucket.
+and an instance role limited to the SSM Agent channel APIs (not `AmazonSSMManagedInstanceCore`) plus
+reading the four artifact keys, with `kms:Decrypt` only via S3 for that bucket.
 
 At first boot `user_data` pulls `setup.ps1` from the bucket and runs it as SYSTEM. It installs IIS
 with ASP.NET 4.x, adds a self-signed cert and an HTTPS binding, installs CrowdSec 1.8.3 from the

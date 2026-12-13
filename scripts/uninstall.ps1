@@ -14,12 +14,22 @@ $ConfigPath = Join-Path $env:ProgramData 'CrowdSec\bouncers\crowdsec-iis-bouncer
 $AppCmd     = Join-Path $env:windir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
 
+$left = @()  # what could not be removed; listed at the end, with exit code 1
 if (Test-Path $AppCmd) {
+    $sections = 'system.webServer/modules', 'system.webServer/globalModules'
     foreach ($n in $Name, "${Name}32") {
-        & $AppCmd set config /section:system.webServer/modules "/-[name='$n']" /commit:apphost | Out-Null
-        & $AppCmd set config /section:system.webServer/globalModules "/-[name='$n']" /commit:apphost | Out-Null
+        foreach ($s in $sections) {
+            & $AppCmd set config "/section:$s" "/-[name='$n']" /commit:apphost | Out-Null
+            # Non-zero also when the entry is already absent; the listing below decides.
+            if ($LASTEXITCODE -ne 0) { Write-Verbose "appcmd removal of $n from $s exited $LASTEXITCODE" }
+        }
     }
-    Write-Host 'Removed IIS module registration'
+    foreach ($s in $sections) {
+        $out = & $AppCmd list config "/section:$s" | Out-String
+        if ($LASTEXITCODE -ne 0) { $left += "IIS module registration: could not list $s (appcmd exit $LASTEXITCODE)" }
+        elseif ($out -match "name=`"$Name") { $left += "IIS module registration: $Name is still in $s" }
+    }
+    if (-not $left) { Write-Host 'Removed IIS module registration' }
 }
 
 Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
@@ -38,18 +48,39 @@ if ((Test-Path $AppCmd) -and ($paths | Where-Object { Test-Path $_ })) {
 try {
     foreach ($p in $paths) {
         if (Test-Path $p) { Remove-Item -Recurse -Force $p -ErrorAction Continue }
-        if (Test-Path $p) { Write-Warning "Could not delete $p (in use). Run iisreset /stop, delete it, then iisreset /start." }
+        if (Test-Path $p) { $left += "$p (in use? Run iisreset /stop, delete it, then iisreset /start)" }
     }
 } finally {
     if ($iisStopped) { iisreset /start | Out-Null; Write-Host 'IIS started again' }
 }
 
 if ($RemoveConfig) {
-    Remove-Item -Force $ConfigPath -ErrorAction SilentlyContinue
-    # cmd /c keeps cscli's stderr (bouncer already gone) from stopping the script.
-    if (Test-Path $Cscli) { cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer >nul 2>&1" }
-    Write-Host 'Removed config and CrowdSec bouncer entry'
+    if (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force -ErrorAction Continue }
+    if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
+    else { Write-Host "Removed $ConfigPath" }
+    if (Test-Path $Cscli) {
+        # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
+        # already gone, so the list afterwards decides.
+        $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
+        if ($LASTEXITCODE -ne 0) { Write-Verbose "cscli bouncers delete exited $LASTEXITCODE`: $out" }
+        $json = cmd /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String
+        $names = $null  # stays $null when the list cannot be read
+        if ($LASTEXITCODE -eq 0) {
+            try { $names = @($json | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object { $_.name }) }
+            catch { Write-Verbose "cscli bouncers list output is not JSON: $json" }
+        }
+        if ($null -eq $names) { $left += "CrowdSec bouncer crowdsec-iis-bouncer: could not check, cscli bouncers list failed" }
+        elseif ($names -contains 'crowdsec-iis-bouncer') {
+            $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: $($out.Trim())"
+        } else { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
+    } else {
+        Write-Warning "$Cscli not found: bouncer entry crowdsec-iis-bouncer not deleted."
+    }
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"
+}
+if ($left) {
+    Write-Warning "Uninstall incomplete. Still present:`n  $($left -join "`n  ")"
+    exit 1
 }
 Write-Host 'Done.'

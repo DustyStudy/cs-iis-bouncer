@@ -28,6 +28,11 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   through uninspected whenever the CrowdSec AppSec engine is down, slow (past
   `appsec_timeout_ms`) or rejects the API key. Set `appsec_failure_action: ban` if you prefer
   failing closed (an AppSec outage then blocks every request).
+  With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
+  WinHTTP failure) and when a request body cannot be read completely. A missing or unreadable
+  config file, or a missing `api_key`, disables the module: every request passes uninspected,
+  and only an error event (1003) at app-pool start tells you.
+- A request whose body cannot be put back after inspection gets 500, also in `log_only` mode.
 - **It starts in `log_only: true`**: nothing is blocked until you turn that off.
 - When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read,
   further requests with a body get 503 (in `log_only` mode they pass uninspected).

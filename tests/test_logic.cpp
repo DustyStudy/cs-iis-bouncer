@@ -215,6 +215,18 @@ int main() {
     CHECK(MapStatus(500) == Verdict::Failure);
     CHECK(MapStatus(0) == Verdict::Failure);
     CHECK(MapStatus(404) == Verdict::Failure);
+    // Redirects are not followed, so a 3xx from AppSec is a failure, never an allow.
+    CHECK(MapStatus(301) == Verdict::Failure);
+    CHECK(MapStatus(302) == Verdict::Failure);
+    CHECK(MapStatus(307) == Verdict::Failure);
+    CHECK(MapStatus(308) == Verdict::Failure);
+
+    // Premature EOF: only a known Content-Length that was not reached.
+    CHECK(PrematureEof(100, false, 40));
+    CHECK(!PrematureEof(100, false, 100));
+    CHECK(!PrematureEof(100, true, 40));  // chunked: EOF is the end
+    CHECK(!PrematureEof(0, false, 0));    // no Content-Length (HTTP/2): EOF is the end
+    CHECK(!PrematureEof(0, false, 7));
 
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;

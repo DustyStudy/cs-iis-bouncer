@@ -50,4 +50,8 @@ enum class Verdict { Allow, Block, Failure };
 // Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict.
 Verdict MapStatus(unsigned status);
 
+// True when the request body ended (EOF) after bodyLen bytes while a Content-Length (not chunked)
+// promised more: the part read must not be inspected as if it were the whole body.
+bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen);
+
 }  // namespace csb

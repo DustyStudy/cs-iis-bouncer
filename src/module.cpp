@@ -24,6 +24,9 @@ enum EventId : DWORD { kEvBlocked = 1000, kEvDetected = 1001, kEvFailure = 1002,
 
 csb::Config g_cfg;
 bool g_enabled = false;
+// The config was read (so appsec_failure_action is known) but the AppSec client could not be set up:
+// every request then gets the failure action instead of passing silently.
+bool g_initFailed = false;
 HINTERNET g_session = nullptr;
 HINTERNET g_connect = nullptr;
 std::wstring g_path;
@@ -60,6 +63,7 @@ struct LogLimit {
 LogLimit g_verdictLog;  // events 1000/1001
 LogLimit g_busyLog;     // too many concurrent body reads
 LogLimit g_slowBodyLog; // body read deadline reached and the request not blocked
+LogLimit g_bodyLostLog; // InsertEntityBody failed, request answered 500
 
 bool ShouldLog(LogLimit* l, LONG64 now, LONG64 windowMs, LONG limit, LONG* suppressed) {
     *suppressed = 0;
@@ -173,7 +177,8 @@ void Init() {
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = ARRAYSIZE(path);
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) {
-        Log(EVENTLOG_ERROR_TYPE, kEvConfig, "appsec_url is not a valid URL; bouncer disabled");
+        g_initFailed = true;
+        Log(EVENTLOG_ERROR_TYPE, kEvConfig, "appsec_url is not a valid URL; appsec_failure_action applies to every request");
         return;
     }
     g_path = path[0] ? path : L"/";
@@ -182,7 +187,9 @@ void Init() {
     g_session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (g_session) g_connect = WinHttpConnect(g_session, host, uc.nPort, 0);
     if (!g_connect) {
-        Log(EVENTLOG_ERROR_TYPE, kEvConfig, "WinHTTP init failed (" + std::to_string(GetLastError()) + "); bouncer disabled");
+        g_initFailed = true;
+        Log(EVENTLOG_ERROR_TYPE, kEvConfig,
+            "WinHTTP init failed (" + std::to_string(GetLastError()) + "); appsec_failure_action applies to every request");
         return;
     }
     g_enabled = true;
@@ -199,7 +206,7 @@ void Shutdown() {
     if (g_eventSource) DeregisterEventSource(g_eventSource);
     g_connect = g_session = nullptr;
     g_eventSource = nullptr;
-    g_enabled = false;
+    g_enabled = g_initFailed = false;
 }
 
 std::string FormatIp(const SOCKADDR* sa) {
@@ -273,8 +280,19 @@ unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen,
     HINTERNET h = WinHttpOpenRequest(g_connect, bodyLen ? L"POST" : L"GET", g_path.c_str(), nullptr,
                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                      g_secure ? WINHTTP_FLAG_SECURE : 0);
+    // Errors before WinHttpSendRequest come from our own config, never the client's bytes, so
+    // ERROR_INVALID_PARAMETER here is remapped to keep CallAndTrack from treating it as a local reject.
     if (!h) {
-        *err = GetLastError();
+        DWORD e = GetLastError();
+        *err = e == ERROR_INVALID_PARAMETER ? ERROR_WINHTTP_INTERNAL_ERROR : e;
+        return 0;
+    }
+    // Never follow a redirect (the API key would go with it) or send/store cookies; a 3xx is a failure.
+    DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    if (!WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof(features))) {
+        DWORD e = GetLastError();
+        *err = e == ERROR_INVALID_PARAMETER ? ERROR_WINHTTP_INTERNAL_ERROR : e;
+        WinHttpCloseHandle(h);
         return 0;
     }
     // shortcut: WinHTTP timeouts are per phase, so the worst case is a few times appsec_timeout_ms.
@@ -365,7 +383,7 @@ REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const cha
     return RQ_NOTIFICATION_FINISH_REQUEST;
 }
 
-// The bouncer itself failed (no memory, exception): apply appsec_failure_action,
+// The bouncer itself failed (no memory, exception, init failure, body read error): apply appsec_failure_action,
 // as for an AppSec failure, since passing would be a bypass a client could trigger. Never throws.
 REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, const std::string& detail) {
     bool block = g_cfg.failure_blocks && !g_cfg.log_only;
@@ -380,7 +398,10 @@ REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, co
 class BouncerModule : public CHttpModule {
 public:
     REQUEST_NOTIFICATION_STATUS OnBeginRequest(IHttpContext* ctx, IHttpEventProvider*) override {
-        if (!g_enabled) return RQ_NOTIFICATION_CONTINUE;
+        if (!g_enabled) {
+            if (g_initFailed) return ApplyFailure(ctx, "bouncer init failed (see event 1003)", std::string());
+            return RQ_NOTIFICATION_CONTINUE;  // no readable config or no api_key: no policy (logged at start)
+        }
         try {
             return Check(ctx);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
@@ -451,6 +472,7 @@ private:
             body = ctx->AllocateRequestMemory(size);
             if (!body) return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri.ip + " uri=" + Cap(ri.uri));
             const char* readFailure = nullptr;
+            unsigned long readHr = 0;
             ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
             while (bodyLen < cap) {
                 if (GetTickCount64() > deadline) {  // a trickled body must not hold a slot for ever
@@ -471,19 +493,36 @@ private:
                 DWORD got = 0;
                 BOOL pending = FALSE;
                 HRESULT hr = req->ReadEntityBody(static_cast<BYTE*>(body) + bodyLen, size - bodyLen, FALSE, &got, &pending);
-                if (FAILED(hr) || got == 0) break;
+                if (hr == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) || (SUCCEEDED(hr) && got == 0)) {
+                    // A part of a body must not be inspected as if it were all of it.
+                    if (csb::PrematureEof(contentLength, chunked, bodyLen)) readFailure = "request body ended before Content-Length";
+                    break;
+                }
+                if (FAILED(hr)) {
+                    readFailure = "cannot read the request body";
+                    readHr = static_cast<unsigned long>(hr);
+                    break;
+                }
                 bodyLen += got;
             }
             if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength > bodyLen))
                 bodyNote = " body=truncated-to-max_body_bytes";
             if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
+            // Put the bytes back before anything else, so a request that continues keeps its body.
             if (bodyLen && FAILED(req->InsertEntityBody(body, bodyLen))) {
-                Log(EVENTLOG_ERROR_TYPE, kEvFailure, "InsertEntityBody failed; request body lost for uri=" + Cap(ri.uri));
+                // The application would get a truncated body, so end the request even in log_only.
+                LONG dropped = 0;
+                if (ShouldLog(&g_bodyLostLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
+                    Log(EVENTLOG_ERROR_TYPE, kEvFailure,
+                        "InsertEntityBody failed; request body lost, request answered 500 ip=" + ri.ip +
+                            " uri=" + Cap(ri.uri) + Suppressed(dropped));
+                return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
             }
             if (readFailure)
                 return ApplyFailure(ctx, readFailure,
                                     " ip=" + ri.ip + " uri=" + Cap(ri.uri) + " body=read-stopped-at-" +
-                                        std::to_string(bodyLen) + "-bytes");
+                                        std::to_string(bodyLen) + "-bytes" +
+                                        (readHr ? " hr=" + std::to_string(readHr) : std::string()));
         }
 
         LARGE_INTEGER t0, t1, freq;
@@ -572,7 +611,19 @@ public:
 }  // namespace
 
 HRESULT __stdcall RegisterModule(DWORD, IHttpModuleRegistrationInfo* info, IHttpServer*) {
-    Init();
+    try {
+        Init();
+    } catch (...) {  // e.g. out of memory: treat as an init failure, never pass silently once a policy was read
+        if (!g_enabled) {
+            g_initFailed = !g_cfg.api_key.empty();
+            try {
+                Log(EVENTLOG_ERROR_TYPE, kEvConfig,
+                    g_initFailed ? "unexpected error during init; appsec_failure_action applies to every request"
+                                 : "unexpected error during init; bouncer disabled, all requests pass");
+            } catch (...) {
+            }
+        }
+    }
     auto* factory = new (std::nothrow) BouncerFactory();
     if (!factory) return E_OUTOFMEMORY;
     HRESULT hr = info->SetRequestNotifications(factory, RQ_BEGIN_REQUEST, 0);

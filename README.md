@@ -149,7 +149,18 @@ the app pools recycle.
   AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
   local ports and make connects fail; so a client cannot trip the breaker with timeouts.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when
-  it blocks), not a silent pass.
+  it blocks), not a silent pass. So does a request body that cannot be read (a read error, or the
+  body ending before its `Content-Length`): the part read is not inspected as if it were the whole
+  body; when the request continues, its body is put back first. If the body cannot be put back,
+  the request gets 500 (also with `log_only: true`, since the application would see a truncated
+  body), logged as event 1002 at most once a minute.
+- If the module cannot start its AppSec client (`appsec_url` is not a valid URL, WinHTTP fails,
+  or an internal error during start-up), every request gets `appsec_failure_action` (503 with
+  `ban` and `log_only: false`), and event 1002 is logged at most once a minute. If the config file
+  cannot be read or has no `api_key`, there is no policy to apply: the module is **disabled and
+  every request passes uninspected**; only event 1003 at app-pool start says so. Watch for it.
+- AppSec redirects are never followed and no cookies are sent to or kept from it; a 3xx (or
+  any status other than 200 and 403) from AppSec is an AppSec failure.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
   through uninspected. Watch event 1002.
 - Responses served from the http.sys kernel cache (static files) never reach the module.

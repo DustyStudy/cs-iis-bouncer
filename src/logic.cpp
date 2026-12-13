@@ -304,4 +304,8 @@ Verdict MapStatus(unsigned status) {
     return Verdict::Failure;  // 401 bad key, 500 engine error, 0 timeout/unreachable, anything unexpected
 }
 
+bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
+    return !chunked && bodyLen < contentLength;
+}
+
 }  // namespace csb
