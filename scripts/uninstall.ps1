@@ -26,10 +26,13 @@ Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -Error
 Remove-Item -Recurse -Force 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\crowdsec-iis-bouncer' -ErrorAction SilentlyContinue
 
 # Worker processes may hold the DLL for a moment after the config change.
-for ($i = 0; $i -lt 10 -and (Test-Path $InstallDir); $i++) {
-    try { Remove-Item -Recurse -Force $InstallDir } catch { Start-Sleep 2 }
+$paths = @($InstallDir) + ('System32', 'SysWOW64' | ForEach-Object { Join-Path $env:windir "$_\inetsrv\crowdsec-iis-bouncer.dll" })
+foreach ($p in $paths) {
+    for ($i = 0; $i -lt 10 -and (Test-Path $p); $i++) {
+        try { Remove-Item -Recurse -Force $p } catch { Start-Sleep 2 }
+    }
+    if (Test-Path $p) { Write-Warning "Could not delete $p (in use). Run iisreset, then delete it." }
 }
-if (Test-Path $InstallDir) { Write-Warning "Could not delete $InstallDir (DLL in use). Run iisreset, then delete it." }
 
 if ($RemoveConfig) {
     Remove-Item -Force $ConfigPath -ErrorAction SilentlyContinue

@@ -30,12 +30,14 @@ $TaskName   = 'CrowdSec hub upgrade'
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
 
-# 1. Binaries
-foreach ($arch in 'x64', 'x86') {
-    $src = Join-Path $SourceDir "$arch\crowdsec-iis-bouncer.dll"
+# 1. Binaries, next to IIS's own modules: 64-bit pools load System32\inetsrv, and WOW64 redirects
+#    32-bit pools to SysWOW64\inetsrv. One module entry then serves both, with no spaces in its path.
+New-Item -ItemType Directory -Force $InstallDir | Out-Null
+foreach ($t in @(@{ arch = 'x64'; dir = 'System32' }, @{ arch = 'x86'; dir = 'SysWOW64' })) {
+    $src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
     if (-not (Test-Path $src)) { throw "Missing $src. Run build.cmd first." }
-    New-Item -ItemType Directory -Force (Join-Path $InstallDir $arch) | Out-Null
-    Copy-Item $src (Join-Path $InstallDir $arch) -Force
+    $dst = Join-Path $env:windir "$($t.dir)\inetsrv"
+    if (Test-Path $dst) { Copy-Item $src $dst -Force }
 }
 
 # 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
@@ -84,17 +86,21 @@ New-Item -Force $evKey | Out-Null
 New-ItemProperty -Force $evKey -Name EventMessageFile -PropertyType ExpandString `
     -Value '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll' | Out-Null
 
-# 4. IIS module: 64-bit pools load the x64 DLL, 32-bit pools the x86 one. lockItem stops a
-#    site's web.config from removing it.
-function Invoke-AppCmd { & $AppCmd @args | Out-Null; $LASTEXITCODE }
-foreach ($m in @(@{ n = $Name; arch = 'x64'; pc = 'bitness64' }, @{ n = "${Name}32"; arch = 'x86'; pc = 'bitness32' })) {
-    $img = Join-Path $InstallDir "$($m.arch)\crowdsec-iis-bouncer.dll"
-    Invoke-AppCmd set config -section:system.webServer/modules "/-[name='$($m.n)']" /commit:apphost | Out-Null
-    Invoke-AppCmd set config -section:system.webServer/globalModules "/-[name='$($m.n)']" /commit:apphost | Out-Null
-    if (Invoke-AppCmd set config -section:system.webServer/globalModules "/+[name='$($m.n)',image='$img',preCondition='$($m.pc)']" /commit:apphost) { throw "appcmd globalModules failed for $($m.n)" }
-    if (Invoke-AppCmd set config -section:system.webServer/modules "/+[name='$($m.n)',preCondition='$($m.pc)',lockItem='true']" /commit:apphost) { throw "appcmd modules failed for $($m.n)" }
-    Write-Host "Registered IIS module $($m.n) ($($m.pc))"
+# 4. IIS module, registered for all sites. lockItem stops a site's web.config from removing it.
+function Invoke-AppCmd {
+    $out = & $AppCmd @args 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "appcmd $($args -join ' ') failed ($LASTEXITCODE): $out" }
 }
+function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is not an error
+    & $AppCmd set config -section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null
+}
+foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype installs
+    Remove-AppCmdEntry system.webServer/modules $n
+    Remove-AppCmdEntry system.webServer/globalModules $n
+}
+Invoke-AppCmd set config -section:system.webServer/globalModules "/+[name='$Name',image='%windir%\System32\inetsrv\crowdsec-iis-bouncer.dll']" /commit:apphost
+Invoke-AppCmd set config -section:system.webServer/modules "/+[name='$Name',lockItem='true']" /commit:apphost
+Write-Host "Registered IIS module $Name"
 
 # 5. Daily hub update so new virtual-patching rules arrive without manual work.
 $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'

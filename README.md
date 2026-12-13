@@ -65,7 +65,8 @@ component.
    ```
 
    This creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`), writes the
-   config in log-only mode, registers the module for all sites (x64 and x86 app pools; locked so
+   config in log-only mode, copies the DLLs to `System32\inetsrv` (x64) and `SysWOW64\inetsrv`
+   (x86), registers the module for all sites (locked so
    a site's web.config cannot remove it),
    and adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`,
    `cscli hub upgrade`, restart CrowdSec only if something changed), because CrowdSec on Windows does not update its
