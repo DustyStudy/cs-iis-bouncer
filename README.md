@@ -145,6 +145,17 @@ it, so AppSec gets the URI without that segment. The hub NemesIIS rule still mat
 Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and runs `test_logic.exe` (config parsing,
 AppSec header building, verdict mapping) for each architecture.
 
+```powershell
+.\tests\check-scripts.ps1
+```
+
+Checks that the install scripts parse and that `install.ps1` passes appcmd its arguments intact
+(needs `python` on PATH as a stand-in for appcmd). CI (`.github/workflows/ci.yml`) runs the build,
+the unit tests and this check under PowerShell 7 and 5.1 on every pull request.
+
+Integration tests (IIS + CrowdSec, see [Tested](#tested)) are manual: they need admin rights and
+a local CrowdSec AppSec engine.
+
 ## License
 
 MIT. Prior art: the IIS module of [ModSecurity v2](https://github.com/owasp-modsecurity/ModSecurity/tree/v2/master/iis).
