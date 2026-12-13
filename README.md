@@ -118,6 +118,24 @@ IIS_IUSRS. Changes apply when the app pools recycle.
 - Windows Server 2012 / 2012 R2 are untested until someone runs it there. The DLLs use the
   static CRT and only Windows 8.1-era APIs, so they need no VC++ redistributable.
 
+## Tested
+
+Only on Windows 11 with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3 (64-bit app pool), on 2026-12-13.
+Windows Server 2012 / 2012 R2 and 32-bit app pools are untested.
+
+| Check | `log_only: false` | `log_only: true` |
+|---|---|---|
+| CrowdSec hub NemesIIS test request | 403 from the module (event 1000) | passes the module (event 1001); ASP.NET itself then answers 400 |
+| `iisstart.htm`, `default.aspx`, cookieless `(S(...))` URL | 200 | 200 |
+| POST 1 KB / 100 KB / 100 KB chunked to an ASP.NET page | 200, page receives all 1024 / 102400 / 102400 bytes | same |
+| Double-encoded NemesIIS variant (missed by the CrowdSec rule) | 404.11 from IIS request filtering | same |
+
+Added latency per request, local AppSec, 200 requests each: about 2 ms on average
+(static file 1.83 → 3.52 ms, ASP.NET page 2.30 → 4.58 ms).
+
+ASP.NET's cookieless-session filter removes `(X(...))` from the URL before this module sees
+it, so AppSec gets the URI without that segment. The hub NemesIIS rule still matched.
+
 ## Build and test
 
 ```powershell
