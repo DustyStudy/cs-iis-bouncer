@@ -300,6 +300,95 @@ int main() {
         CHECK(qe.size() == 1);
     }
 
+    // Multipart: Go's mime parser (AppSec) and ASP.NET must pick the same boundary and the same file parts.
+    {
+        const std::string mp = "multipart/form-data; boundary=";
+        const std::string field = "--b1\r\nContent-Disposition: form-data; name=\"cmd\"\r\n\r\nx\r\n--b1--\r\n";
+        CHECK(!UnsafeMultipart("application/json", ""));
+        CHECK(!UnsafeMultipart(mp + "b1", field));
+        CHECK(!UnsafeMultipart("Multipart/Form-Data; boundary=\"b1\"; charset=utf-8", field));
+        CHECK(!UnsafeMultipart(mp + "----WebKitFormBoundary7MA4YWxkTrZu0gW", ""));
+        CHECK(!UnsafeMultipart(mp + "b1 ; charset=utf-8", field));
+        CHECK(!UnsafeMultipart(mp + "\"a b:c\"", ""));
+        CHECK(UnsafeMultipart(mp + "a@b", ""));                      // Go rejects '@' unquoted
+        CHECK(UnsafeMultipart(mp + "x; BOUNDARY=x", ""));           // duplicate: Go rejects
+        CHECK(UnsafeMultipart(mp + "x;y", ""));                     // ASP.NET "x;y", Go error
+        CHECK(UnsafeMultipart(mp + "x;charset=utf-8", ""));         // ASP.NET "x;charset=utf-8", Go "x"
+        CHECK(UnsafeMultipart(mp + "x,y", ""));
+        CHECK(UnsafeMultipart("multipart/form-data", ""));
+        CHECK(UnsafeMultipart(mp, ""));
+        CHECK(UnsafeMultipart(mp + "\"a\\b\"", ""));
+        CHECK(UnsafeMultipart(mp + "\"a@b\"", ""));                 // not a bchar
+        CHECK(UnsafeMultipart("multipart/form-data; boundary*=utf-8''x", ""));
+        CHECK(UnsafeMultipart("multipart/form-data; a=\"boundary=y\"; boundary=x", ""));
+        CHECK(UnsafeMultipart("multipart/form-data; a=\"; boundary=y\"; boundary=x", ""));
+        CHECK(!UnsafeMultipart("multipart/form-data; boundary=\"x\"; a=\"boundary=y\"", ""));  // both take x
+        CHECK(UnsafeMultipart("multipart/form-data; boundary=x; foo=a@b", ""));
+        // Part headers.
+        auto part = [](const std::string& cd) { return "--b1\r\n" + cd + "\r\n\r\nx\r\n--b1--\r\n"; };
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"")));
+        CHECK(!UnsafeMultipart(mp + "b1", part("content-disposition: form-data; name=filename")));
+        CHECK(!UnsafeMultipart(mp + "b1", "--b1\nContent-Disposition: form-data; name=\"a\"\n\nx\n--b1--\n"));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\"; filename*=UTF-8''x")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\"; filename=x")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\"\r\n filename=\"x\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\n"
+                                              "Content-Disposition: form-data; name=\"b\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a\\\"; filename=\"x\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition : form-data; name=\"a\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("garbage")));
+        // Later parts are checked too; a delimiter not at a line start and a header line cut by the cap are not.
+        CHECK(UnsafeMultipart(mp + "b1", field.substr(0, field.size() - 8) + part("Content-Disposition: form-data; "
+                                                                                 "name=\"c\"; filename=x")));
+        CHECK(!UnsafeMultipart(mp + "b1", "x--b1\r\n filename=x\r\n"));
+        CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; filename*=x"));
+        std::string many;
+        for (int i = 0; i < 20000; ++i) many += "--b1\na: --b1\n\n";  // each block read once: linear
+        CHECK(!UnsafeMultipart(mp + "b1", many));
+        // ASP.NET finds name/filename by text search inside quoted values; Go parses the parameters.
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\"; x=\"a filename b\"; "
+                                              "filename=\"f.txt\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; x=\"a name=cmd b\"; name=\"safe\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a filename=x\"")));
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"my name.txt\"")));
+        // Field names: required, not trimmed by ASP.NET, unquoted only up to a space; type form-data only.
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; filename=\"a.txt\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\" cmd\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"cmd\xC2\xA0\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"\xE3\x80\x80" "cmd\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=cmd;filename=\"x\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: attachment; name=\"cmd\"")));
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: Form-Data; name=\"\xE5\x90\x8D\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"\xE5\x90\x8D\"; filename=\"a\"")));
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"\xE5\x90\x8D.txt\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a\x01\"")));
+        // IE and IE mode send the client path; a backslash before '"' or another one is still unsafe.
+        CHECK(!UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; "
+                                               "filename=\"C:\\Users\\a\\x.txt\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"a\\\\b\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\"; filename=\"a\\\"")));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"f\\x\"")));
+        // Delimiter framing: Go and ASP.NET must split the body at the same lines.
+        CHECK(UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nx\r\n--b1 \r\n"
+                                         "Content-Disposition: form-data; name=\"z\"; filename=\"a\"\r\n\r\n' OR 1=1--"));
+        CHECK(UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1--junk\r\n"
+                                         "--b1\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\ny\r\n--b1--\r\n"));
+        CHECK(UnsafeMultipart(mp + "b1", "--b1\nContent-Disposition: form-data; name=\"a\"\n\nx\r\n--b1\r\n"
+                                         "Content-Disposition: form-data; name=\"b\"\r\n\r\ny\r\n--b1--\r\n"));
+        CHECK(UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\n--b1\r\n"
+                                         "Content-Disposition: form-data; name=\"b\"\r\n\r\ny\r\n--b1--\r\n"));
+        CHECK(UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n"
+                                         "Content-Transfer-Encoding: quoted-printable\r\n\r\n\x01\r\n--b1--\r\n"));
+        CHECK(UnsafeMultipart(mp + "b1", part("Content-Disposition: form-data; name=\"a\"\r\nX{: y")));
+        CHECK(UnsafeMultipart(mp + "b1", "--b1\r\n" + field));            // "--b1" as a header line: Go error
+        CHECK(UnsafeMultipart(mp + "b1", "preamble\r\n--b1x\r\n"));       // strict: any line starting with the delimiter
+        CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1-"));
+        CHECK(!UnsafeMultipart(mp + "b1", "--b1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nx\r\n--b1\r"));
+        CHECK(!UnsafeMultipart(mp + "b1", field + "epilogue\r\n--b1 \r\n"));  // after the close: both stop
+        // ASP.NET trims the boundary.
+        CHECK(UnsafeMultipart(mp + "\" x\"", "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\ny\r\n--x--\r\n"));
+    }
+
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;
 }

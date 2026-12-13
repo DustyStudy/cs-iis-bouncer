@@ -163,15 +163,40 @@ the app pools recycle.
   Bodies above) adds up to 3x more while AppSec is asked, so a form request peaks at about 4x.
 - A charset declared inside a multipart part's own headers is not checked; only the request's
   `Content-Type` charset is.
+- Multipart bodies: AppSec (Go) and ASP.NET parse them differently, so a body they could split into
+  different form fields or give a field different names is a detection (blocked unless
+  `log_only`): a `multipart/` Content-Type without exactly one `boundary` parameter of RFC 2046
+  characters (no leading or trailing space; an unquoted one must end the header or be followed by
+  a space), any parameter syntax Go rejects (duplicates, `name*`, backslash in quotes), a line
+  starting with the delimiter that is not exactly the delimiter or close delimiter followed by the
+  first delimiter's newline style (CRLF or LF), and, in the inspected part headers, folded lines,
+  header names that are not tokens, `Content-Transfer-Encoding`, a repeated or unparsable
+  Content-Disposition, a disposition type other than `form-data`, no `name`, a `name` with
+  leading or trailing whitespace (ASP.NET trims it) or an unquoted one not followed by a space or
+  the end, `filename*=`, an unquoted `filename=`, the text `name` or `filename` (after `;`, `,` or
+  whitespace) inside another parameter's quoted value before the real one, a non-ASCII byte before
+  the `name` or `filename` parameter (ASP.NET's search is culture-sensitive), or a control byte.
+  A backslash is allowed in a quoted `filename` (IE and IE mode send the client path, such as
+  `C:\Users\a\x.txt`) unless it ends the value or is doubled. Browsers send none of the rest,
+  with two exceptions that are blocked in enforce mode: a file field whose name is not ASCII
+  (`name="名前"; filename="a.txt"`), and a field name ending in a byte 0x85 or 0xA0 (such as `à`
+  in UTF-8), since ASP.NET may decode it as Latin-1 whitespace. Some HTTP libraries also send
+  blocked forms (.NET's `MultipartFormDataContent` sends `filename=x; filename*=utf-8''x`). Part
+  headers past `max_body_bytes` are not checked.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
-  5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. Timeouts and
+  5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. A refused
+  loopback connect takes about 2 s on Windows (SYN retries) whatever `appsec_timeout_ms` is, so
+  while the engine is stopped the requests that probe it (the first 5, then 5 every 10 s, plus any
+  in flight with them) wait about 2 s each; a timeout while still connecting counts as refused.
+  Timeouts and
   error statuses from AppSec fail only that request. Connection errors do not count while any
   AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
   local ports and make connects fail; so a client cannot trip the breaker with timeouts.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when
   it blocks), not a silent pass. So does a request body that cannot be read (a read error, or the
-  body ending before its `Content-Length`): the part read is not inspected as if it were the whole
-  body; when the request continues, its body is put back first. If the body cannot be put back,
+  body ending before its `Content-Length`): the URI, headers and the part that arrived are still
+  sent to AppSec and a 403 blocks; otherwise the failure action applies, since the part read is not
+  the whole body. When the request continues, its body is put back first. If the body cannot be put back,
   the request gets 500 (also with `log_only: true`, since the application would see a truncated
   body), logged as event 1002 at most once a minute.
 - If the module cannot start its AppSec client (`appsec_url` is not a valid URL, WinHTTP fails,

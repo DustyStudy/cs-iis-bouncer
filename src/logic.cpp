@@ -384,6 +384,209 @@ bool UnsafeDevcapCharset(const Headers& headers) {
     return found > 1 || unsafe;
 }
 
+namespace {
+bool IsTokenChar(char c) {
+    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    return alnum || std::string("!#$%&'*+-.^_`|~").find(c) != std::string::npos;
+}
+
+size_t SkipWs(const std::string& s, size_t i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return i;
+}
+
+size_t TokenEnd(const std::string& s, size_t i) {
+    while (i < s.size() && IsTokenChar(s[i])) ++i;
+    return i;
+}
+
+struct Param {
+    std::string name, value;  // name lower-cased
+    bool quoted = false;
+    size_t start = 0, end = 0;  // index of the name, index just past the value
+};
+
+// Reads "; name=value" parameters from s[i] to the end, stricter than Go's mime.ParseMediaType: false on
+// anything Go rejects or reads differently from ASP.NET (duplicates, RFC 2231 "name*", backslash escapes).
+// fileBackslash allows a backslash in a quoted filename (IE and IE mode send "C:\dir\x.txt"): both still
+// see a file, unless it comes before '"' or another backslash, where Go would end the value elsewhere.
+bool ParseParams(const std::string& s, size_t i, std::vector<Param>* out, bool fileBackslash = false) {
+    for (;;) {
+        i = SkipWs(s, i);
+        if (i == s.size()) return true;
+        if (s[i] != ';') return false;
+        i = SkipWs(s, i + 1);
+        if (i == s.size()) return true;  // Go ignores a trailing ';'
+        size_t e = TokenEnd(s, i);
+        if (e == i) return false;
+        Param p;
+        p.start = i;
+        p.name = Lower(s.substr(i, e - i));
+        if (p.name.find('*') != std::string::npos) return false;
+        for (const Param& q : *out)
+            if (q.name == p.name) return false;
+        i = SkipWs(s, e);
+        if (i == s.size() || s[i] != '=') return false;
+        i = SkipWs(s, i + 1);
+        if (i < s.size() && s[i] == '"') {
+            size_t c = s.find('"', i + 1);
+            if (c == std::string::npos) return false;
+            p.value = s.substr(i + 1, c - i - 1);
+            if (p.value.find('\\') != std::string::npos &&
+                !(fileBackslash && p.name == "filename" && p.value.back() != '\\' &&
+                  p.value.find("\\\\") == std::string::npos))
+                return false;
+            p.quoted = true;
+            i = c + 1;
+        } else {
+            e = TokenEnd(s, i);
+            if (e == i) return false;
+            p.value = s.substr(i, e - i);
+            i = e;
+        }
+        p.end = i;
+        out->push_back(p);
+    }
+}
+
+// One 2- or 3-byte UTF-8 sequence that .NET's Char.IsWhiteSpace (so String.Trim) takes as whitespace.
+bool UnicodeWs(const std::string& s) {
+    if (s == "\xC2\x85" || s == "\xC2\xA0" || s == "\xE1\x9A\x80" || s == "\xE2\x80\xA8" || s == "\xE2\x80\xA9" ||
+        s == "\xE2\x80\xAF" || s == "\xE2\x81\x9F" || s == "\xE3\x80\x80")
+        return true;
+    return s.size() == 3 && s[0] == '\xE2' && s[1] == '\x80' && static_cast<unsigned char>(s[2]) <= 0x8A;
+}
+
+// True when ASP.NET's Trim() could change v. A bare 0x85 or 0xA0 byte counts (NEL and NBSP when the body
+// is decoded as Latin-1), even where it ends a longer UTF-8 character.
+bool TrimChanges(const std::string& v) {
+    if (v.empty()) return false;
+    auto ws = [](unsigned char c) { return c <= ' ' || c == 0x85 || c == 0xA0; };
+    if (ws(static_cast<unsigned char>(v.front())) || ws(static_cast<unsigned char>(v.back()))) return true;
+    for (size_t n = 2; n <= 3 && n <= v.size(); ++n)
+        if (UnicodeWs(v.substr(0, n)) || UnicodeWs(v.substr(v.size() - n))) return true;
+    return false;
+}
+
+// Where ASP.NET's GetAttributeFromHeader finds attr in a lower-cased line, quoted values included: the
+// first match with ';', ',' or whitespace before it and '=' or whitespace after it.
+size_t AspNetAttr(const std::string& lower, const std::string& attr) {
+    for (size_t i = lower.find(attr, 1); i != std::string::npos; i = lower.find(attr, i + attr.size())) {
+        size_t n = i + attr.size();
+        if (n >= lower.size()) break;
+        char p = lower[i - 1], c = lower[n];
+        if ((p == ';' || p == ',' || p == ' ' || p == '\t') && (c == '=' || c == ' ' || c == '\t')) return i;
+    }
+    return std::string::npos;
+}
+
+// A part's Content-Disposition line: Go treats a part as a file (its value not in ARGS_POST) when it
+// finds a filename, ASP.NET only for a quoted filename="..." (RFC 2231 filename* is unknown to it). Both
+// must also read the same field name.
+bool UnsafeDisposition(const std::string& line) {
+    const size_t n = sizeof("content-disposition") - 1;
+    if (line.size() <= n || line[n] != ':') return true;
+    for (char ch : line) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        if ((c < ' ' && c != '\t') || c == 0x7F) return true;
+    }
+    size_t i = SkipWs(line, n + 1);
+    size_t e = TokenEnd(line, i);
+    std::vector<Param> ps;
+    // Go's Part.FormName() is "" unless the type is form-data; ASP.NET ignores the type.
+    if (e == i || Lower(line.substr(i, e - i)) != "form-data" || !ParseParams(line, e, &ps, true)) return true;
+    const Param* name = nullptr;
+    const Param* file = nullptr;
+    for (const Param& p : ps) {
+        if (p.name == "name") name = &p;
+        if (p.name == "filename") file = &p;
+    }
+    if (!name || (file && !file->quoted)) return true;
+    // ASP.NET reads an unquoted value up to a space or ',' and trims a quoted one; Go does neither.
+    if (name->quoted ? TrimChanges(name->value) : (name->end < line.size() && line[name->end] != ' ')) return true;
+    // ASP.NET finds name and filename by text search, quoted values included: the first match must be the
+    // parameter Go reads. Its search is culture-sensitive (ligatures, ignorable characters), so no
+    // non-ASCII byte may come before the later of the two.
+    std::string lower = Lower(line);
+    if (AspNetAttr(lower, "name") != name->start ||
+        AspNetAttr(lower, "filename") != (file ? file->start : std::string::npos))
+        return true;
+    size_t last = file && file->start > name->start ? file->start : name->start;
+    for (size_t k = 0; k < last; ++k)
+        if (static_cast<unsigned char>(line[k]) >= 0x80) return true;
+    return false;
+}
+}  // namespace
+
+bool UnsafeMultipart(const std::string& contentType, std::string_view body) {
+    std::string ct = Trim(contentType);
+    if (!StartsWithI(ct, "multipart/")) return false;
+    size_t i = TokenEnd(ct, 10);
+    std::vector<Param> ps;
+    if (i == 10 || !ParseParams(ct, i, &ps)) return true;
+    const Param* b = nullptr;
+    for (const Param& p : ps)
+        if (p.name == "boundary") b = &p;
+    // ASP.NET searches the header for the text "boundary", quoted values included: the first one must be
+    // the parameter Go reads. ASP.NET also trims the value, so it may not start or end with a space.
+    if (!b || Lower(ct).find("boundary") != b->start || b->value.empty() || b->value.front() == ' ' ||
+        b->value.back() == ' ')
+        return true;
+    for (char c : b->value) {
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && std::string("'()+_,-./:=? ").find(c) == std::string::npos) return true;
+    }
+    // ASP.NET reads an unquoted value up to a space or ',', Go up to any separator ("x;y": "x;y" vs "x").
+    if (!b->quoted && b->end < ct.size() && ct[b->end] != ' ') return true;
+
+    // Delimiter lines, then each part's header block (up to the first empty line). ASP.NET takes a
+    // delimiter only as the exact line ("--b" or "--b--", CR optional); Go also takes one followed by
+    // spaces or tabs, ends a part at "--b-", and fixes CRLF or LF from the first one, so any other
+    // framing could split the body differently. Bytes cut by max_body_bytes are not judged.
+    const std::string delim = "--" + b->value;
+    std::string_view nl;
+    size_t pos = 0;
+    while ((pos = body.find(delim, pos)) != std::string_view::npos) {
+        size_t start = pos, after = pos + delim.size();
+        pos = after;
+        if (start != 0 && body[start - 1] != '\n') continue;  // both read it as content
+        std::string_view rest = body.substr(after);
+        bool final = rest.substr(0, 2) == "--";
+        if (final) rest.remove_prefix(2);
+        std::string_view want = !nl.empty() ? nl : rest.substr(0, 2) == "\r\n" ? "\r\n" : "\n";
+        if (rest.substr(0, want.size()) != want) {
+            if (want.substr(0, rest.size()) == rest || rest == "-") break;  // cut by max_body_bytes
+            return true;
+        }
+        if (final) break;  // both stop here
+        if (nl.empty())
+            nl = want;
+        else if (nl.size() == 2 && body[start - 2] != '\r')
+            return true;  // a delimiter to ASP.NET, content to Go in CRLF mode
+        int dispositions = 0;
+        size_t ls = after + want.size();
+        while (ls < body.size()) {
+            size_t le = body.find('\n', ls);
+            if (le == std::string_view::npos) break;
+            std::string line(body.substr(ls, le - ls));
+            ls = le + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) break;
+            // Go folds a line starting with whitespace into the one before and rejects a name that is not
+            // a token; ASP.NET does neither. Go decodes Content-Transfer-Encoding: quoted-printable (a raw
+            // control byte is then a read error that hides every later field); ASP.NET ignores it.
+            size_t colon = TokenEnd(line, 0);
+            if (colon == 0 || colon == line.size() || line[colon] != ':' ||
+                Lower(line.substr(0, colon)) == "content-transfer-encoding")
+                return true;
+            if (StartsWithI(line, "content-disposition") && (++dispositions > 1 || UnsafeDisposition(line)))
+                return true;
+        }
+        if (ls > pos) pos = ls;  // each header block is read once, so this stays linear
+    }
+    return false;
+}
+
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
     return !chunked && bodyLen < contentLength;
 }

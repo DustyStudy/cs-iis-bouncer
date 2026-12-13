@@ -37,9 +37,13 @@ jobs:
       - name: SHA256SUMS
         shell: pwsh
         run: |
-          Get-ChildItem out/x64/crowdsec-iis-bouncer.dll, out/x86/crowdsec-iis-bouncer.dll | ForEach-Object {
+          $lines = Get-ChildItem out/x64/crowdsec-iis-bouncer.dll, out/x86/crowdsec-iis-bouncer.dll | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(), (Resolve-Path -Relative $_).TrimStart('.', '\', '/').Replace('\', '/')
-          } | Set-Content -Encoding ascii out/SHA256SUMS
+          }
+          # LF only: GNU sha256sum -c (coreutils 8.x) treats a trailing CR as part of the file name.
+          $sums = Join-Path $PWD out/SHA256SUMS
+          [IO.File]::WriteAllText($sums, (($lines -join "`n") + "`n"), [Text.Encoding]::ASCII)
+          if ([IO.File]::ReadAllText($sums).Contains("`r")) { throw 'SHA256SUMS has CR line endings' }
           Get-Content out/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -188,6 +192,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mkdir rel && cp -r artifact rel/out
+          # Prove the documented user check works before publishing.
+          (cd rel && sha256sum -c --strict out/SHA256SUMS)
           (cd rel && zip -r "../crowdsec-iis-bouncer-${GITHUB_REF_NAME}.zip" out)
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
             "crowdsec-iis-bouncer-${GITHUB_REF_NAME}.zip" artifact/SHA256SUMS

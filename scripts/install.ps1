@@ -25,6 +25,10 @@ $ErrorActionPreference = 'Stop'
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
     throw "Run this in 64-bit PowerShell (from a 32-bit host: $env:windir\sysnative\WindowsPowerShell\v1.0\powershell.exe)."
 }
+# The module is x64/x86 only. ARM64 Windows passes the check above (x64 PowerShell runs emulated there), but its
+# native w3wp cannot load an x64 DLL and every app pool would fail. The registry shows the native CPU, not the emulated one.
+$osArch = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+if ($osArch -ne 'AMD64') { throw "This module supports x64 (AMD64) Windows only; this OS is $osArch." }
 
 $Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
@@ -54,6 +58,16 @@ foreach ($t in $Targets) {
     $t.src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
     $t.dst = Join-Path $env:windir "$($t.dir)\inetsrv\crowdsec-iis-bouncer.dll"
     Assert-PeDll $t.src $t.machine
+    # A .bak that differs from the installed DLL is either an incomplete rollback's restore source or the old DLL
+    # left by an install that committed but skipped cleanup (IIS did not start, or it was interrupted). The
+    # transaction below would delete it, so the admin decides. One equal to the DLL is a stale copy.
+    $t.bak = "$($t.dst).bak"
+    if ((Test-Path -LiteralPath $t.bak) -and -not ((Test-Path -LiteralPath $t.dst) -and
+            (Get-FileHash -LiteralPath $t.bak).Hash -eq (Get-FileHash -LiteralPath $t.dst).Hash)) {
+        throw ("$($t.bak) differs from $($t.dst). If the last install warned 'ROLLBACK INCOMPLETE', copy the .bak over the DLL " +
+            "(it is the module that ran before). Otherwise that install completed (for example 'Installed, but IIS did not start') " +
+            "and the .bak is the old module: delete it. Then rerun.")
+    }
 }
 
 # 2. Config (kept if it already exists). Readable only by SYSTEM, Administrators and IIS_IUSRS.
@@ -129,6 +143,25 @@ function Get-ConfigValue([string]$Text, [string]$Key) {
         $v
     }
 }
+# One request with the headers the module sends (logic.cpp). Returns the HTTP status, or 0 when nothing answers.
+function Get-AppsecStatus([string]$Url, [string]$Key) {
+    $resp = $null
+    try {
+        $req = [Net.WebRequest]::Create($Url)
+        $req.Proxy = $null  # like the module: straight to AppSec
+        $req.AllowAutoRedirect = $false
+        $req.Timeout = 5000
+        foreach ($h in @(@('Ip', '127.0.0.1'), @('Uri', '/'), @('Host', 'localhost'), @('Verb', 'GET'), @('Api-Key', $Key))) {
+            $req.Headers.Add("X-Crowdsec-Appsec-$($h[0])", $h[1])
+        }
+        $resp = $req.GetResponse()
+    } catch {
+        $e = $_.Exception
+        while ($e -and -not ($e -is [Net.WebException])) { $e = $e.InnerException }  # PowerShell wraps it
+        if ($e -and $e.Response) { $resp = $e.Response } else { return 0 }
+    }
+    try { [int]$resp.StatusCode } finally { $resp.Close() }
+}
 $fileKey = $null
 if ($ApiKeyFile) {
     $fileKey = ([string](Get-Content -Raw -LiteralPath $ApiKeyFile)).Trim()
@@ -143,6 +176,10 @@ if ($configExisted) {
     $urls = @(Get-ConfigValue $prevText 'appsec_url' | Where-Object { $_ -match '^https?://' })
     $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
     $cfgKey = @(Get-ConfigValue $prevText 'api_key')
+    # The module uses the last api_key line; none (misspelled, bad quoting, a UTF-16 file) or a blank one makes it pass everything.
+    if (-not $cfgKey) { throw "$ConfigPath (kept) has no api_key line the module can read (it reads UTF-8 only). Fix it, or delete it, and rerun." }
+    Assert-ApiKey $cfgKey[-1] "The last api_key line of $ConfigPath (kept)"
+    $key = $cfgKey[-1]  # tested against AppSec at the end
     # A kept config keeps its key and URL: ignoring a different explicit one would leave a stale key that fails open.
     # The same values (a redeploy that passes them every time) are fine.
     $ignored = @()
@@ -290,8 +327,7 @@ max_body_bytes: 65536
     Invoke-AppCmd add backup $Backup
     $backedUp = $true
     foreach ($t in $Targets) {
-        $t.bak = "$($t.dst).bak"
-        Remove-Item -LiteralPath $t.bak -Force -ErrorAction SilentlyContinue  # stale copy from an earlier failed run
+        Remove-Item -LiteralPath $t.bak -Force -ErrorAction SilentlyContinue  # stale copy, equal to the DLL (checked in step 1)
         if (Test-Path -LiteralPath $t.dst) { Copy-Item -LiteralPath $t.dst $t.bak -Force }
     }
     # A loaded module DLL cannot be overwritten: stop IIS while copying (started again in finally).
@@ -356,53 +392,56 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
     $installed = $true
 } catch {
     Write-Warning "Install failed, restoring what it changed: $_"
-    if ($backedUp) {
-        try { Invoke-AppCmd restore backup $Backup }
-        catch { $failed += "IIS config (appcmd restore backup $Backup)"; Write-Warning "Could not restore the IIS config. $_" }
-    }
-    if ($dllsTouched) {
-        if (-not $iisStopped -and $wasUp) {  # fresh install: a recycled w3wp may have loaded the new DLL
-            $iisStopped = $true
-            iisreset /stop | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE)" }
-        }
-        foreach ($t in $Targets) {
-            try {
-                if (Test-Path -LiteralPath $t.bak) { Copy-Item -LiteralPath $t.bak $t.dst -Force }
-                elseif (Test-Path -LiteralPath $t.dst) { Remove-Item -LiteralPath $t.dst -Force }
-            } catch { $failed += "$($t.dst) (copy back $($t.bak), or delete it if there is no .bak)"; Write-Warning "Could not restore $($t.dst). $_" }
-        }
-    }
-    if ($hubTouched) {
-        try {
-            if ($hubExisted) { [IO.File]::WriteAllBytes($hubScript, $prevHub) }
-            elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
-        } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
-    }
-    if ($evTouched) {
-        foreach ($k in $evKeys) {
-            try {
-                if (Test-Path $k) { Remove-Item -Recurse -Force $k }
-                if ($evSaved[$k]) {
-                    # cmd /c: reg import reports success on stderr, which 5.1 + Stop would turn into an error.
-                    cmd /c "reg import `"$($evSaved[$k])`" 2>nul" | Out-Null
-                    if ($LASTEXITCODE -ne 0) { throw "reg import $($evSaved[$k]) failed ($LASTEXITCODE)" }
-                    Remove-Item -LiteralPath $evSaved[$k] -Force
-                }
-            } catch { $failed += "Event Log key $k (reg import $($evSaved[$k]), or delete the key if no file is named)"; Write-Warning "Could not restore $k. $_" }
-        }
-    }
-    if ($configTouched) {
-        try {
-            if ($configExisted) { Write-ConfigFile $ConfigPath $prevConfig }
-            elseif (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force }
-        } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
-    }
-    if ($bouncerAdded) {  # its key was only in the config, which is gone again
-        $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
-        if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
-    }
 } finally {
+    # The rollback and its report are here, not in catch: Ctrl+C (a pipeline stop) skips catch blocks, only finally runs.
+    if (-not $installed) {
+        if ($backedUp) {
+            try { Invoke-AppCmd restore backup $Backup }
+            catch { $failed += "IIS config (appcmd restore backup $Backup)"; Write-Warning "Could not restore the IIS config. $_" }
+        }
+        if ($dllsTouched) {
+            if (-not $iisStopped -and $wasUp) {  # fresh install: a recycled w3wp may have loaded the new DLL
+                $iisStopped = $true
+                iisreset /stop | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE)" }
+            }
+            foreach ($t in $Targets) {
+                try {
+                    if (Test-Path -LiteralPath $t.bak) { Copy-Item -LiteralPath $t.bak $t.dst -Force }
+                    elseif (Test-Path -LiteralPath $t.dst) { Remove-Item -LiteralPath $t.dst -Force }
+                } catch { $failed += "$($t.dst) (copy back $($t.bak), or delete it if there is no .bak)"; Write-Warning "Could not restore $($t.dst). $_" }
+            }
+        }
+        if ($hubTouched) {
+            try {
+                if ($hubExisted) { [IO.File]::WriteAllBytes($hubScript, $prevHub) }
+                elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
+            } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
+        }
+        if ($evTouched) {
+            foreach ($k in $evKeys) {
+                try {
+                    if (Test-Path $k) { Remove-Item -Recurse -Force $k }
+                    if ($evSaved[$k]) {
+                        # cmd /c: reg import reports success on stderr, which 5.1 + Stop would turn into an error.
+                        cmd /c "reg import `"$($evSaved[$k])`" 2>nul" | Out-Null
+                        if ($LASTEXITCODE -ne 0) { throw "reg import $($evSaved[$k]) failed ($LASTEXITCODE)" }
+                        Remove-Item -LiteralPath $evSaved[$k] -Force
+                    }
+                } catch { $failed += "Event Log key $k (reg import $($evSaved[$k]), or delete the key if no file is named)"; Write-Warning "Could not restore $k. $_" }
+            }
+        }
+        if ($configTouched) {
+            try {
+                if ($configExisted) { Write-ConfigFile $ConfigPath $prevConfig }
+                elseif (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force }
+            } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
+        }
+        if ($bouncerAdded) {  # its key was only in the config, which is gone again
+            $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
+            if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
+        }
+    }
     if ($iisStopped) {
         # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
         Start-Service $iisUp -ErrorAction SilentlyContinue
@@ -410,18 +449,18 @@ if (`$before -ne `$after) { Restart-Service crowdsec }
         if ($down) { $iisDown = "services not running: $($down -join ', ')" }
         else { Write-Host 'IIS started again' }
     }
+    $kept = @()
+    if ($backedUp) { $kept += "IIS config backup '$Backup' (appcmd restore backup $Backup)" }
+    $kept += @($Targets | ForEach-Object { $_.bak } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
+    $kept += @($evSaved.Values | Where-Object { Test-Path -LiteralPath $_ })
+    if (-not $installed) {
+        if ($iisDown) { $failed += "IIS did not start ($iisDown): start them with Start-Service" }
+        if ($failed) { Write-Warning "ROLLBACK INCOMPLETE: restore these manually:`n  $($failed -join "`n  ")" }
+        else { Write-Warning 'Install did not complete and was rolled back (see warnings above).' }
+        if ($kept) { Write-Warning "Backups kept:`n  $($kept -join "`n  ")" }
+    }
 }
-$kept = @()
-if ($backedUp) { $kept += "IIS config backup '$Backup' (appcmd restore backup $Backup)" }
-$kept += @($Targets | ForEach-Object { $_.bak } | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
-$kept += @($evSaved.Values | Where-Object { Test-Path -LiteralPath $_ })
-if (-not $installed) {
-    if ($iisDown) { $failed += "IIS did not start ($iisDown): start them with Start-Service" }
-    if ($failed) { Write-Warning "ROLLBACK INCOMPLETE: restore these manually:`n  $($failed -join "`n  ")" }
-    else { Write-Warning 'Install did not complete and was rolled back (see warnings above).' }
-    if ($kept) { Write-Warning "Backups kept:`n  $($kept -join "`n  ")" }
-    exit 1
-}
+if (-not $installed) { exit 1 }
 if ($iisDown) {
     Write-Warning "Installed, but IIS did not start ($iisDown). Start them with Start-Service. Backups kept:`n  $($kept -join "`n  ")"
     exit 1
@@ -430,10 +469,14 @@ if ($iisDown) {
 try { Invoke-AppCmd delete backup $Backup } catch { Write-Warning "Could not delete IIS config backup '$Backup'. $_" }
 foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 
-# 6. Is AppSec listening?
-$tcp = New-Object Net.Sockets.TcpClient
-try { $u = [Uri]$AppsecUrl; $tcp.Connect($u.Host, $u.Port); Write-Host "AppSec reachable at $AppsecUrl" }
-catch { Write-Warning "Nothing listens on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
-finally { $tcp.Dispose() }
+# 6. Does AppSec answer, and accept the key? A rejected key (401) sends every request to appsec_failure_action.
+$code = Get-AppsecStatus $AppsecUrl $key
+if ($code -eq 0) { Write-Warning "Nothing answers on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
+elseif ($code -eq 401) {
+    Write-Warning "AppSec at $AppsecUrl rejected the api_key in $ConfigPath (401): no request is inspected. Put a valid bouncer key there ('cscli bouncers add'), then recycle the app pools."
+    exit 1
+}
+elseif ($code -ne 200) { Write-Warning "AppSec at $AppsecUrl answered $code to a test request; check the CrowdSec AppSec setup." }
+else { Write-Host "AppSec at $AppsecUrl accepts the API key" }
 
 Write-Host "Done. IIS recycles app pools on config change; new worker processes load the module."

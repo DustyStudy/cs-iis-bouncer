@@ -274,6 +274,11 @@ std::string CookedPath(const HTTP_REQUEST* raw) {
     return out;
 }
 
+// Keeps the last connect notification for the request (synchronous WinHTTP calls it during the send).
+void CALLBACK OnConnectStatus(HINTERNET, DWORD_PTR context, DWORD status, LPVOID, DWORD) {
+    if (context) *reinterpret_cast<DWORD*>(context) = status;
+}
+
 // Sends the request to AppSec; returns its HTTP status, or 0 on timeout / transport error with the
 // WinHTTP error in *err.
 unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen, DWORD* err) {
@@ -300,6 +305,12 @@ unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen,
     // shortcut: WinHTTP timeouts are per phase, so the worst case is a few times appsec_timeout_ms.
     int t = static_cast<int>(g_cfg.appsec_timeout_ms);
     WinHttpSetTimeouts(h, t, t, t, t);
+    // A refused loopback connect takes about 2 s on Windows (SYN retries) and may end as a timeout;
+    // a timeout while still connecting (no pooled connection) is a stopped engine, not a slow answer.
+    DWORD connectStatus = 0;
+    DWORD_PTR statusContext = reinterpret_cast<DWORD_PTR>(&connectStatus);
+    if (WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &statusContext, sizeof(statusContext)))
+        WinHttpSetStatusCallback(h, OnConnectStatus, WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER, 0);
     std::wstring wh = Widen(headers);
     DWORD status = 0, size = sizeof(status);
     bool ok = WinHttpSendRequest(h, wh.c_str(), static_cast<DWORD>(wh.size()), const_cast<void*>(body), bodyLen,
@@ -308,6 +319,8 @@ unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen,
               WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                   WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
     if (!ok) *err = GetLastError();
+    if (!ok && *err == ERROR_WINHTTP_TIMEOUT && connectStatus == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER)
+        *err = ERROR_WINHTTP_CANNOT_CONNECT;
     if (ok) {  // drain the small JSON verdict so the keep-alive connection goes back to the pool
         char sink[512];
         DWORD n = 0;
@@ -447,6 +460,7 @@ private:
         DWORD bodyLen = 0;
         std::string bodyNote;
         bool readTimedOut = false;
+        const char* readFailure = nullptr;  // the body could not be read in full: inspect what arrived
         std::string cl = Known(raw, HttpHeaderContentLength);
         unsigned long contentLength = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
         bool chunked = !Known(raw, HttpHeaderTransferEncoding).empty();
@@ -475,11 +489,10 @@ private:
             // freed here: request memory would keep every outgrown buffer until the request ends.
             DWORD size = cap < kBodyStart ? cap : kBodyStart;
             std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[size]);
-            if (!buf) return ApplyFailure(ctx, "cannot allocate the body buffer", " ip=" + ri.ip + " uri=" + Cap(ri.uri));
-            const char* readFailure = nullptr;
+            if (!buf) readFailure = "cannot allocate the body buffer";  // URI and headers are still inspected
             unsigned long readHr = 0;
             ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
-            while (bodyLen < cap) {
+            while (buf && bodyLen < cap) {
                 if (GetTickCount64() > deadline) {  // a trickled body must not hold a slot for ever
                     readTimedOut = true;  // inspect what arrived; see the 408 below
                     break;
@@ -535,11 +548,11 @@ private:
             if (bodyLen == g_cfg.max_body_bytes && (chunked || contentLength == 0 || contentLength > bodyLen))
                 bodyNote = " body=truncated-to-max_body_bytes";
             if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
+            // Returning here would skip the URI and headers too, a bypass any client can trigger by
+            // cutting its body short: inspect what arrived; a 403 blocks, anything else is the failure action.
             if (readFailure)
-                return ApplyFailure(ctx, readFailure,
-                                    " ip=" + ri.ip + " uri=" + Cap(ri.uri) + " body=read-stopped-at-" +
-                                        std::to_string(bodyLen) + "-bytes" +
-                                        (readHr ? " hr=" + std::to_string(readHr) : std::string()));
+                bodyNote = " body=read-stopped-at-" + std::to_string(bodyLen) + "-bytes" +
+                           (readHr ? " hr=" + std::to_string(readHr) : std::string());
         }
 
         LARGE_INTEGER t0, t1, freq;
@@ -551,7 +564,12 @@ private:
         // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
         // bytes and would see nothing, so a charset it cannot read is a detection.
         bool badCharset = (hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers);
-        bool localReject = badCharset;
+        // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
+        // files; a multipart body they might read differently is a detection.
+        bool badMultipart =
+            hasBody && csb::UnsafeMultipart(ct, bodyLen ? std::string_view(static_cast<const char*>(body), bodyLen)
+                                                        : std::string_view());
+        bool localReject = badCharset || badMultipart;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated (the application keeps the original bytes).
         const void* inspect = body;
@@ -564,7 +582,7 @@ private:
         }
         std::string cookedUri;
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
-        if (!badCharset && now >= Load64(&g_skipUntil)) {
+        if (!localReject && now >= Load64(&g_skipUntil)) {
             status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
@@ -588,11 +606,12 @@ private:
         long long us = (t1.QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart;
 
         csb::Verdict v = localReject ? csb::Verdict::Block : csb::MapStatus(status);
-        if (v == csb::Verdict::Allow) return Pass(ctx, readTimedOut, ri, bodyNote);
+        if (v == csb::Verdict::Allow && !readFailure) return Pass(ctx, readTimedOut, ri, bodyNote);
 
         std::string detail = " ip=" + ri.ip + " verb=" + ri.verb + " host=" + Cap(ri.host) + " uri=" + Cap(ri.uri) +
                              (cookedUri.empty() ? std::string() : " cooked_uri=" + Cap(cookedUri)) +
                              " appsec_status=" + std::to_string(status) + " appsec_us=" + std::to_string(us) + bodyNote;
+        if (readFailure && v != csb::Verdict::Block) return ApplyFailure(ctx, readFailure, detail);
         bool block;
         if (v == csb::Verdict::Block) {
             block = !g_cfg.log_only;
@@ -603,6 +622,8 @@ private:
                     std::string(block ? "blocked" : "detected (log_only, not blocked)") +
                         (badCharset ? ": charset AppSec cannot read (Content-Type or x-up-devcap-post-charset)"
                                       " content_type=" + Cap(ct)
+                         : badMultipart ? ": multipart Content-Type or part header that AppSec and ASP.NET may read"
+                                          " differently content_type=" + Cap(ct)
                          : localReject ? std::string(": appsec request rejected locally (invalid header)")
                                        : std::string()) +
                         detail +

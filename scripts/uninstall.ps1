@@ -62,8 +62,27 @@ if ($registered) { $left += @($dlls | Where-Object { Test-Path -LiteralPath $_ }
 # bouncer made it), and Remove-Item -Recurse in 5.1 follows a junction. The exports are deleted with
 # File.Delete, which neither recurses nor follows a link swapped in after this listing.
 $guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-$regs = @(Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName })
+# The folder itself, and its parent, must be real folders owned by Administrators, SYSTEM or TrustedInstaller (as
+# install.ps1 checks): ProgramData lets any user create folders, so a missing CrowdSec folder could be recreated with
+# bouncers as a junction (to \RPC Control, say), and every delete below would hit a file of the user's choice.
+# Users cannot rename or replace a folder an admin owns there, so the check holds until the deletes.
+$trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # Administrators, SYSTEM, TrustedInstaller
+function Test-TrustedFolder([string]$Path) {
+    $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    try { return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -in $trusted } catch { return $false }
+}
+$cfgDirOk = $true
+foreach ($d in (Split-Path $ConfigDir), $ConfigDir) {
+    if (-not (Get-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue)) { $cfgDirOk = $false; break }  # nothing of ours in it
+    if (-not (Test-TrustedFolder $d)) {
+        $cfgDirOk = $false
+        $left += "$d is a link or not owned by Administrators, SYSTEM or TrustedInstaller: nothing in $ConfigDir was deleted"
+        break
+    }
+}
+$regs = @(if ($cfgDirOk) { Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName } })
 $paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) +
     @(Get-ChildItem -LiteralPath (Join-Path $env:windir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
@@ -98,9 +117,11 @@ try {
 }
 
 if ($RemoveConfig) {
-    if (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force -ErrorAction Continue }
-    if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
-    else { Write-Host "Removed $ConfigPath" }
+    if ($cfgDirOk) {  # otherwise listed in $left above
+        if (Test-Path -LiteralPath $ConfigPath) { Remove-Item -LiteralPath $ConfigPath -Force -ErrorAction Continue }
+        if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
+        else { Write-Host "Removed $ConfigPath" }
+    }
     if (Test-Path $Cscli) {
         # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
         # already gone, so the list afterwards decides.

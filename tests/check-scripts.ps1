@@ -12,6 +12,9 @@
 #     appcmd calls are in a try and its cleanup skips links; the folder ACL does not pass IIS_IUSRS read on
 #     to other bouncers' files and is replaced only on a folder install.ps1 created; both scripts refuse a
 #     32-bit host; uninstall.ps1 keeps the DLLs while the module is still registered.
+#  6. install.ps1 tests the key against a stand-in AppSec (401), rolls back in finally (Ctrl+C), refuses non-AMD64
+#     Windows, a differing .bak and a kept config without a usable api_key; uninstall.ps1 deletes in the config
+#     folder only when it and its parent are real admin-owned folders.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -66,7 +69,7 @@ else {
 
 # 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
 $fns = @{}
-foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue') {
+foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -110,6 +113,32 @@ if ($fns['Get-ConfigValue']) {
     $t = "a: 1`r`n  API_KEY : k1 # c`r`n# api_key: no`r`napi_key: 'k''2'  # c`rapi_key: `"k\`"3`"`napi_key: 'bad`napi_key: a#b"
     $got = @(Get-ConfigValue $t 'api_key')
     if (($got -join '|') -ceq "k1|k'2|k`"3|a#b") { 'ok   Get-ConfigValue parses as the module' } else { $fail++; "FAIL Get-ConfigValue got: $($got -join '|')" }
+    # A kept config whose last api_key is blank (the module then passes everything) must be refused.
+    $got = @(Get-ConfigValue "api_key: k1`r`napi_key:`r`n" 'api_key')
+    $ok = $true
+    try { Assert-ApiKey $got[-1] 'test' } catch { $ok = $false }
+    if ($got.Count -eq 2 -and -not $ok) { 'ok   a trailing blank api_key line fails Assert-ApiKey' } else { $fail++; "FAIL trailing blank api_key accepted: $($got -join '|')" }
+}
+if ($fns['Get-AppsecStatus']) {
+    # A stand-in AppSec that answers 401 (key rejected) and hands back the request it got.
+    $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
+    $l.Start()
+    $port = $l.LocalEndpoint.Port
+    $ps = [powershell]::Create().AddScript({
+        param($l)
+        $c = $l.AcceptTcpClient(); $s = $c.GetStream(); $buf = New-Object byte[] 8192; $req = ''
+        while ($req -notmatch "`r`n`r`n") { $n = $s.Read($buf, 0, $buf.Length); if ($n -le 0) { break }; $req += [Text.Encoding]::ASCII.GetString($buf, 0, $n) }
+        $r = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 401 Unauthorized`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+        $s.Write($r, 0, $r.Length); $c.Close(); $req
+    }).AddArgument($l)
+    $job = $ps.BeginInvoke()
+    $code = Get-AppsecStatus "http://127.0.0.1:$port/" 'k3y'
+    $req = $ps.EndInvoke($job) | Out-String
+    $ps.Dispose(); $l.Stop()
+    if ($code -eq 401 -and $req -match '(?m)^X-Crowdsec-Appsec-Api-Key: k3y\r?$' -and $req -match '(?m)^X-Crowdsec-Appsec-Ip: ') { 'ok   Get-AppsecStatus sends the key and reports 401' }
+    else { $fail++; "FAIL Get-AppsecStatus got $code for: $req" }
+    $code = Get-AppsecStatus "http://127.0.0.1:$port/" 'k3y'  # listener stopped: nothing answers
+    if ($code -eq 0) { 'ok   Get-AppsecStatus reports 0 when nothing answers' } else { $fail++; "FAIL Get-AppsecStatus on a closed port: $code" }
 }
 if ($fns['New-LockedFile']) {
     $tmp = [IO.Path]::GetTempFileName()
@@ -235,6 +264,43 @@ if ($del -and $reg) {  # inside the try that also holds the task registration = 
 }
 if ($reg -and $del.Count -eq 1 -and $reg.Extent.StartOffset -lt $del[0].Extent.StartOffset -and -not $inTry) { 'ok   install.ps1 commits after the scheduled task' }
 else { $fail++; 'FAIL install.ps1: delete backup must come after Register-ScheduledTask, outside the transaction' }
+# Ctrl+C skips catch blocks: the rollback (appcmd restore backup) must be in the transaction's finally.
+$tx = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $reg -and
+    $n.Body.Extent.StartOffset -lt $reg.Extent.StartOffset -and $n.Body.Extent.EndOffset -gt $reg.Extent.EndOffset }, $true)
+$restore = @($calls | Where-Object { $_.Extent.Text -match '^Invoke-AppCmd restore backup' })
+if ($tx -and $tx.Finally -and $restore.Count -eq 1 -and $tx.Finally.Extent.StartOffset -lt $restore[0].Extent.StartOffset -and
+    $tx.Finally.Extent.EndOffset -gt $restore[0].Extent.EndOffset) { 'ok   install.ps1 rolls back in finally (also on Ctrl+C)' }
+else { $fail++; 'FAIL install.ps1: the rollback must be in the transaction''s finally block' }
+# ARM64 runs x64 PowerShell emulated: the native CPU (registry) must be AMD64, checked before any file is touched.
+$a = $iText.IndexOf('.PROCESSOR_ARCHITECTURE')
+if ($a -ge 0 -and $a -lt $iText.IndexOf('Assert-PeDll $t.src') -and $iText -match "\`$osArch -ne 'AMD64'\) \{ throw") { 'ok   install.ps1 refuses non-x64 Windows' }
+else { $fail++; 'FAIL install.ps1 must refuse a native CPU other than AMD64 before installing' }
+# A .bak that differs from the DLL (an incomplete rollback's restore source, or an uncleaned committed install) is refused before the transaction deletes it.
+$h = $iText.IndexOf('Get-FileHash -LiteralPath $t.bak')
+if ($h -ge 0 -and $h -lt $iText.IndexOf('Remove-Item -LiteralPath $t.bak')) { 'ok   install.ps1 keeps a .bak that differs from the DLL' }
+else { $fail++; 'FAIL install.ps1 must refuse a differing .bak before deleting it' }
+# A kept config's last api_key is checked like a new one.
+if ($iText -match 'Assert-ApiKey \$cfgKey\[-1\]' -and $iText -match 'if \(-not \$cfgKey\) \{ throw') { 'ok   install.ps1 checks a kept config''s api_key' }
+else { $fail++; 'FAIL install.ps1 must check the kept config''s last api_key' }
+# uninstall.ps1 deletes in the config folder only when it and its parent are real admin-owned folders.
+$tf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TrustedFolder' }, $true)
+$tr = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
+if (-not $tf -or -not $tr) { $fail++; 'FAIL uninstall.ps1: Test-TrustedFolder or $trusted not found' }
+else {
+    . ([scriptblock]::Create($tr.Extent.Text + "`n" + $tf.Extent.Text))
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "tf-$([guid]::NewGuid())"
+    $j = "$tmp-j"
+    New-Item -ItemType Directory $tmp | Out-Null
+    cmd /c "mklink /J `"$j`" `"$env:windir`"" | Out-Null
+    $got = @((Test-TrustedFolder $env:windir), (Test-TrustedFolder $j), (Test-TrustedFolder (Join-Path $tmp 'none')), (Test-TrustedFolder $PSCommandPath))
+    if ((Test-Path -LiteralPath $j) -and ($got -join ',') -eq 'True,False,False,False') { 'ok   uninstall.ps1 Test-TrustedFolder refuses links, files and missing folders' }
+    else { $fail++; "FAIL uninstall.ps1 Test-TrustedFolder (windir, junction, missing, file): $($got -join ',')" }
+    cmd /c "rmdir `"$j`"" | Out-Null
+    Remove-Item -LiteralPath $tmp
+}
+if ($uText -match '\$regs = @\(if \(\$cfgDirOk\) \{ Get-ChildItem' -and $uText -match '(?m)^    if \(\$cfgDirOk\) \{[^\r\n]*\r?\n[^\r\n]*Remove-Item -LiteralPath \$ConfigPath') {
+    'ok   uninstall.ps1 deletes in the config folder only after Test-TrustedFolder'
+} else { $fail++; 'FAIL uninstall.ps1 must guard the .reg and config deletes with $cfgDirOk' }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

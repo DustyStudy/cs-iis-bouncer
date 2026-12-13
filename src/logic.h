@@ -1,6 +1,7 @@
 // Pure logic of the bouncer, kept free of IIS and WinHTTP so it can be unit tested.
 #pragma once
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,17 @@ bool UnsafeBodyCharset(const std::string& contentType);
 // True when x-up-devcap-post-charset is sent more than once or names a charset outside that list:
 // ASP.NET prefers it to the Content-Type charset, for the body and the query string, body or not.
 bool UnsafeDevcapCharset(const Headers& headers);
+
+// True when contentType is multipart/* and Go's mime parser (AppSec) and ASP.NET might read it or
+// the body differently, so a form field could be hidden from AppSec or renamed: anything but exactly one
+// "boundary" parameter of RFC 2046 bchars (no leading or trailing space; an unquoted one ends at the end
+// or a space), any parameter syntax Go rejects or reads specially (duplicates, RFC 2231 "name*", backslash
+// in quotes except inside a part's filename), a delimiter line that is not exactly the delimiter (or the
+// close delimiter) and the newline style of the first one, and in a part header block: a folded line, a
+// header name that is not a token, Content-Transfer-Encoding, more than one Content-Disposition, or one
+// that is not form-data, has no name, an unquoted filename, a name ASP.NET would trim, or a "name" or
+// "filename" ASP.NET would find elsewhere. body is the inspected part of the body.
+bool UnsafeMultipart(const std::string& contentType, std::string_view body);
 
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);

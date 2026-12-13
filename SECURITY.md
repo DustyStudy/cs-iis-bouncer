@@ -29,7 +29,8 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   `appsec_timeout_ms`) or rejects the API key. Set `appsec_failure_action: ban` if you prefer
   failing closed (an AppSec outage then blocks every request).
   With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
-  WinHTTP failure) and when a request body cannot be read completely. A missing or unreadable
+  WinHTTP failure) and when a request body cannot be read completely (the URI, headers and the
+  part that arrived are still inspected first, and a ban from AppSec blocks). A missing or unreadable
   config file, or a missing `api_key`, disables the module: every request passes uninspected,
   and only an error event (1003) at app-pool start tells you.
 - A request whose body cannot be put back after inspection gets 500, also in `log_only` mode.
