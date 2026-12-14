@@ -3,6 +3,9 @@
 ![cs-iis-bouncer: Free WAF for IIS](docs/social-preview.png)
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/DustyStudy/cs-iis-bouncer/badge)](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/cs-iis-bouncer)
+[![CI](https://github.com/DustyStudy/cs-iis-bouncer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DustyStudy/cs-iis-bouncer/actions/workflows/ci.yml?query=branch%3Amain)
+[![Release](https://img.shields.io/github/v/release/DustyStudy/cs-iis-bouncer)](https://github.com/DustyStudy/cs-iis-bouncer/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/DustyStudy/cs-iis-bouncer)](LICENSE)
 
 A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It gives IIS and
 classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
