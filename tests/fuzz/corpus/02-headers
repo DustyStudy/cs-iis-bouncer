@@ -1,0 +1,10 @@
+203.0.113.7
+/a?q=%u0027
+example.com
+POST
+curl/8.0
+KEY
+Content-Type:application/x-www-form-urlencoded
+Connection:keep-alive
+X-Crowdsec-Appsec-Ip:1.2.3.4
+X-CafÃ©:v€

@@ -1,0 +1,2 @@
+# Seeds are raw bytes: no CRLF conversion on checkout (autocrlf would change the inputs).
+corpus/** binary

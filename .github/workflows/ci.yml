@@ -110,6 +110,39 @@ jobs:
         shell: powershell
         run: ./tests/check-scripts.ps1
 
+  # Not a required check yet, and not in provenance/release needs.
+  fuzz:
+    name: Fuzz (libFuzzer, 5 min)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build fuzz_logic (ASan + libFuzzer, x64)
+        shell: pwsh
+        run: ./tests/fuzz/fuzz.cmd
+      - name: Fuzz 300 s on a copy of the seed corpus
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out/fuzz/crashes -Force | Out-Null
+          Copy-Item tests/fuzz/corpus out/fuzz/run -Recurse
+          # Quoted: pwsh splits a native argument like -dict=a.b at the dot.
+          ./out/fuzz/fuzz_logic.exe '-dict=tests/fuzz/fuzz.dict' -max_total_time=300 -timeout=10 -print_final_stats=1 '-artifact_prefix=out/fuzz/crashes/' out/fuzz/run
+          if ($LASTEXITCODE) { throw "fuzz_logic exited with $LASTEXITCODE" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: out/fuzz/crashes/
+          if-no-files-found: ignore
+          retention-days: 30
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-24.04

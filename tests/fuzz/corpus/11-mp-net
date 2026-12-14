@@ -1,0 +1,9 @@
+multipart/form-data; boundary="3f2a6c1e"
+--3f2a6c1e
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: form-data; name=file; filename=a.bin; filename*=utf-8''a.bin
+Content-Length: 3
+Content-Transfer-Encoding: binary
+
+
+--3f2a6c1e--

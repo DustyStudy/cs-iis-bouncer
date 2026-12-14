@@ -1,0 +1,8 @@
+multipart/form-data; boundary=b1; charset=utf-8
+--b1
+Content-Disposition: form-data; name="a"; name="b"
+Content-Length: -1
+
+x
+--b1--
+extra

@@ -3,6 +3,9 @@
 ![cs-iis-bouncer: Free WAF for IIS](docs/social-preview.png)
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/DustyStudy/cs-iis-bouncer/badge)](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/cs-iis-bouncer)
+[![CI](https://github.com/DustyStudy/cs-iis-bouncer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DustyStudy/cs-iis-bouncer/actions/workflows/ci.yml?query=branch%3Amain)
+[![Release](https://img.shields.io/github/v/release/DustyStudy/cs-iis-bouncer)](https://github.com/DustyStudy/cs-iis-bouncer/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/DustyStudy/cs-iis-bouncer)](LICENSE)
 
 A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It gives IIS and
 classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
@@ -382,11 +385,19 @@ Checks that the install scripts parse and that `install.ps1` passes appcmd its a
 `.\tests\check-binary.ps1` verifies the DLL hardening (CFG, ASLR, DEP, CET, EH continuation,
 static CRT) with dumpbin.
 
+`tests\fuzz\fuzz.cmd` builds `out\fuzz\fuzz_logic.exe`, a libFuzzer + ASan harness (x64, MSVC
+`/fsanitize=fuzzer`) over every request-parsing function in `src\logic.cpp`; the first input byte
+picks the function. Run it on a copy of the seed corpus, which libFuzzer adds new inputs to:
+`xcopy /e /i tests\fuzz\corpus out\fuzz\run` then
+`out\fuzz\fuzz_logic.exe -dict=tests\fuzz\fuzz.dict -max_total_time=60 -timeout=10 out\fuzz\run`. A crash
+is written as `crash-<sha1>` in the current folder; pass that file to the exe to reproduce it.
+CI fuzzes for 5 minutes on pull requests and pushes to main.
+
 CI, all actions pinned to commit SHAs, with least-privilege tokens:
 
 | Workflow | Enforces |
 |---|---|
-| `ci.yml` | build + unit tests (x64, x86); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags |
+| `ci.yml` | build + unit tests (x64, x86); 5-minute libFuzzer run (not required yet); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes |
 
