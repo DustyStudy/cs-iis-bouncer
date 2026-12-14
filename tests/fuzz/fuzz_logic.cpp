@@ -1,0 +1,99 @@
+// libFuzzer harness for src/logic.cpp (never module.cpp). Build and run: tests\fuzz\fuzz.cmd.
+// Input: byte 0 picks the target (low 7 bits mod kTargets; bit 0x80 = UnsafeMultipart's truncated flag),
+// the rest is the attacker-controlled data. Nothing here catches exceptions except std::bad_alloc:
+// logic.cpp throws nothing by design, so anything else (std::out_of_range from a bad substr...) is a bug,
+// even though module.cpp would turn it into the failure action.
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <string>
+#include <string_view>
+
+#include "../../src/logic.h"
+
+using namespace csb;
+
+namespace {
+
+enum Target {
+    kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
+    kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
+    kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kTargets
+};
+
+// Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
+std::pair<std::string_view, std::string_view> Split(std::string_view s, std::string_view delims) {
+    size_t i = s.find_first_of(delims);
+    if (i == std::string_view::npos) return {s, {}};
+    return {s.substr(0, i), s.substr(i + 1)};
+}
+
+// One "name:value" header per '\n'-separated line; a line without ':' is a name with an empty value.
+Headers ParseHeaders(std::string_view s) {
+    Headers h;
+    while (!s.empty()) {
+        size_t nl = s.find('\n');
+        auto [name, value] = Split(s.substr(0, nl), ":");
+        h.emplace_back(std::string(name), std::string(value));
+        if (nl == std::string_view::npos) break;
+        s.remove_prefix(nl + 1);
+    }
+    return h;
+}
+
+void Run(uint8_t sel, std::string_view d) {
+    const std::string s(d);
+    switch ((sel & 0x7F) % kTargets) {
+    case kParseConfig: {
+        std::vector<std::string> errors;
+        ParseConfig(s, &errors);
+        ParseConfig(s, nullptr);
+        break;
+    }
+    case kToOriginForm: ToOriginForm(s); break;
+    case kBuildAppsecHeaders: {
+        // Lines 1-6: ip, uri, host, verb, user agent, api key; the rest are client headers.
+        RequestInfo r;
+        std::string* fields[] = {&r.ip, &r.uri, &r.host, &r.verb, &r.user_agent};
+        std::string_view rest = d;
+        for (std::string* f : fields) {
+            auto [line, next] = Split(rest, "\n");
+            *f = std::string(line);
+            rest = next;
+        }
+        auto [key, headers] = Split(rest, "\n");
+        BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key));
+        break;
+    }
+    case kEscapeHash: EscapeStrayPercent(d, true); break;
+    case kEscapeNoHash: EscapeStrayPercent(d, false); break;
+    case kIsFormUrlencoded: IsFormUrlencoded(s); break;
+    case kUnsafeBodyCharset: UnsafeBodyCharset(s); break;
+    case kUnsafeDevcapCharset: UnsafeDevcapCharset(ParseHeaders(d)); break;
+    case kUnsafeBodyEncoding: UnsafeBodyEncoding(d); break;
+    case kUnsafeContentEncoding: UnsafeContentEncoding(ParseHeaders(d)); break;
+    case kSpoofedAppsecHeader: SpoofedAppsecHeader(ParseHeaders(d)); break;
+    case kUnsafeMultipart: {
+        auto [ct, body] = Split(d, std::string_view("\0\n", 2));
+        UnsafeMultipart(std::string(ct), body, (sel & 0x80) != 0);
+        break;
+    }
+    case kPercentEncodePath: PercentEncodePath(s); break;
+    case kNeedsCookedCheck: {
+        auto [raw, cooked] = Split(d, std::string_view("\0", 1));
+        NeedsCookedCheck(std::string(raw), std::string(cooked));
+        break;
+    }
+    }
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    if (size == 0) return 0;
+    try {
+        Run(data[0], std::string_view(reinterpret_cast<const char*>(data) + 1, size - 1));
+    } catch (const std::bad_alloc&) {  // only out-of-memory is expected; ASan reports huge allocations itself
+    }
+    return 0;
+}

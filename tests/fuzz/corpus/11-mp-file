@@ -1,0 +1,9 @@
+multipart/form-data; boundary=----WebKitFormBoundary7MA4YWxkTrZu0gW
+------WebKitFormBoundary7MA4YWxkTrZu0gW
+Content-Disposition: form-data; name="avatar"; filename="cafÃ© 1.png"
+Content-Type: image/png
+
+‰PNG
+
+--x
+------WebKitFormBoundary7MA4YWxkTrZu0gW--
