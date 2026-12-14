@@ -93,7 +93,7 @@ must not add such headers.
 
 ## Install
 
-Needs: IIS 7.5+ (Windows Server 2012 R2 or newer), CrowdSec for Windows with the AppSec
+Needs: IIS 8.5+ (Windows Server 2012 R2 or newer), CrowdSec for Windows with the AppSec
 component.
 
 1. Install CrowdSec ([Windows MSI](https://docs.crowdsec.net/u/getting_started/installation/windows)),
@@ -329,7 +329,7 @@ On 2026-12-13, with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
   bytes. http.sys itself rejects `%u` and control bytes in the path with 400 before any module runs.
   `uninstall.ps1` removed the locked module registration and the DLL; the site kept serving.
 - Retest on a fresh Windows Server 2022 instance after the security review rounds, using the CI build
-  of commit `3791acd`. Over TLS from outside:
+  of PR #9 (`a1a5ece`). Over TLS from outside:
   - **Passed:** a plain GET, a form POST, a browser-shaped multipart upload and an empty multipart
     form (200).
   - **Blocked (403):**
