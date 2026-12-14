@@ -27,7 +27,7 @@ request body.
 |---|---|
 | 200 | request continues |
 | 403 | `log_only: true`: logged, request continues. `log_only: false`: client gets 403 |
-| 401, 500, timeout, unreachable | `appsec_failure_action` (default `passthrough`) |
+| any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the circuit breaker (see Limits) | `appsec_failure_action` (default `passthrough`; `ban` answers 503 unless `log_only`) |
 
 Verdicts go to their own Windows event log, **CrowdSec IIS Bouncer** (Event Viewer: Applications
 and Services Logs; 20 MB, oldest events overwritten), source `crowdsec-iis-bouncer`. A separate log
@@ -38,7 +38,7 @@ means an attack flood cannot wrap the shared Application log. Read it with
 |---|---|
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
-| 1002 | AppSec failure or a bouncer failure (no memory, internal error), logged at most once a minute; or body inspection skipped because too many body reads were in progress |
+| 1002 | AppSec failure or a bouncer failure (no memory, internal error, init failed, config file unreadable), logged at most once a minute; or body inspection skipped because too many body reads were in progress; or a body read timed out (408 unless `log_only`); or the body could not be put back (500, also with `log_only`) |
 | 1003 | config problem (module disabled or init failed, with the Windows error code) |
 | 1004 | module started, with the active settings |
 
@@ -93,8 +93,9 @@ must not add such headers.
 
 ## Install
 
-Needs: IIS 8.5+ (Windows Server 2012 R2 or newer), CrowdSec for Windows with the AppSec
-component.
+Needs: IIS 8.5+ on x64 (AMD64) Windows (Windows Server 2012 R2 or newer; ARM64 and 32-bit
+Windows are not supported), CrowdSec for Windows with the AppSec component. Run `install.ps1` from
+an elevated 64-bit PowerShell.
 
 1. Install CrowdSec ([Windows MSI](https://docs.crowdsec.net/u/getting_started/installation/windows)),
    then the virtual-patching rules and an AppSec listener:
@@ -141,8 +142,10 @@ component.
    config in log-only mode, copies the DLLs to `System32\inetsrv` (x64) and `SysWOW64\inetsrv`
    (x86), registers the module for all sites, and adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`,
    `cscli hub upgrade`, restart CrowdSec only if something changed), because CrowdSec on Windows does not update its
-   rules by itself. Options: `-ApiKeyFile <file>` to use an existing key, `-Enforce` to start
-   in blocking mode.
+   rules by itself. Options: `-ApiKeyFile <file>` to use an existing key, `-AppsecUrl <url>` for an
+   AppSec endpoint other than `http://127.0.0.1:7422/`, `-Enforce` to start in blocking mode. An
+   existing config is kept (`-Enforce` only sets `log_only: false` in it); if `-ApiKeyFile` or an
+   explicit `-AppsecUrl` differ from its values, the install stops (the same values are fine).
 4. Watch event 1001 for a few days. When nothing legitimate shows up, set `log_only: false`
    and recycle the app pools.
 
@@ -153,8 +156,9 @@ CrowdSec bouncer entry).
 
 `C:\ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml`, plain `key: value` lines. The module
 finds ProgramData in HKLM (ProfileList), not in the worker's `%ProgramData%`, which an app pool
-identity can change for its own profile; if that lookup fails, init fails (event 1003, then 1002
-per request).
+identity can change for its own profile; if that lookup fails, init fails (event 1003). The config is
+not read, so the default `appsec_failure_action` (`passthrough`) applies to every request, logged as
+event 1002 at most once a minute.
 The file holds the API key: install.ps1 gives the file owner Administrators and an ACL with only
 SYSTEM, Administrators (full) and IIS_IUSRS (read). The `bouncers` folder gets the same only when
 install.ps1 creates it; a folder that already exists (usually created by CrowdSec) keeps its own
@@ -171,7 +175,7 @@ the app pools recycle.
 | `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000) |
 | `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks |
-| `max_body_bytes` | `65536` | how much of each request body is inspected (0 = none) |
+| `max_body_bytes` | `65536` | how much of each request body is inspected (0-16777216; 0 = none) |
 
 ## Limits
 
@@ -291,9 +295,10 @@ the app pools recycle.
   `ban` and `log_only: false`), and event 1002 is logged at most once a minute. If the config file
   does not exist or has no `api_key`, there is no policy to apply: the module is **disabled and
   every request passes uninspected**; only event 1003 at app-pool start says so. Watch for it.
-  If the file exists but cannot be read (still locked after a 2 s retry, access denied), its policy
-  is unknown too: the default `passthrough` applies to every request, logged as event 1003 (with
-  the error code) and event 1002 at most once a minute.
+  If the file exists but cannot be read (still locked after a 2 s retry, access denied, or 1 MiB
+  (1048576 bytes) or larger: error 13), its policy is unknown too: the default `passthrough`
+  applies to every request, logged as event 1003 (with the error code) and event 1002 at most once
+  a minute.
 - AppSec redirects are never followed, and WinHTTP's automatic cookie handling is off (no
   cookies are stored from AppSec or added to calls). The client's own `Cookie` header is still
   forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
@@ -391,7 +396,8 @@ picks the function. Run it on a copy of the seed corpus, which libFuzzer adds ne
 `xcopy /e /i tests\fuzz\corpus out\fuzz\run` then
 `out\fuzz\fuzz_logic.exe -dict=tests\fuzz\fuzz.dict -max_total_time=60 -timeout=10 out\fuzz\run`. A crash
 is written as `crash-<sha1>` in the current folder; pass that file to the exe to reproduce it.
-CI fuzzes for 5 minutes on pull requests and pushes to main.
+CI fuzzes for 5 minutes on pull requests, pushes to main and `v*` tags (not a required check, and
+releases do not wait for it).
 
 CI, all actions pinned to commit SHAs, with least-privilege tokens:
 
@@ -400,6 +406,7 @@ CI, all actions pinned to commit SHAs, with least-privilege tokens:
 | `ci.yml` | build + unit tests (x64, x86); 5-minute libFuzzer run (not required yet); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes |
+| `scorecard.yml` | OpenSSF Scorecard on pushes to main, branch-protection changes, weekly and on demand; results published to scorecard.dev (badge above), not to code scanning |
 
 Dependabot keeps the pinned actions current, waiting 7 days after each release.
 
