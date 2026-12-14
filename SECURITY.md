@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately through GitHub:
-**Security → Report a vulnerability** on this repository (private vulnerability reporting).
+**Security → Report a vulnerability** on this repository ([report here](https://github.com/DustyStudy/cs-iis-bouncer/security/advisories/new); private vulnerability reporting).
 Do not open a public issue for a vulnerability.
 
 Include what you found, how to reproduce it, and the version (commit) you tested. You will get an
