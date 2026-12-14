@@ -18,7 +18,7 @@
 namespace {
 
 const wchar_t kConfigRelPath[] = L"\\CrowdSec\\bouncers\\crowdsec-iis-bouncer.yaml";
-const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v0.1";
+const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v0.2.1";
 const wchar_t kEventSource[] = L"crowdsec-iis-bouncer";
 
 enum EventId : DWORD { kEvBlocked = 1000, kEvDetected = 1001, kEvFailure = 1002, kEvConfig = 1003, kEvStarted = 1004 };
