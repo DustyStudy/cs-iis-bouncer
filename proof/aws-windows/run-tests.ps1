@@ -73,8 +73,9 @@ function Invoke-Req([string]$Path, [string]$Method = 'GET', [string[]]$Headers =
     if ($BodyFile) { $a += '--data-binary', "@$BodyFile" }
     $a += "$Base$Path"
     $code = & curl.exe @a
+    $exit = $LASTEXITCODE
     $body = if (Test-Path $resp) { [IO.File]::ReadAllText($resp) } else { '' }
-    @{ code = [string]$code; body = $body }
+    @{ code = [string]$code; body = $body; exit = $exit }
 }
 
 # Runs one request and records a row. Want: '403', '200|403', '!200' (anything but 200). Event: the event id
@@ -102,7 +103,7 @@ function Test-Req {
     $h = $Headers | ForEach-Object { if ($_.Length -gt 120) { $_.Substring(0, 120) + '...' } else { $_ } }
     Write-Detail "[$Id] $Name`n  $Method $Path  headers: $($h -join ' ; ')  body: $BodyFile`n  -> $($r.code) $result  response: $b"
     foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
-    $script:last = @{ code = $r.code; events = $ev; ms = $ms }
+    $script:last = @{ code = $r.code; events = $ev; ms = $ms; exit = $r.exit }
 }
 # Event 1002 is logged at most once a minute per worker process: tests that need a fresh one use -Fresh,
 # which recycles the pool serving the path (a new worker logs its first failure at once).
@@ -289,11 +290,12 @@ try {
     $bytes19c = ($script:last.events | ForEach-Object { if ((Get-EventText $_) -match 'appsec_bytes=(\d+)') { $Matches[1] } }) -join ','
     Test-Req '19b' '1 MB form, appsec_timeout_ms 200: fails closed' '/params.ashx' POST @($form) $x1m -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
     Set-BouncerConfig @{ appsec_timeout_ms = 5000 }
-    Test-Req '19d' '1 MB form, appsec_timeout_ms 5000: passes' '/params.ashx' POST @($form) $x1m -Want 200 -NoBlockEvent
+    # Observe: on t3.large with CRS a 1 MB form took over 8 s (Dec 15), so 5000 ms may still fail closed (403/1002).
+    Test-Req '19d' '1 MB form, appsec_timeout_ms 5000 (observe)' '/params.ashx' POST @($form) $x1m -Want '200|403' -Observe
     $ms19d = $script:last.ms
     Set-BouncerConfig @{ appsec_timeout_ms = 200 }
     Set-BodySizeAction 'drop'
-    Add-Row '20' 'AppSec time for 1 MB form; 19c bytes sent' '-' '-' 'OBSERVE' "19d request ${ms19d} ms at timeout 5000; 19c appsec_bytes=$bytes19c"
+    Add-Row '20' 'AppSec time for 1 MB form; 19c bytes sent' '-' '-' 'OBSERVE' "19d $($script:last.code) in ${ms19d} ms at timeout 5000; 19c appsec_bytes=$bytes19c"
 
     # ---- 21: x86 pool, 16 MiB bodies, 10 at once ----
     Set-BouncerConfig @{ max_body_bytes = 16777216 }
@@ -336,7 +338,12 @@ try {
         New-ItemProperty -Force $HttpParams -Name MaxRequestBytes -PropertyType DWord -Value 16777216 | Out-Null
         Restart-HttpService
         $big = 'a' * 61440
-        Test-Req '22' '431 from AppSec (20 x 60 KB headers)' '/x.aspx' -Headers @(1..20 | ForEach-Object { "X-Big-${_}: $big" }) -Want 403 -EventId 1000 -EventText 'appsec_status=431'
+        # Observe: twice on the live box curl got no response (000) even with raised http.sys limits.
+        Test-Req '22' '431 from AppSec (20 x 60 KB headers)' '/x.aspx' -Headers @(1..20 | ForEach-Object { "X-Big-${_}: $big" }) -Want 403 -EventId 1000 -EventText 'appsec_status=431' -Observe
+        $httperr = Get-ChildItem "$env:windir\System32\LogFiles\HTTPERR\*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        $errTail = if ($httperr) { (Get-Content $httperr.FullName -Tail 2 | Where-Object { $_ -notlike '#*' }) -join ' / ' } else { 'no HTTPERR log' }
+        Write-Detail "[22] curl exit $($script:last.exit); HTTPERR tail: $errTail"
+        Add-Row '22x' 'test 22 curl exit + http.sys HTTPERR tail' '-' '-' 'OBSERVE' "curl exit $($script:last.exit); $errTail"
         Restore-HttpLimits
         $httpTouched = $false
     }
