@@ -62,14 +62,19 @@ a detection (event 1000/1001), not a failure.
 Bodies: for `Content-Type: application/x-www-form-urlencoded...` AppSec gets a copy of the body
 with `%uXXXX` and stray `%` translated the same way (`#` is left alone), because ASP.NET's
 `Request.Form` decodes `%uXXXX` too; the application still gets the original bytes. A stray `%`
-becomes `%25`, so that copy can be up to 3x the inspected body: AppSec's own request body limit
-must allow 3x `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
+becomes `%25`, and the joined pairs below are added to it, so that copy can be up to 9x the
+inspected body plus 3x the query string and cookies: AppSec's own request body limit must allow
+that for `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
 ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `Request.Form` and
 `Request.Query` too) join the values of a repeated name with `,`, so `id=1/*&id=*/union` is
 `1/*,*/union` to the application while AppSec sees each value alone: for each name given more than
 once in the query string or form body, AppSec also gets one more `name=v1,v2` pair at the end (names
 compared decoded, ignoring ASCII case). AppSec's `REQUEST_URI` and the URI in its alerts then end
-with that pair.
+with that pair. System.Web's `Request.Params["id"]` joins the query string, form and cookie values
+of a name (`?id=1/*`, form `id=*/union/*`, cookie `id=*/select/*` read `1/*,*/union/*,*/select/*`):
+for each name in more than one of them, AppSec gets that joined pair too, in the form copy, or in
+the URI when there is no form body (cookie names and values `%XX`-encoded). Multipart form fields
+and server variables, which `Request.Params` also holds, are not joined.
 CrowdSec's `base-config` turns on AppSec's JSON and XML body parsers only for a `Content-Type`
 starting with exactly `application/json`, `application/xml` or `text/xml` (case-sensitive); for
 anything else, rules on `json.*` body fields or XML never match. ASP.NET reads JSON from

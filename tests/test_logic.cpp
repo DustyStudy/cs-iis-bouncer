@@ -354,7 +354,20 @@ int main() {
         CHECK(Has(BuildAppsecHeaders(rq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?q=a&q=b&%71=c&q=a,b,c\r\n"));
         rq.uri = "/s?q=a&r=b";
         CHECK(Has(BuildAppsecHeaders(rq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?q=a&r=b\r\n"));
+        // Request.Params: query, then form, then cookies, in the URI when there is no form copy.
+        rq.uri = "/s?id=1(&q=a&q=b";
+        CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "x=1; ID=)select("}}, "KEY"),
+                  "X-Crowdsec-Appsec-Uri: /s?id=1(&q=a&q=b&q=a,b&id=1(,%29select%28\r\n"));
+        rq.uri = "/s";
+        CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "id=1"}}, "KEY"), "X-Crowdsec-Appsec-Uri: /s\r\n"));
     }
+    // Request.Params joins across query, form and cookies (System.Web, .NET 4.8): only names in 2+ of them.
+    CHECK(ParamsArgs("id=1(", "ID=)union(", {{"Cookie", "id=)select("}}) == "&id=1(,)union(,%29select%28");
+    CHECK(ParamsArgs("a=1&a=2", "b=1&b=2", {{"Cookie", "c=1; c=2"}}) == "");
+    CHECK(ParamsArgs("", "a=1", {{"cookie", " a = x ; \x0B" "a=%41+&b; =z"}, {"Cookie", "a=y"}}) ==
+          "&a=1,%2541%2B%26b,y");  // "a " is another name; cookies are not URL-decoded
+    CHECK(ParamsArgs("i%64=1", "", {{"Cookie", "%69d=2;id=3"}}) == "&i%64=1,3");
+    CHECK(ParamsArgs("", "", {{"Cookie", "a=1;a=2"}}) == "" && ParamsArgs("a=1", "a=2", {}) == "&a=1,2");
 
     // Body charsets ASP.NET would decode but AppSec cannot read.
     CHECK(!UnsafeBodyCharset(""));

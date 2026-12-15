@@ -637,14 +637,16 @@ private:
         bool badHeader = csb::SpoofedAppsecHeader(headers);
         bool localReject = badCharset || badMultipart || badEncoding || badType;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
-        // with those translated and repeated names' values joined as Request.Form joins them (the
-        // application keeps the original bytes).
+        // with those translated and repeated names' values joined as Request.Form and Request.Params join
+        // them (the application keeps the original bytes).
         const void* inspect = body;
         DWORD inspectLen = bodyLen;
         std::string form;
         if (bodyLen && csb::IsFormUrlencoded(ct)) {
             form = csb::EscapeStrayPercent(std::string_view(static_cast<const char*>(body), bodyLen), false);
-            form += csb::RepeatedArgs(form);
+            size_t q = ri.uri.find('?');
+            std::string query = q == std::string::npos ? std::string() : csb::EscapeStrayPercent(ri.uri.substr(q + 1));
+            form += csb::RepeatedArgs(form) + csb::ParamsArgs(query, form, headers);
             inspect = form.data();
             inspectLen = static_cast<DWORD>(form.size());
         }

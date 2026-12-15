@@ -50,6 +50,12 @@ bool IsFormUrlencoded(const std::string& contentType);
 // is "1/*,*/union" to the application while AppSec sees each value alone.
 std::string RepeatedArgs(std::string_view args);
 
+// "&name=v1,v2,v3" for each name given in more than one of query, form and the Cookie headers, the
+// values in that order, else "". System.Web's Request.Params["name"] joins them so: "?id=1/*", a form
+// "id=*/union/*" and a cookie "id=*/select/*" read "1/*,*/union/*,*/select/*". Cookies go out %XX-encoded.
+// shortcut: multipart form fields and server variables (also in Request.Params) are not joined.
+std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers);
+
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
 // classic MVC (prefix "application/json") and XML to ASP.NET Core (application/json+xml). AppSec can parse
