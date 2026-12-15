@@ -58,6 +58,12 @@ std::string RepeatedArgs(std::string_view args);
 // shortcut: multipart form fields and server variables (also in Request.Params) are not joined.
 std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers);
 
+// The copy of a form body AppSec inspects: the body through EscapeStrayPercent (no '#' escape), then its
+// RepeatedArgs and the ParamsArgs of query (the raw query string), that copy and the Cookie headers. It
+// can be about 9x the body, more than AppSec's body limit lets through whole: returns false, out
+// untouched, when the copy would be longer than limit.
+bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out);
+
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
 // classic MVC (prefix "application/json") and XML to ASP.NET Core (application/json+xml). AppSec can parse
@@ -110,7 +116,8 @@ std::string PercentEncodePath(const std::string& utf8);
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
 
 enum class Verdict { Allow, Block, Failure };
-// Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict.
+// Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict. 431 (headers too large
+// for AppSec) blocks: it would otherwise be a failure any client can force by sending large headers.
 Verdict MapStatus(unsigned status);
 
 // True when the request body ended (EOF) after bodyLen bytes while a Content-Length (not chunked)

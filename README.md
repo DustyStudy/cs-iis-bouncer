@@ -26,7 +26,7 @@ request body.
 | AppSec answer | Result |
 |---|---|
 | 200 | request continues |
-| 403 | `log_only: true`: logged, request continues. `log_only: false`: client gets 403 |
+| 403, or 431 (AppSec got more than 1 MB of headers, which only a client's own headers cause) | `log_only: true`: logged, request continues. `log_only: false`: client gets 403 |
 | any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the circuit breaker (see Limits) | `appsec_failure_action` (default `passthrough`; `ban` answers 503 unless `log_only`) |
 
 Verdicts go to their own Windows event log, **CrowdSec IIS Bouncer** (Event Viewer: Applications
@@ -63,8 +63,13 @@ Bodies: for `Content-Type: application/x-www-form-urlencoded...` AppSec gets a c
 with `%uXXXX` and stray `%` translated the same way (`#` is left alone), because ASP.NET's
 `Request.Form` decodes `%uXXXX` too; the application still gets the original bytes. A stray `%`
 becomes `%25`, and the joined pairs below are added to it, so that copy can be up to 9x the
-inspected body plus 3x the query string and cookies: AppSec's own request body limit must allow
-that for `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
+inspected body plus 3x the query string and cookies. CrowdSec AppSec reads at most its
+`max_body_size` (default 10 MiB) of a body and then drops the request (`body_size_exceeded_action:
+drop`, the default), cuts the body (`partial`, which would cut off the joined pairs at its end) or
+skips body inspection (`allow`). So a form copy longer than 10 MiB (or `max_body_bytes`, if that is
+larger), or one the module cannot allocate, is never sent: the request is a detection (event reason
+`form copy for AppSec over its body limit`). Keep AppSec's `max_body_size` at least that large
+(10 MiB, or `max_body_bytes` when larger), which the default already is.
 ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `Request.Form` and
 `Request.Query` too) join the values of a repeated name with `,`, so `id=1/*&id=*/union` is
 `1/*,*/union` to the application while AppSec sees each value alone: for each name given more than
@@ -234,6 +239,13 @@ the app pools recycle.
 - AppSec parses only the first 1000 arguments of a query string, form or JSON body
   (`SecArgumentsLimit`); ASP.NET reads more. CrowdSec 1.8.3 and later block a request over that
   limit (`too_many_args`); older versions let the rest through uninspected, so run 1.8.3 or later.
+  The joined pairs (see Bodies) count too, so a form or query string just under 1000 arguments
+  with repeated names can cross it (blocked on 1.8.3; on older versions the joined pairs are lost).
+  A `pre_eval` hook that allows `too_many_args` has the same effect.
+- CrowdSec AppSec stops reading a body after its `body_read_timeout` (default 1 s) and inspects
+  only what arrived. On a loopback engine a body of a few MiB arrives well within that; with a
+  remote or overloaded engine, raise it, or the end of a large body (and the joined pairs) may go
+  uninspected.
 - The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
   at once, and at most 8 from one client (an IPv4 address, or an IPv6 /64); past either limit, a
   request with a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is
@@ -253,7 +265,8 @@ the app pools recycle.
   arrives (a large `Content-Length` alone costs nothing). While a buffer grows, old and new
   briefly coexist, so a read can peak at about 2x `max_body_bytes`; once read, the body is kept in
   request memory (its own size) until the request ends. A form body's inspection copy (see
-  Bodies above) adds up to 3x more while AppSec is asked, so a form request peaks at about 4x.
+  Bodies above) adds up to 9x more while AppSec is asked (capped at 10 MiB or `max_body_bytes`,
+  with up to 3x that while it is built); if it cannot be allocated, the request is a detection.
 - Multipart bodies are accepted (sent to AppSec) only in the canonical form browsers, curl and
   common HTTP client libraries send. AppSec (Go), ASP.NET Core and classic ASP.NET (System.Web)
   parse multipart differently, so any other shape could hide a form field from AppSec or rename
