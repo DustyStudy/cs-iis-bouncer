@@ -1,0 +1,19 @@
+name: custom/t-cmd
+description: "T-CMD: live-test rule, form field cmd contains whoami"
+rules:
+  - zones:
+      - BODY_ARGS
+    variables:
+      - cmd
+    transform:
+      - lowercase
+    match:
+      type: contains
+      value: whoami
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "cs-iis-bouncer live test T-CMD"

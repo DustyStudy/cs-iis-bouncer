@@ -6,15 +6,33 @@ Destroy it the same day.
 What it builds: a small VPC with one public subnet, a security group that allows TCP 80 and 443
 from `allowed_cidr` only (no 22/3389; shell access is SSM Session Manager), a KMS key (rotation on,
 7-day deletion window) for the EBS root volume and the artifact bucket, an artifact bucket (SSE-KMS,
-versioned, TLS-only, access logs to a separate SSE-S3 log bucket), and one `t3.medium` with IMDSv2
+versioned, TLS-only, access logs to a separate SSE-S3 log bucket), and one `t3.large` with IMDSv2
 and an instance role limited to the SSM Agent channel APIs (not `AmazonSSMManagedInstanceCore`) plus
-reading the four artifact keys, with `kms:Decrypt` only via S3 for that bucket.
+reading the six artifact keys, with `kms:Decrypt` only via S3 for that bucket.
 
 At first boot `user_data` pulls `setup.ps1` from the bucket and runs it as SYSTEM. It installs IIS
-with ASP.NET 4.x, adds a self-signed cert and an HTTPS binding, installs CrowdSec 1.8.3 from the
-GitHub MSI (SHA256-checked), the `appsec-virtual-patching` and `appsec-generic-rules` collections and
-an AppSec listener on `127.0.0.1:7422`, then runs `scripts/install.ps1 -Enforce`, writes
-`default.aspx` and `bitness.aspx`, and finally `C:\cs-proof\done.txt`. Log: `C:\cs-proof\setup.log`.
+with ASP.NET 4.x and WCF HTTP Activation, the ASP.NET Core 10 Hosting Bundle (SHA512 from Microsoft's
+release metadata), adds a self-signed cert and an HTTPS binding, installs CrowdSec 1.8.3 from the
+GitHub MSI (SHA256-checked), the `appsec-virtual-patching`, `appsec-generic-rules` and
+`appsec-crs-inband` collections, the test rules in `appsec/` (T-JSON, T-XML, T-CMD, T-SQLI) and
+an AppSec listener on `127.0.0.1:7422` (`appsec-default`, `crs-inband`, `custom/cs-proof`), then runs
+`scripts/install.ps1 -Enforce`, writes `default.aspx` and `bitness.aspx`, deploys the test apps,
+smoke-tests each one, and finally writes `C:\cs-proof\done.txt`. Log: `C:\cs-proof\setup.log`.
+
+Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `appsec/`):
+
+| Path | Pool | App |
+|---|---|---|
+| `/x.aspx`, `/params.ashx`, `/Svc.asmx`, `/Svc.svc` | DefaultAppPool (x64, .NET 4) | WebForms page, IHttpHandler, ASMX, WCF webHttp |
+| `/x86/...` (same files) | CsX86 (32-bit) | as above, for test 21 |
+| `/core/home/json`, `/core/home/form`, `/core/min` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
+| `/mvc5/home/json` | CsMvc5 (x64, .NET 4) | classic MVC 5 (App_Code compiled at runtime) |
+
+`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the 25-test live plan against
+`http://localhost` on the instance, including the tests that change the bouncer config, the AppSec
+body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSec, and restores all of
+them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
+full detail to `C:\cs-proof\results.txt`. Test 9 (HTTP/2 request trailers) is not automated.
 
 ## Inputs
 
@@ -44,7 +62,10 @@ an AppSec listener on `127.0.0.1:7422`, then runs `scripts/install.ps1 -Enforce`
    if ($LASTEXITCODE) { throw 'checkout of the run commit failed' }
    ```
 
-2. `terraform.tfvars` (gitignored), from `terraform.tfvars.example`: account ID, region, your public
+2. `testapps.zip` (gitignored): `./build-apps.ps1` with a .NET 10 SDK on PATH (or `-Dotnet <path>`).
+   It publishes the ASP.NET Core app and pulls the MVC 5 DLLs from nuget.org (SHA256-pinned).
+
+3. `terraform.tfvars` (gitignored), from `terraform.tfvars.example`: account ID, region, your public
    IP as a /32 (`curl -s https://checkip.amazonaws.com`) and `dll_dir` pointing at `artifact`.
 
 ## Plan, apply, test, destroy
@@ -69,6 +90,17 @@ curl.exe -s -o NUL -w "%{http_code}`n" "http://$h/.env"    # 403 from the bounce
 ```
 
 On the instance: `Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 20`.
+
+Run the live-test plan (about 10-15 minutes) and read the table:
+
+```powershell
+$iid = terraform output -raw instance_id
+./ssm-files.ps1   # writes setup-check.json, reinstall.json (new build onto a running box) and run-tests.json
+$cid = aws ssm send-command --instance-ids $iid --document-name AWS-RunPowerShellScript --parameters file://run-tests.json --timeout-seconds 600 --query Command.CommandId --output text
+aws ssm get-command-invocation --instance-id $iid --command-id $cid --query '[Status,StandardOutputContent]' --output text
+```
+
+Repeat the last command until the status is `Success` (or `Failed`).
 
 When done:
 

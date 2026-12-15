@@ -357,8 +357,9 @@ the app pools recycle.
   forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
   other than 200 and 403) from AppSec is an AppSec failure.
 - AppSec's time grows with the body: with the CRS (Coraza, one desktop core) about 3-5 ms per KB
-  of form, JSON or text (a 64 KB form 200-300 ms, 1 MB 3-4 s); the live Server 2022 box was about 3x
-  faster. So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body, and AppSec
+  of form, JSON or text (a 64 KB form 200-300 ms, 1 MB 3-4 s). On the live Server 2022 box (t3.large,
+  CRS inband) a 1 MB form did not finish in 8 s: at `appsec_timeout_ms: 5000` it failed closed after
+  `appsec_us` 8,011,988. So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body, and AppSec
   keeps working on it after the module gives up, so a small request queued behind such bodies times out
   too. Therefore, even with `passthrough` (and unless `log_only`), the request is blocked (403, event
   1002 `appsec timeout (fails closed)` or `appsec failure on a request over 16 KiB (fails closed)`):
@@ -372,6 +373,10 @@ the app pools recycle.
   `appsec_timeout_ms` for `max_body_bytes`: send a form of `max_body_bytes` (2x for a form with repeated
   names) through a test rule that blocks, read `appsec_us` in event 1000 and set the timeout well above
   it, or lower `max_body_bytes`. Event 1002 is logged at most once a minute (with a count).
+- The module's wait for AppSec can run well past `appsec_timeout_ms` when it sends a body (the timeout
+  applies per WinHTTP phase, not to the whole call). Measured on the live box: 4.02 s at
+  `appsec_timeout_ms: 200` (1 MB form), 8.0 s at 5000 (1 MB form), and about 2.0 s for a stopped engine
+  (loopback connect retries). Plan request latency for these, not for `appsec_timeout_ms`.
 - With the default `passthrough`, anyone who can make AppSec fail in another way than a timeout (an
   error status, for example) on a request of 16 KiB or less gets through uninspected. Watch event 1002,
   or use `ban`.

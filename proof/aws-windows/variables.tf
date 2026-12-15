@@ -35,9 +35,9 @@ variable "dll_dir" {
 }
 
 variable "instance_type" {
-  description = "EC2 instance type."
+  description = "EC2 instance type. t3.large: IIS with four app pools, CrowdSec with CRS and test 21's ten 16 MB bodies need more than 4 GiB."
   type        = string
-  default     = "t3.medium"
+  default     = "t3.large"
 }
 
 variable "vpc_cidr" {
