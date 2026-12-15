@@ -68,9 +68,11 @@ CrowdSec's `base-config` turns on AppSec's JSON and XML body parsers only for a 
 starting with exactly `application/json`, `application/xml` or `text/xml` (case-sensitive); for
 anything else, rules on `json.*` body fields or XML never match. ASP.NET reads JSON from
 `application/json`, `text/json` and any `+json` type, and XML from `application/xml`, `text/xml`
-and any `+xml` type, in any letter case (with spaces allowed around `/`). Such a `Content-Type`
-(for example `Application/JSON`, `text/json`, `application/vnd.api+json`, `application/soap+xml`)
-is sent to AppSec as `application/json` or `application/xml`, its parameters unchanged; the
+and any `+xml` type, in any letter case (with spaces allowed around `/`); the suffix after the
+last `+` decides (`application/xml+json` is JSON), and ASP.NET Core MVC ignores whatever follows
+the subtype (`text/json, application/xml` is JSON). Such a `Content-Type` (for example
+`Application/JSON`, `text/json`, `application/vnd.api+json`, `application/soap+xml`) is sent to
+AppSec as `application/json` or `application/xml`, the rest of the value unchanged; the
 application still gets the original header, but AppSec rules that match the original media type
 (say `vnd.api+json`) no longer see it. A request with a body whose `Content-Type` is both a form
 to classic ASP.NET (which prefix-matches `application/x-www-form-urlencoded`) and JSON or XML to
