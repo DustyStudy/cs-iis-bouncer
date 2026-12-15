@@ -387,6 +387,28 @@ int main() {
         CHECK(!FormCopy(pct, "a=", {}, 9000, &out));
     }
 
+    // Round 6 (live test 19a): the copy is capped at 2x max_body_bytes (within AppSec's 10 MiB), and an AppSec
+    // failure (timeout included) on a request that sends AppSec over 16 KiB blocks even under passthrough.
+    {
+        CHECK(FormCopyLimit(65536) == 131072);
+        CHECK(FormCopyLimit(4194304) == 8388608);           // 19a: a= + 3.3 MB '%' + HPP is a 9.9 MB copy
+        CHECK(FormCopyLimit(8u << 20) == 10u << 20);        // AppSec's default max_body_size
+        CHECK(FormCopyLimit(16u << 20) == 16u << 20);       // README: AppSec's limit raised to max_body_bytes
+        CHECK(FormCopyLimit(0xFFFFFFFFu) == 0xFFFFFFFFu);   // no overflow
+        Config pass;  // defaults: passthrough, log_only
+        pass.log_only = false;
+        CHECK(!FailureBlocks(pass, 0));                     // bodiless: engine down still passes (live 0c/23a)
+        CHECK(!FailureBlocks(pass, kFailClosedBytes));
+        CHECK(FailureBlocks(pass, kFailClosedBytes + 1));
+        CHECK(FailureBlocks(pass, 9900000));                // 19a: a timed-out 9.9 MB copy no longer passes
+        Config ban = pass;
+        ban.failure_blocks = true;
+        CHECK(FailureBlocks(ban, 0));
+        Config lo;  // log_only never blocks
+        lo.failure_blocks = true;
+        CHECK(!FailureBlocks(lo, 9900000));
+    }
+
     // Body charsets ASP.NET would decode but AppSec cannot read.
     CHECK(!UnsafeBodyCharset(""));
     CHECK(!UnsafeBodyCharset("application/json"));

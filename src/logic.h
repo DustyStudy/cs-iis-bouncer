@@ -64,6 +64,20 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
 // untouched, when the copy would be longer than limit.
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out);
 
+// The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
+// make AppSec work much more than for a max_body_bytes body (its time grows with the bytes, ~1-5 ms per KB
+// with CRS), and at most AppSec's default 10 MiB body limit unless max_body_bytes is above that.
+size_t FormCopyLimit(unsigned maxBodyBytes);
+
+// AppSec failures (timeout, error status, unreachable) on a request that sends AppSec more than this
+// (header block plus body or form copy) block even under passthrough: a large enough body makes AppSec
+// time out, so passing it would be a bypass any client can trigger. Smaller requests take AppSec a few
+// tens of ms with CRS, far inside the timeout.
+constexpr size_t kFailClosedBytes = 16 * 1024;
+
+// True when an AppSec failure blocks the request: ban, or more than kFailClosedBytes sent; never in log_only.
+bool FailureBlocks(const Config& c, size_t appsecBytes);
+
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
 // classic MVC (prefix "application/json") and XML to ASP.NET Core (application/json+xml). AppSec can parse

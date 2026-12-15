@@ -50,7 +50,6 @@ const int kMaxBodyReadsPerIp = 8;
 volatile LONG g_bodyReads = 0;
 SRWLOCK g_ipLock = SRWLOCK_INIT;
 std::unordered_map<std::string, int> g_ipBodyReads;  // guarded by g_ipLock
-const size_t kAppsecBodyLimit = 10 * 1024 * 1024;  // CrowdSec AppSec's default max_body_size
 const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
 const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
 
@@ -641,10 +640,10 @@ private:
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated and repeated names' values joined as Request.Form and Request.Params join
         // them (the application keeps the original bytes).
-        // That copy can be 9x the body. Past AppSec's body limit (CrowdSec max_body_size, 10 MiB by default,
-        // at least max_body_bytes per the README) AppSec drops it, cuts the joined pairs off its end
-        // ("partial") or skips the body ("allow"), and building it can run a 32-bit pool out of memory
-        // (the failure action): a copy over that limit, or one that cannot be built, is a detection.
+        // That copy can be 9x the body. AppSec's time grows with it (a 10 MB copy took 3.8 s in the live test,
+        // past any timeout); past its body limit (CrowdSec max_body_size, 10 MiB by default) AppSec drops it,
+        // cuts the joined pairs off its end ("partial") or skips the body ("allow"); and building it can run a
+        // 32-bit pool out of memory: a copy over FormCopyLimit, or one that cannot be built, is a detection.
         const void* inspect = body;
         DWORD inspectLen = bodyLen;
         std::string form;
@@ -654,7 +653,7 @@ private:
             std::string_view query = q == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(q + 1);
             try {
                 badCopy = !csb::FormCopy(std::string_view(static_cast<const char*>(body), bodyLen), query, headers,
-                                         (std::max)(size_t{g_cfg.max_body_bytes}, kAppsecBodyLimit), &form);
+                                         csb::FormCopyLimit(g_cfg.max_body_bytes), &form);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
             }
@@ -663,9 +662,13 @@ private:
             inspectLen = static_cast<DWORD>(form.size());
         }
         std::string cookedUri;
+        std::string appsecHeaders;
+        if (!localReject) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, !form.empty());
+        // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
+        size_t appsecBytes = appsecHeaders.size() + inspectLen;
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (!localReject && now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, !form.empty()), inspect, inspectLen, &localReject);
+            status = CallAndTrack(appsecHeaders, inspect, inspectLen, &localReject);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
@@ -678,8 +681,9 @@ private:
                 csb::RequestInfo rc = ri;
                 rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
-                unsigned cookedStatus =
-                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty()), inspect, inspectLen, &localReject);
+                std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
+                appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, &localReject);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }
@@ -715,7 +719,7 @@ private:
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
                              : badType ? ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core content_type=" + Cap(ct)
-                             : badCopy ? ": form copy for AppSec over its body limit (max_body_bytes or 10 MiB)"
+                             : badCopy ? ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"
                                          " body_bytes=" + std::to_string(bodyLen)
                              : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
                              : localReject ? std::string(": appsec request rejected locally (invalid header)")
@@ -725,9 +729,12 @@ private:
             } catch (...) {
             }
         } else {
-            block = g_cfg.failure_blocks && !g_cfg.log_only;
+            block = csb::FailureBlocks(g_cfg, appsecBytes);
             try {  // a throw here would skip Pass() and its 408 for a timed-out body
-                LogFailure(block, "appsec failure", detail);
+                LogFailure(block,
+                           block && !g_cfg.failure_blocks ? "appsec failure on a request over 16 KiB (fails closed)"
+                                                          : "appsec failure",
+                           detail + " appsec_bytes=" + std::to_string(appsecBytes));
             } catch (...) {
             }
         }
