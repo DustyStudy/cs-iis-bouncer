@@ -188,8 +188,8 @@ labels:
     foreach ($u in $smoke.Keys) {
         $code = & curl.exe -s -o "$Work\smoke.txt" -w '%{http_code}' --max-time 120 "http://localhost$u"
         $body = Get-Content -Raw "$Work\smoke.txt" -ErrorAction SilentlyContinue
-        # Svc.svc has a POST-only operation: GET gets 405, which still proves WCF activation compiled and hosted it.
-        $ok = if ($u -eq '/Svc.svc') { $code -in '200', '405' } else { $code -eq '200' -and $body -like "*$($smoke[$u])*" }
+        # Svc.svc has a POST-only operation: GET gets 405 (or 307 to the service page), which still proves WCF activation hosted it.
+        $ok = if ($u -eq '/Svc.svc') { $code -in '200', '307', '405' } else { $code -eq '200' -and $body -like "*$($smoke[$u])*" }
         Write-Host "smoke $u -> $code"
         if (-not $ok) { throw "test app $u answered $code`: $body" }
     }

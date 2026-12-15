@@ -118,6 +118,12 @@ function Restart-HttpService {
     Write-Detail "net stop http: $(Invoke-Native net.exe 'stop', 'http', '/y')"
     Start-Service http
     if ($up) { Start-Service $up }
+    # IIS needs a few seconds after the restart; a request sent at once gets no answer (curl 000).
+    foreach ($i in 1..60) {
+        if ((& curl.exe -s -o NUL -w '%{http_code}' --max-time 5 'http://localhost/x.aspx') -eq '200') { return }
+        Start-Sleep -Seconds 1
+    }
+    throw 'IIS did not answer within 60 s after the HTTP service restart'
 }
 
 function Invoke-Recycle([string[]]$Names = $Pools) {
@@ -242,7 +248,8 @@ try {
     Test-Req '10b' 'form CT application<TAB>/x-www...' '/core/home/form' POST @("Content-Type: application`t/x-www-form-urlencoded") $cmdHit -Want 403 -EventId 1000
     Test-Req '10c' 'no FP: plain form cmd=ls' '/core/home/form' POST @($form) (New-Body 'cmd-ok.txt' 'cmd=ls') -Want 200 -NoBlockEvent
     $ibm = Join-Path $Bodies 'soap-ibm037.xml'
-    [IO.File]::WriteAllBytes($ibm, [Text.Encoding]::GetEncoding(37).GetBytes(($soap11 -f 'saml2') -replace 'encoding="utf-8"', 'encoding="ibm037"'))
+    $ibmText = ($soap11 -f 'saml2') -replace 'encoding="utf-8"', 'encoding="ibm037"'   # not inline: a comma inside a method call splits the arguments
+    [IO.File]::WriteAllBytes($ibm, [Text.Encoding]::GetEncoding(37).GetBytes($ibmText))
     Test-Req '11a' 'ASMX charset_=ibm037 envelope' '/Svc.asmx' POST @('Content-Type: text/xml; charset_=ibm037', $soapAction) $ibm -Want 403 -EventId 1000 -EventText 'charset AppSec cannot read'
     Test-Req '11b' 'no FP: ASMX utf-8 envelope' '/Svc.asmx' POST @('Content-Type: text/xml; charset=utf-8', $soapAction) (New-Body 'soap-ok.xml' ($soap11 -f 'hello')) -Want 200 -NoBlockEvent
     Test-Req '12a' 'HPP GET id=1/*&id=*/union/*...' "/params.ashx?$hpp" -Want 403 -EventId 1000
