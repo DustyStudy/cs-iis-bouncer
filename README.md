@@ -213,7 +213,7 @@ the app pools recycle.
 | `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000) |
 | `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks |
-| `max_body_bytes` | `65536` | how much of each request body is inspected (0-16777216; 0 = none) |
+| `max_body_bytes` | `65536` | how much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this |
 
 ## Limits
 
@@ -353,7 +353,10 @@ the app pools recycle.
   forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
   other than 200 and 403) from AppSec is an AppSec failure.
 - With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout gets
-  through uninspected. Watch event 1002.
+  through uninspected. Watch event 1002. A form body's copy (up to 9x, see Bodies) takes AppSec
+  longer than the body itself: with 50 regex rules on ARGS, a 64 KB form of repeated `%` values
+  took 53 ms and its 372 KB copy 113 ms. Check `appsec_us` for a form of `max_body_bytes` against
+  `appsec_timeout_ms`, or use `ban`.
 - Responses served from the http.sys kernel cache (static files) never reach the module.
 - The module entry is locked (`lockItem`) in `applicationHost.config`, so a site's
   `web.config` cannot `<remove>` it. An administrator can still remove or unlock it.
