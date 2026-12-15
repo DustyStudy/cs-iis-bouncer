@@ -1,0 +1,19 @@
+name: custom/t-json
+description: "T-JSON: live-test rule, JSON field VMwareSSOToken contains saml2"
+rules:
+  - zones:
+      - BODY_ARGS
+    variables:
+      - json.VMwareSSOToken
+    transform:
+      - lowercase
+    match:
+      type: contains
+      value: saml2
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "cs-iis-bouncer live test T-JSON"

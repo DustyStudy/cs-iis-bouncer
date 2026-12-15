@@ -79,7 +79,7 @@ resource "aws_s3_bucket_policy" "logs" {
   depends_on = [aws_s3_bucket_public_access_block.logs]
 }
 
-# Artifact bucket: DLLs, install.ps1, setup.ps1.
+# Artifact bucket: DLLs, install.ps1, setup.ps1, run-tests.ps1, testapps.zip.
 resource "aws_s3_bucket" "artifacts" {
   bucket_prefix = "cs-iis-proof-artifacts-"
   force_destroy = true # throwaway
@@ -153,6 +153,8 @@ locals {
     "bouncer/x86/crowdsec-iis-bouncer.dll" = "${var.dll_dir}/x86/crowdsec-iis-bouncer.dll"
     "scripts/install.ps1"                  = "${path.module}/../../scripts/install.ps1"
     "setup.ps1"                            = "${path.module}/setup.ps1"
+    "run-tests.ps1"                        = "${path.module}/run-tests.ps1"
+    "testapps.zip"                         = "${path.module}/testapps.zip" # build-apps.ps1 output (gitignored)
   }
 }
 

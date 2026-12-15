@@ -1,0 +1,11 @@
+name: custom/t-sqli
+description: "T-SQLI: live-test rule, any argument matches union...select"
+seclang_rules:
+  - SecRule ARGS "@rx (?i)union.*select" "id:9002,phase:2,deny,status:403,t:urlDecodeUni,log,msg:'T-SQLI'"
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "cs-iis-bouncer live test T-SQLI"

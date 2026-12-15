@@ -1,0 +1,400 @@
+#Requires -RunAsAdministrator
+<#
+.SYNOPSIS
+  Runs the 25-test live plan (C:\repos\cs-iis-bouncer-live-test-plan.md, rounds 1-5) on the proof instance.
+.DESCRIPTION
+  Sends every request to http://localhost (no laptop proxy in the way), reads the bouncer's events that each
+  request produced, and prints one compact PASS/FAIL/OBSERVE/SKIP table (small enough for SSM's 24,000-char
+  output). Full detail (response snippets, whole event messages) goes to C:\cs-proof\results.txt.
+  Tests that change the bouncer config, CrowdSec's AppSec config or http.sys limits restore them at the end,
+  also when the run fails.
+.PARAMETER Skip431
+  Skip test 22 (raises http.sys MaxFieldLength/MaxRequestBytes and restarts the HTTP service twice).
+#>
+param([switch]$Skip431)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$Work = 'C:\cs-proof'
+$Bodies = Join-Path $Work 'bodies'
+$ResultsFile = Join-Path $Work 'results.txt'
+$Base = 'http://localhost'
+$LogName = 'CrowdSec IIS Bouncer'
+$AppCmd = "$env:windir\system32\inetsrv\appcmd.exe"
+$Pools = 'DefaultAppPool', 'CsCore', 'CsMvc5', 'CsX86'
+$BouncerCfg = Join-Path $env:ProgramData 'CrowdSec\bouncers\crowdsec-iis-bouncer.yaml'
+$AppsecCfg = Join-Path $env:ProgramData 'CrowdSec\config\appsec-configs\cs-proof.yaml'
+$HttpParams = 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters'
+$XssQuery = '/x.aspx?q=%3Cscript%3Ealert(1)%3C/script%3E'
+
+New-Item -ItemType Directory -Force $Bodies | Out-Null
+Set-Content -Path $ResultsFile -Value "cs-iis-bouncer live test $(Get-Date -Format o)" -Encoding UTF8
+function Write-Detail([string]$m) { Add-Content -Path $ResultsFile -Value $m -Encoding UTF8 }
+
+$rows = New-Object System.Collections.ArrayList
+
+# ---------- helpers ----------
+
+function Get-Watermark {
+    $e = Get-WinEvent -LogName $LogName -MaxEvents 1 -ErrorAction SilentlyContinue
+    if ($e) { $e.RecordId } else { 0 }
+}
+function Get-EventsSince([long]$Mark) {
+    @(Get-WinEvent -LogName $LogName -MaxEvents 300 -ErrorAction SilentlyContinue |
+        Where-Object { $_.RecordId -gt $Mark } | Sort-Object RecordId)
+}
+function Get-EventText($e) {
+    $m = if ($e.Message) { $e.Message } else { [string]$e.Properties[0].Value }
+    $m -replace '\s+', ' '
+}
+# "1000 blocked: <local reason> st=403 us=812", without ip/host/uri noise. -Uri adds the cooked_uri tail.
+function Format-Event($e, [switch]$Uri) {
+    $m = Get-EventText $e
+    $s = "$($e.Id) $(($m -split ' ip=')[0])"
+    if ($m -match 'appsec_status=(\d+)') { $s += " st=$($Matches[1])" }
+    if ($m -match 'appsec_us=(\d+)') { $s += " us=$($Matches[1])" }
+    if ($Uri -and $m -match 'cooked_uri=(\S+)') { $c = $Matches[1]; $s += " cooked=..." + $c.Substring([Math]::Max(0, $c.Length - 70)) }
+    $s
+}
+
+function New-Body([string]$Name, [string]$Text) {
+    $p = Join-Path $Bodies $Name
+    [IO.File]::WriteAllText($p, $Text, (New-Object Text.ASCIIEncoding))
+    $p
+}
+
+# One request through curl.exe. Headers go through a file (-H @file): Windows PowerShell 5.1 mangles quotes in
+# native arguments, and a file keeps real tabs. "Expect:" stops curl's 100-continue on large bodies.
+function Invoke-Req([string]$Path, [string]$Method = 'GET', [string[]]$Headers = @(), [string]$BodyFile) {
+    $hdr = Join-Path $Bodies 'headers.txt'
+    [IO.File]::WriteAllText($hdr, ((@('Expect:') + $Headers) -join "`n") + "`n", (New-Object Text.ASCIIEncoding))
+    $resp = Join-Path $Work 'resp.txt'
+    $a = @('-s', '-o', $resp, '-w', '%{http_code}', '--max-time', '180', '--path-as-is', '-X', $Method, '-H', "@$hdr")
+    if ($BodyFile) { $a += '--data-binary', "@$BodyFile" }
+    $a += "$Base$Path"
+    $code = & curl.exe @a
+    $exit = $LASTEXITCODE
+    $body = if (Test-Path $resp) { [IO.File]::ReadAllText($resp) } else { '' }
+    @{ code = [string]$code; body = $body; exit = $exit }
+}
+
+# Runs one request and records a row. Want: '403', '200|403', '!200' (anything but 200). Event: the event id
+# that must appear (with EventText in its message); NoBlockEvent: no 1000/1001 may appear.
+function Test-Req {
+    param([string]$Id, [string]$Name, [string]$Path, [string]$Method = 'GET', [string[]]$Headers = @(),
+        [string]$BodyFile, [string]$Want, [int]$EventId, [string]$EventText, [switch]$NoBlockEvent,
+        [switch]$Observe, [switch]$ShowUri, [switch]$Fresh)
+    if ($Fresh) { Invoke-Recycle (Get-PoolFor $Path) }
+    $mark = Get-Watermark
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-Req -Path $Path -Method $Method -Headers $Headers -BodyFile $BodyFile
+    $ms = $sw.ElapsedMilliseconds
+    Start-Sleep -Milliseconds 300  # the event is written before the response, but give the log a moment
+    $ev = Get-EventsSince $mark
+    $codeOk = if ($Want -match '^!(\d+)$') { $r.code -ne $Matches[1] } else { $r.code -in ($Want -split '\|') }
+    $evOk = $true
+    if ($EventId) { $evOk = [bool]($ev | Where-Object { $_.Id -eq $EventId -and (-not $EventText -or (Get-EventText $_) -like "*$EventText*") }) }
+    if ($NoBlockEvent) { $evOk = -not ($ev | Where-Object { $_.Id -in 1000, 1001 }) }
+    $result = if ($Observe) { 'OBSERVE' } elseif ($codeOk -and $evOk) { 'PASS' } else { 'FAIL' }
+    $evShort = (@($ev | ForEach-Object { Format-Event $_ -Uri:$ShowUri }) -join ' | ')
+    Add-Row $Id $Name $Want $r.code $result $evShort
+    $b = $r.body -replace '\s+', ' '
+    if ($b.Length -gt 200) { $b = $b.Substring(0, 200) }
+    $h = $Headers | ForEach-Object { if ($_.Length -gt 120) { $_.Substring(0, 120) + '...' } else { $_ } }
+    Write-Detail "[$Id] $Name`n  $Method $Path  headers: $($h -join ' ; ')  body: $BodyFile`n  -> $($r.code) $result  response: $b"
+    foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
+    $script:last = @{ code = $r.code; events = $ev; ms = $ms; exit = $r.exit }
+}
+# Event 1002 is logged at most once a minute per worker process: tests that need a fresh one use -Fresh,
+# which recycles the pool serving the path (a new worker logs its first failure at once).
+function Get-PoolFor([string]$Path) {
+    switch -regex ($Path) { '^/core/' { 'CsCore' } '^/mvc5/' { 'CsMvc5' } '^/x86/' { 'CsX86' } default { 'DefaultAppPool' } }
+}
+function Add-Row($Id, $Name, $Want, $Got, $Result, $Ev) {
+    $evCap = if ($Ev.Length -gt 110) { $Ev.Substring(0, 107) + '...' } else { $Ev }
+    [void]$rows.Add([pscustomobject]@{ T = $Id; Test = $Name; Want = $Want; Got = $Got; Result = $Result; Event = $evCap })
+}
+
+# Windows PowerShell 5.1 under 'Stop' turns a native exe's stderr into a throw; collect it as text instead.
+function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+    $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { (& $Exe @Arguments 2>&1 | ForEach-Object { "$_" }) -join ' ' } finally { $ErrorActionPreference = $eap }
+}
+
+# net stop http /y stops every service that depends on HTTP (IIS, WinRM, ...): start again exactly those that ran.
+function Restart-HttpService {
+    $up = @((Get-Service http).DependentServices | Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name })
+    Write-Detail "net stop http: $(Invoke-Native net.exe 'stop', 'http', '/y')"
+    Start-Service http
+    if ($up) { Start-Service $up }
+    # IIS needs a few seconds after the restart; a request sent at once gets no answer (curl 000).
+    foreach ($i in 1..60) {
+        if ((& curl.exe -s -o NUL -w '%{http_code}' --max-time 5 'http://localhost/x.aspx') -eq '200') { return }
+        Start-Sleep -Seconds 1
+    }
+    throw 'IIS did not answer within 60 s after the HTTP service restart'
+}
+
+function Invoke-Recycle([string[]]$Names = $Pools) {
+    foreach ($n in $Names) { [void](Invoke-Native $AppCmd 'recycle', 'apppool', "/apppool.name:$n") }
+    Start-Sleep -Seconds 2
+}
+
+# key: value lines, as install.ps1 writes them. Each key must already be in the file exactly once.
+function Set-BouncerConfig([hashtable]$Values) {
+    $t = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($BouncerCfg))
+    foreach ($k in $Values.Keys) {
+        $re = "(?im)^[ \t]*$k[ \t]*:[^\r\n]*"
+        if ([regex]::Matches($t, $re).Count -ne 1) { throw "$BouncerCfg must hold exactly one '$k' line" }
+        $t = [regex]::Replace($t, $re, "${k}: $($Values[$k])")
+    }
+    Write-ConfigBytes ((New-Object Text.UTF8Encoding $false).GetBytes($t))
+    Write-Detail "config: $(($Values.Keys | ForEach-Object { "$_=$($Values[$_])" }) -join ', ')"
+    Invoke-Recycle
+}
+# w3wp opens the config (sharing read) when a worker starts: retry a sharing violation, as install.ps1 does.
+function Write-ConfigBytes([byte[]]$Bytes) {
+    for ($i = 1; ; $i++) {
+        try { [IO.File]::WriteAllBytes($BouncerCfg, $Bytes); return }
+        catch { if ($i -ge 20) { throw } }
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+function Test-Port([int]$Port) {
+    $tcp = New-Object Net.Sockets.TcpClient
+    try { $tcp.Connect('127.0.0.1', $Port); $true } catch { $false } finally { $tcp.Dispose() }
+}
+# AppSec is ready when an XSS probe is blocked again (CRS takes a while to load after a restart).
+function Wait-AppsecReady {
+    $deadline = (Get-Date).AddMinutes(4)
+    while ($true) {
+        if ((Test-Port 7422) -and (Invoke-Req $XssQuery).code -eq '403') { return }
+        if ((Get-Date) -gt $deadline) { throw 'AppSec did not block the XSS probe within 4 minutes of a CrowdSec start' }
+        Start-Sleep -Seconds 3
+    }
+}
+function Restart-CrowdSec { Restart-Service crowdsec; Wait-AppsecReady }
+function Set-BodySizeAction([string]$Action) {
+    $t = [IO.File]::ReadAllText($AppsecCfg)
+    $t = $t -replace 'SetBodySizeExceededAction\("[a-z]+"\)', "SetBodySizeExceededAction(`"$Action`")"
+    [IO.File]::WriteAllText($AppsecCfg, $t, (New-Object Text.ASCIIEncoding))
+    Write-Detail "crowdsec body_size_exceeded_action=$Action"
+    Restart-CrowdSec
+}
+
+# Puts back the http.sys values saved before test 22 (or removes them if there were none), then restarts HTTP.
+function Restore-HttpLimits {
+    foreach ($n in 'MaxFieldLength', 'MaxRequestBytes') {
+        if ($null -ne $httpSaved[$n]) { New-ItemProperty -Force $HttpParams -Name $n -PropertyType DWord -Value $httpSaved[$n] | Out-Null }
+        elseif ($null -ne (Get-ItemProperty $HttpParams -Name $n -ErrorAction SilentlyContinue)) { Remove-ItemProperty $HttpParams -Name $n }
+    }
+    Restart-HttpService
+}
+
+function Get-PoolPid([string]$Pool) {
+    $p = Get-CimInstance Win32_Process -Filter "Name='w3wp.exe'" | Where-Object { $_.CommandLine -match "-ap `"$Pool`"" } | Select-Object -First 1
+    if ($p) { [int]$p.ProcessId } else { 0 }
+}
+
+# ---------- saved state, restored in finally ----------
+$origBouncer = [IO.File]::ReadAllBytes($BouncerCfg)
+$origAppsec = [IO.File]::ReadAllBytes($AppsecCfg)
+$httpTouched = $false
+$httpSaved = @{}
+
+$soap11 = '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Echo xmlns="http://tempuri.org/"><s>{0}</s></Echo></soap:Body></soap:Envelope>'
+$soapAction = 'SOAPAction: "http://tempuri.org/Echo"'
+$form = 'Content-Type: application/x-www-form-urlencoded'
+$hpp = 'id=1/*&id=*/union/*&id=*/select/*&id=*/pw'
+$hppTail = '&id=1/*&id=*/union/*&id=*/select/*'
+$copyCap = 'form copy for AppSec over its limit'
+$failClosedTimeout = 'appsec timeout (fails closed)'
+
+try {
+    Write-Detail "curl: $(Invoke-Native curl.exe '-V')"
+    Write-Detail "cscli: $(Invoke-Native "$env:ProgramFiles\CrowdSec\cscli.exe" 'version')"
+    Wait-AppsecReady
+
+    $jsonHit = New-Body 'json-hit.json' '{"VMwareSSOToken":"saml2"}'
+    $jsonOk = New-Body 'json-ok.json' '{"VMwareSSOToken":"ok"}'
+    $xmlHit = New-Body 'xml-hit.xml' '<a>saml2</a>'
+    $any = New-Body 'any.txt' 'x=1'
+
+    # ---- Baseline ----
+    Test-Req '0a' 'x.aspx plain' '/x.aspx' -Want 200 -NoBlockEvent
+    Test-Req '0b' 'x.aspx XSS query' $XssQuery -Want 403 -EventId 1000
+    Stop-Service crowdsec
+    Test-Req '0c' 'XSS GET, CrowdSec stopped (passthrough)' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
+    Test-Req '0d' 'CrowdSec stopped: 20 KB form fails closed' '/params.ashx' POST @($form) (New-Body 'x-20k.txt' ('a=' + ('x' * 20000))) -Want 403 -EventId 1002 -EventText 'over 16 KiB (fails closed)' -Fresh
+    Test-Req '0e' 'CrowdSec stopped: 2 KB form passes' '/params.ashx' POST @($form) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
+    Start-Service crowdsec; Wait-AppsecReady
+
+    # ---- R1 (PR #16) ----
+    $i = 0
+    foreach ($ct in 'application/json', 'text/json', 'Application/JSON', 'application/vnd.api+json') {
+        Test-Req "1$([char](97 + $i))" "core [FromBody] $ct" '/core/home/json' POST @("Content-Type: $ct") $jsonHit -Want 403 -EventId 1000; $i++
+    }
+    Test-Req '1e' 'core minimal API /min application/json' '/core/min' POST @('Content-Type: application/json') $jsonHit -Want 403 -EventId 1000
+    Test-Req '2a' 'ASMX T-XML Text/Xml' '/Svc.asmx' POST @('Content-Type: Text/Xml') $xmlHit -Want 403 -EventId 1000
+    Test-Req '2b' 'ASMX T-XML application/soap+xml' '/Svc.asmx' POST @('Content-Type: application/soap+xml') $xmlHit -Want 403 -EventId 1000
+    Test-Req '3' 'x-www-form-urlencoded+json' '/core/home/json' POST @('Content-Type: application/x-www-form-urlencoded+json') $any -Want 403 -EventId 1000 -EventText 'different body type'
+    Test-Req '4' 'no FP: json; charset=utf-8, ok' '/core/home/json' POST @('Content-Type: application/json; charset=utf-8') $jsonOk -Want 200 -NoBlockEvent
+
+    # ---- R2 (PR #17) ----
+    $i = 0
+    foreach ($ct in 'application/xml+json', 'text/json, application/xml', 'text/json (c)') {
+        Test-Req "5$([char](97 + $i))" "core T-JSON $ct" '/core/home/json' POST @("Content-Type: $ct") $jsonHit -Want 403 -EventId 1000; $i++
+    }
+    Test-Req '6a' 'MVC5 T-JSON Application/JSONx' '/mvc5/home/json' POST @('Content-Type: Application/JSONx') $jsonHit -Want 403 -EventId 1000
+    Test-Req '6b' 'MVC5 T-JSON APPLICATION/JSON-patch' '/mvc5/home/json' POST @('Content-Type: APPLICATION/JSON-patch') $jsonHit -Want 403 -EventId 1000
+    Test-Req '7' 'application/json+xml' '/core/home/json' POST @('Content-Type: application/json+xml') $jsonHit -Want 403 -EventId 1000 -EventText 'different body type to classic ASP.NET and ASP.NET Core'
+    $i = 0
+    foreach ($p in '/x.aspx.', '/x.aspx%20', '/x.aspx::$DATA', '/x.aspx;.jpg') {
+        Test-Req "8$([char](97 + $i))" "path suffix $p not served" $p -Want '!200'; $i++
+    }
+    Add-Row '9' 'HTTP/2 request trailers (observe)' '-' '-' 'SKIP' 'needs an HTTP/2 client that sends request trailers; not run here'
+
+    # ---- R3 (PR #18) ----
+    $cmdHit = New-Body 'cmd-hit.txt' 'cmd=whoami'
+    Test-Req '10a' "form CT 'application /x-www...'" '/core/home/form' POST @('Content-Type: application /x-www-form-urlencoded') $cmdHit -Want 403 -EventId 1000
+    Test-Req '10b' 'form CT application<TAB>/x-www...' '/core/home/form' POST @("Content-Type: application`t/x-www-form-urlencoded") $cmdHit -Want 403 -EventId 1000
+    Test-Req '10c' 'no FP: plain form cmd=ls' '/core/home/form' POST @($form) (New-Body 'cmd-ok.txt' 'cmd=ls') -Want 200 -NoBlockEvent
+    $ibm = Join-Path $Bodies 'soap-ibm037.xml'
+    $ibmText = ($soap11 -f 'saml2') -replace 'encoding="utf-8"', 'encoding="ibm037"'   # not inline: a comma inside a method call splits the arguments
+    [IO.File]::WriteAllBytes($ibm, [Text.Encoding]::GetEncoding(37).GetBytes($ibmText))
+    Test-Req '11a' 'ASMX charset_=ibm037 envelope' '/Svc.asmx' POST @('Content-Type: text/xml; charset_=ibm037', $soapAction) $ibm -Want 403 -EventId 1000 -EventText 'charset AppSec cannot read'
+    Test-Req '11b' 'no FP: ASMX utf-8 envelope' '/Svc.asmx' POST @('Content-Type: text/xml; charset=utf-8', $soapAction) (New-Body 'soap-ok.xml' ($soap11 -f 'hello')) -Want 200 -NoBlockEvent
+    Test-Req '12a' 'HPP GET id=1/*&id=*/union/*...' "/params.ashx?$hpp" -Want 403 -EventId 1000
+    Test-Req '12b' 'HPP POST form same pairs' '/params.ashx' POST @($form) (New-Body 'hpp.txt' $hpp) -Want 403 -EventId 1000
+    Test-Req '12c' 'no FP: checkbox form c=a&c=b' '/params.ashx' POST @($form) (New-Body 'checkbox.txt' 'c=a&c=b') -Want 200 -NoBlockEvent
+    Test-Req '12d' 'c=a&c=b + HPP: cooked_uri shows c=a,b' '/params.ashx' POST @($form) (New-Body 'checkbox-hpp.txt' "c=a&c=b&$hpp") -Want 403 -EventId 1000 -Observe -ShowUri
+    Test-Req '13' 'WCF text/html T-XML' '/Svc.svc' POST @('Content-Type: text/html') (New-Body 'wcf-hit.xml' '<Item><x>saml2</x></Item>') -Want 403 -EventId 1000
+    Test-Req '14' '1001 form pairs (too_many_args)' '/params.ashx' POST @($form) (New-Body 'pairs1001.txt' (('a=1&' * 1000) + 'cmd=whoami')) -Want 403 -EventId 1000
+
+    # ---- R4 (PR #19) ----
+    Test-Req '15' 'Params join query+form+cookie' '/params.ashx?id=1/*' POST @($form, 'Cookie: id=*/select/*') (New-Body 'id-union.txt' 'id=*/union/*') -Want 403 -EventId 1000
+    Test-Req '16' 'query id + cookie id join' '/params.ashx?id=1/*union/*' -Headers @('Cookie: id=*/select 1') -Want 403 -EventId 1000 -ShowUri
+    Test-Req '17' 'no FP: ?lang=en + Cookie lang=en' '/params.ashx?lang=en' -Headers @('Cookie: lang=en') -Want 200 -NoBlockEvent
+
+    # ---- R5 (PR #20) + round 6 (PR #22): max_body_bytes 4 MiB, form copy cap 8 MiB, timeouts fail closed ----
+    Set-BouncerConfig @{ max_body_bytes = 4194304 }
+    Set-BodySizeAction 'partial'
+    $big35 = New-Body 'pct-3.5m.txt' ('a=' + ('%' * 3500000))
+    $big33 = New-Body 'pct-3.3m-hpp.txt' ('a=' + ('%' * 3300000) + $hppTail)
+    $big27 = New-Body 'pct-2.7m-hpp.txt' ('a=' + ('%' * 2700000) + $hppTail)
+    $x1m = New-Body 'x-1m.txt' ('a=' + ('x' * 1000000) + '&id=1&id=2')
+    Test-Req '18' 'copy cap: a= + 3.5 MB % (copy 10.5 MB)' '/params.ashx' POST @($form) $big35 -Want 403 -EventId 1000 -EventText $copyCap
+    Test-Req '19a' 'copy cap: 3.3 MB % + HPP (copy 9.9 MB)' '/params.ashx' POST @($form) $big33 -Want 403 -EventId 1000 -EventText $copyCap
+    Test-Req '19c' 'under cap: 2.7 MB % + HPP, AppSec times out' '/params.ashx' POST @($form) $big27 -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
+    $bytes19c = ($script:last.events | ForEach-Object { if ((Get-EventText $_) -match 'appsec_bytes=(\d+)') { $Matches[1] } }) -join ','
+    Test-Req '19b' '1 MB form, appsec_timeout_ms 200: fails closed' '/params.ashx' POST @($form) $x1m -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
+    Set-BouncerConfig @{ appsec_timeout_ms = 5000 }
+    # Observe: on t3.large with CRS a 1 MB form took over 8 s (Dec 15), so 5000 ms may still fail closed (403/1002).
+    Test-Req '19d' '1 MB form, appsec_timeout_ms 5000 (observe)' '/params.ashx' POST @($form) $x1m -Want '200|403' -Observe
+    $ms19d = $script:last.ms
+    Set-BouncerConfig @{ appsec_timeout_ms = 200 }
+    Set-BodySizeAction 'drop'
+    Add-Row '20' 'AppSec time for 1 MB form; 19c bytes sent' '-' '-' 'OBSERVE' "19d $($script:last.code) in ${ms19d} ms at timeout 5000; 19c appsec_bytes=$bytes19c"
+
+    # ---- 21: x86 pool, 16 MiB bodies, 10 at once ----
+    Set-BouncerConfig @{ max_body_bytes = 16777216 }
+    [void](Invoke-Req '/x86/params.ashx')  # start the CsX86 worker
+    $wp = Get-PoolPid 'CsX86'
+    $big16 = New-Body 'pct-16m.txt' ('a=' + ('%' * 16000000))
+    $mark = Get-Watermark
+    $procs = foreach ($n in 1..10) {
+        Start-Process curl.exe -PassThru -NoNewWindow -RedirectStandardOutput "$Bodies\code21-$n.txt" -ArgumentList @(
+            '-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '300', '-H', 'Expect:', '-H', "`"$form`"",
+            '--data-binary', "@$big16", "$Base/x86/params.ashx")
+    }
+    $peak = 0
+    while ($procs | Where-Object { -not $_.HasExited }) {
+        if ($wp) { $m = (Get-Process -Id $wp -ErrorAction SilentlyContinue).PrivateMemorySize64; if ($m -gt $peak) { $peak = $m } }
+        Start-Sleep -Milliseconds 200
+    }
+    $codes = foreach ($n in 1..10) { [IO.File]::ReadAllText("$Bodies\code21-$n.txt").Trim() }
+    $ev = Get-EventsSince $mark
+    $unexpected = @($ev | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*unexpected error*' })
+    # 503 can also be IIS itself (a crashed or disabled pool): a pass also needs at least one bouncer block and
+    # the same worker still alive afterwards.
+    $blocked = @($ev | Where-Object { $_.Id -eq 1000 -and (Get-EventText $_) -like '* uri=/x86/params.ashx*' }).Count
+    $alive = $wp -and (Get-Process -Id $wp -ErrorAction SilentlyContinue)
+    $ok21 = -not ($codes | Where-Object { $_ -notin '403', '503' }) -and -not $unexpected -and $blocked -gt 0 -and $alive
+    $evSum = ($ev | Group-Object Id | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ' '
+    Add-Row '21' 'x86 pool: 10 x 16 MB % forms at once' '403|503' ($codes -join ',') $(if ($ok21) { 'PASS' } else { 'FAIL' }) "$evSum; w3wp CsX86 pid $wp alive=$([bool]$alive) peak private $([int]($peak / 1MB)) MB"
+    Write-Detail "[21] codes $($codes -join ',') peak private bytes $peak pid $wp"
+    foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
+    Set-BouncerConfig @{ max_body_bytes = 65536 }
+
+    # ---- 22: 431 with raised http.sys limits ----
+    if ($Skip431) {
+        Add-Row '22' '431 from AppSec (20 x 60 KB headers)' '403' '-' 'SKIP' '-Skip431'
+    } else {
+        $httpSaved = @{}
+        foreach ($n in 'MaxFieldLength', 'MaxRequestBytes') { $httpSaved[$n] = (Get-ItemProperty $HttpParams -Name $n -ErrorAction SilentlyContinue).$n }
+        $httpTouched = $true
+        New-ItemProperty -Force $HttpParams -Name MaxFieldLength -PropertyType DWord -Value 65534 | Out-Null
+        New-ItemProperty -Force $HttpParams -Name MaxRequestBytes -PropertyType DWord -Value 16777216 | Out-Null
+        Restart-HttpService
+        $big = 'a' * 61440
+        # Observe: twice on the live box curl got no response (000) even with raised http.sys limits.
+        Test-Req '22' '431 from AppSec (20 x 60 KB headers)' '/x.aspx' -Headers @(1..20 | ForEach-Object { "X-Big-${_}: $big" }) -Want 403 -EventId 1000 -EventText 'appsec_status=431' -Observe
+        $httperr = Get-ChildItem "$env:windir\System32\LogFiles\HTTPERR\*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+        $errTail = if ($httperr) { (Get-Content $httperr.FullName -Tail 2 | Where-Object { $_ -notlike '#*' }) -join ' / ' } else { 'no HTTPERR log' }
+        Write-Detail "[22] curl exit $($script:last.exit); HTTPERR tail: $errTail"
+        Add-Row '22x' 'test 22 curl exit + http.sys HTTPERR tail' '-' '-' 'OBSERVE' "curl exit $($script:last.exit); $errTail"
+        Restore-HttpLimits
+        $httpTouched = $false
+    }
+
+    # ---- 23: CrowdSec down mid-test: passthrough, then ban, then recovery ----
+    Stop-Service crowdsec
+    Test-Req '23a' 'CrowdSec stopped, GET passthrough' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
+    Set-BouncerConfig @{ appsec_failure_action = 'ban' }
+    Test-Req '23b' 'CrowdSec stopped, ban' '/x.aspx' -Want '403|503' -EventId 1002
+    Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
+    Start-Service crowdsec; Wait-AppsecReady
+    Test-Req '23c' 'CrowdSec back: XSS blocked again' $XssQuery -Want 403 -EventId 1000
+    Set-BouncerConfig @{ appsec_timeout_ms = 10 }
+    Test-Req '23d' 'appsec_timeout_ms 10: GET likely fails closed' '/x.aspx' -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh -Observe
+    Set-BouncerConfig @{ appsec_timeout_ms = 200 }
+
+    # ---- 24: log_only true repeats 1, 12, 18, 19a, 19c ----
+    Set-BouncerConfig @{ log_only = 'true'; max_body_bytes = 4194304 }
+    Test-Req '24a' 'log_only: test 1a' '/core/home/json' POST @('Content-Type: application/json') $jsonHit -Want 200 -EventId 1001
+    Test-Req '24b' 'log_only: test 12a' "/params.ashx?$hpp" -Want 200 -EventId 1001
+    Test-Req '24c' 'log_only: test 18' '/params.ashx' POST @($form) $big35 -Want 200 -EventId 1001 -EventText $copyCap
+    Test-Req '24d' 'log_only: test 19a' '/params.ashx' POST @($form) $big33 -Want 200 -EventId 1001 -EventText $copyCap
+    Test-Req '24e' 'log_only: test 19c (timeout passes)' '/params.ashx' POST @($form) $big27 -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
+    Set-BouncerConfig @{ log_only = 'false'; max_body_bytes = 65536 }
+
+    # ---- 25: which build is installed ----
+    $h = foreach ($d in 'System32', 'SysWOW64') { "$d $((Get-FileHash "$env:windir\$d\inetsrv\crowdsec-iis-bouncer.dll").Hash.Substring(0, 16).ToLower())" }
+    Add-Row '25' 'installed DLLs (SHA256 prefix; compare SHA256SUMS)' '-' '-' 'OBSERVE' ($h -join ' ')
+} catch {
+    Add-Row 'ERR' 'runner stopped' '-' '-' 'FAIL' (($_ | Out-String) -replace '\s+', ' ')
+    Write-Detail "RUNNER ERROR: $_`n$($_.ScriptStackTrace)"
+} finally {
+    # Restore everything a test changed; each step on its own so one failure does not skip the rest.
+    $restore = [ordered]@{
+        'bouncer config' = { Write-ConfigBytes $origBouncer; Invoke-Recycle }
+        'http.sys limits' = { if ($httpTouched) { Restore-HttpLimits } }
+        'AppSec config' = {
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($AppsecCfg)) -ne [Convert]::ToBase64String($origAppsec)) {
+                [IO.File]::WriteAllBytes($AppsecCfg, $origAppsec); Restart-Service crowdsec
+            }
+        }
+        'CrowdSec running' = { if ((Get-Service crowdsec).Status -ne 'Running') { Start-Service crowdsec } }
+    }
+    foreach ($k in $restore.Keys) {
+        try { & $restore[$k]; Write-Detail "restored: $k" }
+        catch { Add-Row 'ERR' "restore $k failed" '-' '-' 'FAIL' (($_ | Out-String) -replace '\s+', ' ') }
+    }
+}
+
+$table = $rows | Format-Table -AutoSize -Wrap:$false | Out-String -Width 260
+$sum = ($rows | Group-Object Result | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
+Write-Detail "`n$table`n$sum"
+Write-Output $table
+Write-Output "$sum   (full detail: $ResultsFile)"
