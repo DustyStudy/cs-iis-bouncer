@@ -217,13 +217,27 @@ int main() {
     CHECK(HasLine(ctSent("application/vnd.api+json"), "Content-Type: application/json\r\n"));
     CHECK(HasLine(ctSent("application/+json"), "Content-Type: application/json\r\n"));     // .NET: suffix "json"
     CHECK(HasLine(ctSent("text/x+JSON"), "Content-Type: application/json\r\n"));          // minimal APIs: any +json
-    CHECK(HasLine(ctSent("application / json ; x=1"), "Content-Type: application/json; x=1\r\n"));  // .NET skips the spaces
+    CHECK(HasLine(ctSent("application / json ; x=1"), "Content-Type: application/json ; x=1\r\n"));  // .NET skips the spaces
     CHECK(HasLine(ctSent("Application/XML"), "Content-Type: application/xml\r\n"));
     CHECK(HasLine(ctSent("Text/Xml; charset=utf-8"), "Content-Type: application/xml; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("text/xml"), "Content-Type: application/xml\r\n"));
     CHECK(HasLine(ctSent("application/soap+xml; action=\"a\""), "Content-Type: application/xml; action=\"a\"\r\n"));
+    // The suffix after the last '+' wins, whatever the prefix: base-config matched these by prefix, the wrong way.
+    CHECK(HasLine(ctSent("application/xml+json"), "Content-Type: application/json\r\n"));
+    CHECK(HasLine(ctSent("text/xml+json"), "Content-Type: application/json\r\n"));
+    CHECK(HasLine(ctSent("application/json+xml"), "Content-Type: application/xml\r\n"));
+    // ASP.NET Core MVC reads the first type/subtype tokens and ignores the rest.
+    CHECK(HasLine(ctSent("text/json, application/xml"), "Content-Type: application/json, application/xml\r\n"));
+    CHECK(HasLine(ctSent("Application/XML, x"), "Content-Type: application/xml, x\r\n"));
+    CHECK(HasLine(ctSent("text/json (c)"), "Content-Type: application/json (c)\r\n"));
+    CHECK(HasLine(ctSent("application/vnd.api+json x"), "Content-Type: application/json x\r\n"));
+    CHECK(HasLine(ctSent("text/json\"x\""), "Content-Type: application/json\"x\"\r\n"));
+    CHECK(HasLine(ctSent("text/ json"), "Content-Type: application/json\r\n"));
     // Left as sent: already parsed, not JSON/XML, or not a media type ASP.NET parses.
     CHECK(HasLine(ctSent("application/json"), "Content-Type: application/json\r\n"));
-    CHECK(HasLine(ctSent("text/xml"), "Content-Type: text/xml\r\n"));
+    CHECK(HasLine(ctSent("application/json; charset=utf-8"), "Content-Type: application/json; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("text/plain, text/json"), "Content-Type: text/plain, text/json\r\n"));
+    CHECK(HasLine(ctSent("/json"), "Content-Type: /json\r\n"));
     CHECK(HasLine(ctSent("text/plain; charset=utf-8"), "Content-Type: text/plain; charset=utf-8\r\n"));
     CHECK(HasLine(ctSent("Multipart/Form-Data; boundary=b"), "Content-Type: Multipart/Form-Data; boundary=b\r\n"));
     CHECK(HasLine(ctSent("application/jsonx"), "Content-Type: application/jsonx\r\n"));
@@ -233,13 +247,24 @@ int main() {
     CHECK(HasLine(BuildAppsecHeaders(r, {{"X-Type", "Text/Json"}}, "KEY"), "X-Type: Text/Json\r\n"));
     CHECK(HasLine(ctSent(" \tText/Json"), "Content-Type: application/json\r\n"));
     CHECK(HasLine(ctSent("Text/Json; a=\"x;y/z\"; b=1"), "Content-Type: application/json; a=\"x;y/z\"; b=1\r\n"));
-    // A form to System.Web (prefix match) that ASP.NET Core reads as JSON/XML: AppSec can parse only one of them.
-    CHECK(FormAndJsonOrXml("application/x-www-form-urlencoded+json"));
-    CHECK(FormAndJsonOrXml("Application/X-WWW-Form-Urlencoded+XML; charset=utf-8"));
-    CHECK(!FormAndJsonOrXml("application/x-www-form-urlencoded"));
-    CHECK(!FormAndJsonOrXml("application/x-www-form-urlencoded; charset=utf-8"));
-    CHECK(!FormAndJsonOrXml("application/json"));
-    CHECK(!FormAndJsonOrXml("text/json"));
+    // Classic MVC reads JSON from any Content-Type starting with "application/json", in any case.
+    CHECK(HasLine(ctSent("Application/JSONx"), "Content-Type: application/jsonx\r\n"));
+    CHECK(HasLine(ctSent("APPLICATION/JSON-patch; q=1"), "Content-Type: application/json-patch; q=1\r\n"));
+    CHECK(HasLine(ctSent(" Application/Jsonp"), "Content-Type: application/jsonp\r\n"));
+    // A form to System.Web (prefix match) that ASP.NET Core reads as JSON/XML, or JSON to classic MVC that
+    // ASP.NET Core reads as XML: AppSec can parse only one of them.
+    CHECK(AmbiguousBodyType("application/json+xml"));
+    CHECK(AmbiguousBodyType("Application/JSONx+XML; charset=utf-8"));
+    CHECK(!AmbiguousBodyType("Application/JSONx"));
+    CHECK(!AmbiguousBodyType("application/json, application/xml"));
+    CHECK(!AmbiguousBodyType("text/json+xml"));
+    CHECK(AmbiguousBodyType("application/x-www-form-urlencoded+json"));
+    CHECK(AmbiguousBodyType("Application/X-WWW-Form-Urlencoded+XML; charset=utf-8"));
+    CHECK(!AmbiguousBodyType("application/x-www-form-urlencoded"));
+    CHECK(!AmbiguousBodyType("application/x-www-form-urlencoded; charset=utf-8"));
+    CHECK(!AmbiguousBodyType("application/json"));
+    CHECK(!AmbiguousBodyType("text/json"));
+    CHECK(!AmbiguousBodyType("application/x-www-form-urlencoded, application/json"));  // MVC: a form too
     CHECK(UnsafeMultipart("multipart/form-data+json; boundary=b", "--b--", false));  // already refused
 
     // Verdicts.

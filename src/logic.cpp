@@ -1,7 +1,6 @@
 #include "logic.h"
 
 #include <cstdlib>
-#include <cstring>
 #include <sstream>
 
 namespace csb {
@@ -79,37 +78,46 @@ int HexVal(char c) {
     return -1;
 }
 
+bool IsTokenChar(char c) {
+    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    return alnum || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+}
+
 // RFC 7230 token (tchar): what a header field name may contain.
 bool IsToken(const std::string& s) {
     if (s.empty()) return false;
-    for (char c : s) {
-        bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-        if (!alnum && std::string("!#$%&'*+-.^_`|~").find(c) == std::string::npos) return false;
-    }
+    for (char c : s)
+        if (!IsTokenChar(c)) return false;
     return true;
 }
 
 // CrowdSec's base-config turns on AppSec's JSON and XML body parsers with case-sensitive "^application/json",
 // "^application/xml" and "^text/xml"; any other media type leaves json.* and XML fields empty. ASP.NET reads
 // JSON from application/json, text/json and */*+json and XML from application/xml, text/xml and */*+xml, in
-// any case and with whitespace around '/'. Such a media type goes to AppSec as application/json or
-// application/xml (parameters kept), so AppSec parses the body as the application does.
+// any case and with whitespace around '/'. ASP.NET Core MVC's MediaType reads only the first type and subtype
+// tokens and ignores what follows ("text/json, x" and "text/json (c)" are JSON to it), and the suffix after the
+// last '+' wins ("application/xml+json" is JSON). The media type ASP.NET sees goes to AppSec as
+// application/json or application/xml (the rest kept), so AppSec parses the body as the application does.
+// Classic ASP.NET MVC's JsonValueProviderFactory reads JSON from any Content-Type starting with
+// "application/json" in any case ("Application/JSONx"): that prefix goes to AppSec in lower case.
 std::string AppsecContentType(const std::string& ct) {
-    for (const char* parsed : {"application/json", "application/xml", "text/xml"})
-        if (ct.compare(0, std::strlen(parsed), parsed) == 0) return ct;  // base-config matches it already
-    size_t slash = ct.find('/');
-    if (slash == std::string::npos) return ct;
-    size_t end = ct.find(';', slash);
-    if (end == std::string::npos) end = ct.size();
-    std::string type = Lower(Trim(ct.substr(0, slash)));
-    std::string sub = Lower(Trim(ct.substr(slash + 1, end - slash - 1)));
-    if (!IsToken(type) || !IsToken(sub)) return ct;  // ASP.NET's parser rejects it too
+    auto skip = [&ct](size_t i, bool token) {
+        while (i < ct.size() && (token ? IsTokenChar(ct[i]) : ct[i] == ' ' || ct[i] == '\t')) ++i;
+        return i;
+    };
+    size_t tb = skip(0, false), te = skip(tb, true), slash = skip(te, false);
+    if (te == tb || slash == ct.size() || ct[slash] != '/') return ct;
+    size_t sb = skip(slash + 1, false), se = skip(sb, true);
+    if (se == sb) return ct;
+    std::string type = Lower(ct.substr(tb, te - tb)), sub = Lower(ct.substr(sb, se - sb));
     auto suffix = [&sub](const std::string& s) { return sub.size() >= s.size() && sub.compare(sub.size() - s.size(), s.size(), s) == 0; };
     bool plain = type == "application" || type == "text";
     const char* canon = (plain && sub == "json") || suffix("+json") ? "application/json"
                         : (plain && sub == "xml") || suffix("+xml") ? "application/xml"
                                                                      : nullptr;
-    return canon ? canon + ct.substr(end) : ct;
+    if (canon) return canon + ct.substr(se);
+    if (StartsWithI(ct.substr(tb), "application/json")) return "application/json" + ct.substr(tb + 16);
+    return ct;
 }
 
 }  // namespace
@@ -370,8 +378,10 @@ bool IsFormUrlencoded(const std::string& contentType) {
     return StartsWithI(Trim(contentType), "application/x-www-form-urlencoded");  // ASP.NET prefix-matches too
 }
 
-bool FormAndJsonOrXml(const std::string& contentType) {
-    return IsFormUrlencoded(contentType) && AppsecContentType(contentType) != contentType;
+bool AmbiguousBodyType(const std::string& contentType) {
+    std::string sent = AppsecContentType(contentType);
+    if (IsFormUrlencoded(contentType)) return sent != contentType;
+    return StartsWithI(Trim(contentType), "application/json") && sent.compare(0, 15, "application/xml") == 0;
 }
 
 namespace {
@@ -468,11 +478,6 @@ bool UnsafeContentEncoding(const Headers& headers) {
 }
 
 namespace {
-bool IsTokenChar(char c) {
-    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-    return alnum || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
-}
-
 // One 2- or 3-byte UTF-8 sequence that .NET's Char.IsWhiteSpace (so String.Trim) takes as whitespace.
 bool UnicodeWs(std::string_view s) {
     if (s == "\xC2\x85" || s == "\xC2\xA0" || s == "\xE1\x9A\x80" || s == "\xE2\x80\xA8" || s == "\xE2\x80\xA9" ||
