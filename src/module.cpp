@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "appsec_client.h"
 #include "logic.h"
 
 namespace {
@@ -235,7 +236,9 @@ void Init() {
     g_path = path[0] ? path : L"/";
     g_secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
 
-    g_session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    // Asynchronous, so appsec_timeout_ms can be one deadline for the whole call (see appsec_client.cpp).
+    g_session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                            WINHTTP_FLAG_ASYNC);
     if (g_session) g_connect = WinHttpConnect(g_session, host, uc.nPort, 0);
     if (!g_connect) {
         g_initFailed = true;
@@ -324,62 +327,6 @@ std::string CookedPath(const HTTP_REQUEST* raw) {
     return out;
 }
 
-// Keeps the last connect notification for the request (synchronous WinHTTP calls it during the send).
-void CALLBACK OnConnectStatus(HINTERNET, DWORD_PTR context, DWORD status, LPVOID, DWORD) {
-    if (context) *reinterpret_cast<DWORD*>(context) = status;
-}
-
-// Sends the request to AppSec; returns its HTTP status, or 0 on timeout / transport error with the
-// WinHTTP error in *err.
-unsigned CallAppsec(const std::string& headers, const void* body, DWORD bodyLen, DWORD* err) {
-    *err = 0;
-    std::wstring wh = Widen(headers);  // before the handle opens: a throw here must not leak it
-    HINTERNET h = WinHttpOpenRequest(g_connect, bodyLen ? L"POST" : L"GET", g_path.c_str(), nullptr,
-                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                     g_secure ? WINHTTP_FLAG_SECURE : 0);
-    // Errors before WinHttpSendRequest come from our own config, never the client's bytes, so
-    // ERROR_INVALID_PARAMETER here is remapped to keep CallAndTrack from treating it as a local reject.
-    if (!h) {
-        DWORD e = GetLastError();
-        *err = e == ERROR_INVALID_PARAMETER ? ERROR_WINHTTP_INTERNAL_ERROR : e;
-        return 0;
-    }
-    // Never follow a redirect (the API key would go with it); no automatic cookie handling (the client's
-    // own Cookie header is still forwarded for inspection); a 3xx is a failure.
-    DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
-    if (!WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof(features))) {
-        DWORD e = GetLastError();
-        *err = e == ERROR_INVALID_PARAMETER ? ERROR_WINHTTP_INTERNAL_ERROR : e;
-        WinHttpCloseHandle(h);
-        return 0;
-    }
-    // shortcut: WinHTTP timeouts are per phase, so the worst case is a few times appsec_timeout_ms.
-    int t = static_cast<int>(g_cfg.appsec_timeout_ms);
-    WinHttpSetTimeouts(h, t, t, t, t);
-    // A refused loopback connect takes about 2 s on Windows (SYN retries) and may end as a timeout;
-    // a timeout while still connecting (no pooled connection) is a stopped engine, not a slow answer.
-    DWORD connectStatus = 0;
-    DWORD_PTR statusContext = reinterpret_cast<DWORD_PTR>(&connectStatus);
-    if (WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &statusContext, sizeof(statusContext)))
-        WinHttpSetStatusCallback(h, OnConnectStatus, WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER, 0);
-    DWORD status = 0, size = sizeof(status);
-    bool ok = WinHttpSendRequest(h, wh.c_str(), static_cast<DWORD>(wh.size()), const_cast<void*>(body), bodyLen,
-                                 bodyLen, 0) &&
-              WinHttpReceiveResponse(h, nullptr) &&
-              WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-    if (!ok) *err = GetLastError();
-    if (!ok && *err == ERROR_WINHTTP_TIMEOUT && connectStatus == WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER)
-        *err = ERROR_WINHTTP_CANNOT_CONNECT;
-    if (ok) {  // drain the small JSON verdict so the keep-alive connection goes back to the pool
-        char sink[512];
-        DWORD n = 0;
-        while (WinHttpReadData(h, sink, sizeof(sink), &n) && n) {}
-    }
-    WinHttpCloseHandle(h);
-    return ok ? status : 0;
-}
-
 // Only "the engine is not there" errors trip the breaker. Timeouts and HTTP error statuses can be
 // caused by one client's request, so they fail only that request.
 bool EngineUnreachable(DWORD err) {
@@ -397,9 +344,10 @@ bool EngineUnreachable(DWORD err) {
 // AppSec is skipped for 10 s so a dead engine does not cost every request a connect attempt.
 // *localReject is set when WinHTTP refused the request itself (ERROR_INVALID_PARAMETER): only the
 // client's bytes can cause that, so it must not become a passthrough failure.
-unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, bool* localReject, bool* timedOut) {
+unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, ULONGLONG deadline,
+                      bool* localReject, bool* timedOut) {
     DWORD err = 0;
-    unsigned status = CallAppsec(headers, body, bodyLen, &err);
+    unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, Widen(headers), body, bodyLen, deadline, &err);
     if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
     LONG64 now = static_cast<LONG64>(GetTickCount64());
     if (status == 0 && err == ERROR_WINHTTP_TIMEOUT) {
@@ -681,7 +629,9 @@ private:
         bool timedOut = false;  // AppSec was reachable but too slow: something in this request may have made it so
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (!localReject && now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(appsecHeaders, inspect, inspectLen, &localReject, &timedOut);
+            // appsec_timeout_ms is one deadline for every AppSec call of this request, both calls included.
+            ULONGLONG deadline = GetTickCount64() + g_cfg.appsec_timeout_ms;
+            status = CallAndTrack(appsecHeaders, inspect, inspectLen, deadline, &localReject, &timedOut);
             if (timedOut) *sentBytes = SIZE_MAX;  // a timeout fails closed, also if a later step throws
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
@@ -698,7 +648,7 @@ private:
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
-                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, &localReject, &timedOut);
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, &localReject, &timedOut);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
             if (timedOut) *sentBytes = SIZE_MAX;

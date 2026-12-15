@@ -1,0 +1,260 @@
+// Tests for src/appsec_client.cpp against local stand-ins for a slow, stuck or absent AppSec engine:
+// the whole call must end by its deadline (plus kSlackMs) and keep its error classification.
+// Build and run with build.cmd; exits non-zero on failure.
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winhttp.h>
+
+#include <atomic>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../src/appsec_client.h"
+
+static int g_fails = 0;
+#define CHECK(c)                                                          \
+    do {                                                                  \
+        if (!(c)) {                                                       \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);      \
+            ++g_fails;                                                    \
+        }                                                                 \
+    } while (0)
+
+#ifndef CSB_SESSION_FLAGS
+#define CSB_SESSION_FLAGS WINHTTP_FLAG_ASYNC
+#endif
+
+// Overshoot allowed past the deadline: GetTickCount64 granularity (about 16 ms) plus cancelling.
+const double kSlackMs = 100;
+
+enum class Mode {
+    Fast,          // reads the request, answers 200 at once
+    SlowRead,      // reads the body 1 KB per 50 ms (a full socket buffer stalls the sender), then 200
+    SlowResponse,  // reads the request, answers after 10 s
+    DripResponse,  // reads the request, sends a 403 status line and headers, then 1 body byte per 100 ms
+};
+
+struct Server {
+    SOCKET listener = INVALID_SOCKET;
+    int port = 0;
+    Mode mode = Mode::Fast;
+    std::atomic<bool> stop{false};
+    std::thread acceptor;
+    std::vector<std::thread> conns;  // only the acceptor adds, joined after it ends
+};
+
+// recv that gives up when the server stops; 0 on close, -1 on error or stop.
+static int Recv(Server* sv, SOCKET s, char* buf, int len) {
+    while (!sv->stop) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        timeval tv = {0, 50000};
+        int r = select(0, &fds, nullptr, nullptr, &tv);
+        if (r < 0) return -1;
+        if (r > 0) return recv(s, buf, len, 0);
+    }
+    return -1;
+}
+
+static bool Pause(Server* sv, SOCKET s, int ms) {  // false when the client closed or the server stops
+    for (int waited = 0; waited < ms; waited += 50) {
+        if (sv->stop) return false;
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        timeval tv = {0, 50000};
+        if (select(0, &fds, nullptr, nullptr, &tv) != 0) return false;  // readable here means closed or reset
+    }
+    return true;
+}
+
+static void Serve(Server* sv, SOCKET s) {
+    std::string req;
+    std::vector<char> buf(64 * 1024);
+    size_t end;
+    while ((end = req.find("\r\n\r\n")) == std::string::npos) {
+        int n = Recv(sv, s, buf.data(), static_cast<int>(buf.size()));
+        if (n <= 0) return (void)closesocket(s);
+        req.append(buf.data(), n);
+    }
+    size_t want = 0, cl = req.find("Content-Length: ");
+    if (cl != std::string::npos && cl < end) want = strtoul(req.c_str() + cl + 16, nullptr, 10);
+    size_t have = req.size() - end - 4;
+    while (have < want) {
+        if (sv->mode == Mode::SlowRead) Sleep(50);
+        int n = Recv(sv, s, buf.data(), sv->mode == Mode::SlowRead ? 1024 : static_cast<int>(buf.size()));
+        if (n <= 0) return (void)closesocket(s);
+        have += n;
+    }
+    const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    if (sv->mode == Mode::DripResponse) {
+        const char head[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n";
+        send(s, head, sizeof(head) - 1, 0);
+        for (int i = 0; i < 100 && Pause(sv, s, 100); ++i) send(s, "x", 1, 0);
+    } else if (sv->mode != Mode::SlowResponse || Pause(sv, s, 10000)) {
+        send(s, ok, sizeof(ok) - 1, 0);
+    }
+    closesocket(s);
+}
+
+static void Start(Server* sv, Mode mode) {
+    sv->mode = mode;
+    sv->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int rcvbuf = 4096;  // inherited by accepted sockets: a slow reader stalls the sender sooner
+    if (mode == Mode::SlowRead)
+        setsockopt(sv->listener, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(a);
+    bind(sv->listener, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+    getsockname(sv->listener, reinterpret_cast<sockaddr*>(&a), &len);
+    sv->port = ntohs(a.sin_port);
+    listen(sv->listener, 64);
+    sv->acceptor = std::thread([sv] {
+        while (!sv->stop) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(sv->listener, &fds);
+            timeval tv = {0, 50000};
+            if (select(0, &fds, nullptr, nullptr, &tv) <= 0) continue;
+            SOCKET s = accept(sv->listener, nullptr, nullptr);
+            if (s != INVALID_SOCKET) sv->conns.emplace_back(Serve, sv, s);
+        }
+    });
+}
+
+static void Stop(Server* sv) {
+    sv->stop = true;
+    sv->acceptor.join();
+    for (auto& t : sv->conns) t.join();
+    closesocket(sv->listener);
+}
+
+// A port nothing listens on: bound once, then closed.
+static int ClosedPort() {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(a);
+    bind(s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+    getsockname(s, reinterpret_cast<sockaddr*>(&a), &len);
+    closesocket(s);
+    return ntohs(a.sin_port);
+}
+
+struct Result {
+    unsigned status = 0;
+    DWORD err = 0;
+    double ms = 0;
+};
+
+// One call in a fresh session (no pooled connection), timed from just before the deadline is set.
+static Result Call(const char* name, const wchar_t* host, int port, DWORD bodyLen, DWORD timeoutMs,
+                   ULONGLONG deadlineOffset = 0, const wchar_t* headers = L"X-Test: 1\r\n") {
+    Result r;
+    HINTERNET session = WinHttpOpen(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, CSB_SESSION_FLAGS);
+    HINTERNET connect = session ? WinHttpConnect(session, host, static_cast<INTERNET_PORT>(port), 0) : nullptr;
+    CHECK(connect != nullptr);
+    if (!connect) return r;
+    std::string body(bodyLen, 'a');
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    ULONGLONG deadline = GetTickCount64() + timeoutMs - deadlineOffset;
+    r.status = csb::CallAppsec(connect, L"/", false, headers, bodyLen ? body.data() : nullptr, bodyLen,
+                               deadline, &r.err);
+    QueryPerformanceCounter(&t1);
+    r.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    std::printf("%-34s timeout=%5lu ms  status=%3u err=%5lu  took=%8.1f ms\n", name, timeoutMs, r.status, r.err, r.ms);
+    return r;
+}
+
+static bool InBounds(const Result& r, DWORD timeoutMs) { return r.ms <= timeoutMs + kSlackMs; }
+static bool NotEarly(const Result& r, DWORD timeoutMs) { return r.ms >= timeoutMs - 20.0; }
+
+int main() {
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    const DWORD t = 200;
+
+    {
+        Server sv;
+        Start(&sv, Mode::Fast);
+        Result r = Call("fast GET", L"127.0.0.1", sv.port, 0, t);
+        CHECK(r.status == 200 && r.err == 0 && InBounds(r, t));
+        r = Call("fast 1 MB POST", L"127.0.0.1", sv.port, 1 << 20, 2000);
+        CHECK(r.status == 200 && r.err == 0);
+        // A deadline already gone (the second, cooked-path call after a slow first one) sends nothing.
+        r = Call("deadline already passed", L"127.0.0.1", sv.port, 0, t, t + 1);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && r.ms < 20);
+        // A header char WinHTTP cannot narrow is refused locally (the module's local-reject signal).
+        r = Call("header WinHTTP cannot narrow", L"127.0.0.1", sv.port, 0, t, 0, L"X-Test: \u0100\r\n");
+        CHECK(r.status == 0 && r.err == ERROR_INVALID_PARAMETER);
+        Stop(&sv);
+    }
+    {
+        Server sv;
+        Start(&sv, Mode::SlowRead);
+        Result r = Call("4 MB body, slow reader", L"127.0.0.1", sv.port, 4 << 20, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, t) && NotEarly(r, t));
+        r = Call("4 MB body, slow reader", L"127.0.0.1", sv.port, 4 << 20, 1000);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, 1000) && NotEarly(r, 1000));
+        Stop(&sv);
+    }
+    {
+        Server sv;
+        Start(&sv, Mode::SlowResponse);
+        Result r = Call("slow response", L"127.0.0.1", sv.port, 0, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, t) && NotEarly(r, t));
+        r = Call("1 MB body, slow response", L"127.0.0.1", sv.port, 1 << 20, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, t) && NotEarly(r, t));
+        r = Call("1 MB body, slow response", L"127.0.0.1", sv.port, 1 << 20, 5000);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, 5000) && NotEarly(r, 5000));
+        // Many at once: each still ends by its own deadline (the waits do not queue behind each other).
+        const int kParallel = 16;
+        std::vector<Result> rs(kParallel);
+        std::vector<std::thread> ts;
+        for (int i = 0; i < kParallel; ++i)
+            ts.emplace_back([&, i] { rs[i] = Call("16 parallel, slow response", L"127.0.0.1", sv.port, 64 * 1024, t); });
+        for (auto& th : ts) th.join();
+        for (const Result& p : rs) CHECK(p.status == 0 && p.err == ERROR_WINHTTP_TIMEOUT && InBounds(p, t));
+        Stop(&sv);
+    }
+    {
+        Server sv;
+        Start(&sv, Mode::DripResponse);
+        // The status is known once the headers are in; draining the rest stops at the deadline.
+        Result r = Call("403 then a dripped body", L"127.0.0.1", sv.port, 0, t);
+        CHECK(r.status == 403 && InBounds(r, t));
+        Stop(&sv);
+    }
+    {
+        // Refused (a stopped engine): Windows retries a refused SYN for about 2 s. Still "cannot connect".
+        Result r = Call("connection refused", L"127.0.0.1", ClosedPort(), 0, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+        r = Call("connection refused, 1 MB body", L"127.0.0.1", ClosedPort(), 1 << 20, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+        // Unreachable host (TEST-NET-1, RFC 5737): no answer, or an immediate unreachable error.
+        r = Call("unreachable host 192.0.2.1", L"192.0.2.1", 7422, 0, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+    }
+
+    WSACleanup();
+    if (g_fails) {
+        std::printf("%d check(s) failed\n", g_fails);
+        return 1;
+    }
+    std::printf("all appsec client tests passed\n");
+    return 0;
+}
