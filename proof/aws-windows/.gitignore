@@ -4,3 +4,7 @@
 *.tfstate.*
 *.tfplan
 artifact/
+testapps.zip
+testapps/core/bin/
+testapps/core/obj/
+run-tests.json

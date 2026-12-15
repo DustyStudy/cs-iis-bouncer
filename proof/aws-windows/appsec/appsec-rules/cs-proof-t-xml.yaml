@@ -1,0 +1,11 @@
+name: custom/t-xml
+description: "T-XML: live-test rule, any XML node contains saml2"
+seclang_rules:
+  - SecRule XML:/* "@contains saml2" "id:9001,phase:2,deny,status:403,log,msg:'T-XML'"
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "cs-iis-bouncer live test T-XML"

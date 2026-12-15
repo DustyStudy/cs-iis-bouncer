@@ -1,0 +1,8 @@
+name: custom/cs-proof
+default_remediation: ban
+inband_rules:
+  - custom/t-*
+# run-tests.ps1 switches this line to "partial" for test 19 and back afterwards.
+on_load:
+  - apply:
+      - SetBodySizeExceededAction("drop")
