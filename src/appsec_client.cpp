@@ -155,8 +155,10 @@ unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, co
         ok = false;
     }
     // Read the small JSON verdict to its end (which also returns the keep-alive connection to the pool):
-    // the status counts only if the whole answer came by the deadline.
+    // an allow counts only if the whole answer came by the deadline; a 403 blocks whatever follows it.
+    bool gotStatus = ok;
     while (ok && (ok = step(WinHttpReadData(h, c->buf, sizeof(c->buf), nullptr))) && c->bytesRead) {}
+    if (gotStatus && status == 403) ok = true;
     // A refused loopback connect takes about 2 s on Windows (SYN retries): a deadline passed while still
     // connecting (no pooled connection) is a stopped engine, not a slow answer.
     if (late && c->connecting && !c->connected) *err = ERROR_WINHTTP_CANNOT_CONNECT;

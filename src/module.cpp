@@ -246,6 +246,18 @@ void Init() {
             "WinHTTP init failed (" + std::to_string(GetLastError()) + "); appsec_failure_action applies to every request");
         return;
     }
+    // WinHTTP callbacks can run after a call returns (a cancelled call's last ones): keep the DLL loaded.
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&Init), &self);
+    // A host name is resolved per connection and its addresses are tried in turn: "localhost" tries ::1
+    // first, and a refused connect takes about 2 s, past appsec_timeout_ms, so AppSec is never reached.
+    IN6_ADDR ip6;
+    IN_ADDR ip4;
+    if (InetPtonW(AF_INET, host, &ip4) != 1 && InetPtonW(AF_INET6, host, &ip6) != 1)
+        Log(EVENTLOG_WARNING_TYPE, kEvConfig,
+            "appsec_url host is a name, not an IP address: if its first address does not answer within "
+            "appsec_timeout_ms, AppSec is never reached; use the IP address of AppSec's listen_addr");
     g_enabled = true;
     Log(EVENTLOG_INFORMATION_TYPE, kEvStarted,
         "started: appsec_url=" + g_cfg.appsec_url + " log_only=" + (g_cfg.log_only ? "true" : "false") +
@@ -344,10 +356,13 @@ bool EngineUnreachable(DWORD err) {
 // AppSec is skipped for 10 s so a dead engine does not cost every request a connect attempt.
 // *localReject is set when WinHTTP refused the request itself (ERROR_INVALID_PARAMETER): only the
 // client's bytes can cause that, so it must not become a passthrough failure.
+// engineReached: an earlier call of this request got an answer, so a connect cut short by the shared
+// deadline is a slow call (fails closed), not a stopped engine.
 unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, ULONGLONG deadline,
-                      bool* localReject, bool* timedOut) {
+                      bool engineReached, bool* localReject, bool* timedOut) {
     DWORD err = 0;
     unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, Widen(headers), body, bodyLen, deadline, &err);
+    if (status == 0 && engineReached && EngineUnreachable(err)) err = ERROR_WINHTTP_TIMEOUT;
     if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
     LONG64 now = static_cast<LONG64>(GetTickCount64());
     if (status == 0 && err == ERROR_WINHTTP_TIMEOUT) {
@@ -631,7 +646,7 @@ private:
         if (!localReject && now >= Load64(&g_skipUntil)) {
             // appsec_timeout_ms is one deadline for every AppSec call of this request, both calls included.
             ULONGLONG deadline = GetTickCount64() + g_cfg.appsec_timeout_ms;
-            status = CallAndTrack(appsecHeaders, inspect, inspectLen, deadline, &localReject, &timedOut);
+            status = CallAndTrack(appsecHeaders, inspect, inspectLen, deadline, false, &localReject, &timedOut);
             if (timedOut) *sentBytes = SIZE_MAX;  // a timeout fails closed, also if a later step throws
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
@@ -648,7 +663,8 @@ private:
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
-                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, &localReject, &timedOut);
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, status != 0,
+                                                     &localReject, &timedOut);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
             if (timedOut) *sentBytes = SIZE_MAX;

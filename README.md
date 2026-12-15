@@ -211,9 +211,9 @@ the app pools recycle.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint |
+| `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint. Use the IP address of AppSec's `listen_addr`, not a name: a name is resolved per connection and its addresses tried in turn (`localhost` tries `::1` first; a refused connect takes about 2 s, past the timeout, so AppSec is never reached). The module logs event 1003 at start for a name |
 | `api_key` | (none, required) | bouncer key from `cscli bouncers add` |
-| `appsec_timeout_ms` | `200` | one deadline for all AppSec work of a request (10-60000): connect, sending the headers and body, and the answer, for both calls when the cooked path is checked too. The module gives up within a few tens of ms after it. Size it for `max_body_bytes` (see Limits): a request that times out is blocked |
+| `appsec_timeout_ms` | `200` | one deadline for all AppSec work of a request (10-60000): connect, sending the headers and body, and the answer, for both calls when the cooked path is checked too. The module gives up within a few tens of ms after it (measured with an IP address in `appsec_url`). Size it for `max_body_bytes` (see Limits): a request that times out is blocked |
 | `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails; timeouts and failures of requests over 16 KiB (to AppSec) always fail closed |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks |
 | `max_body_bytes` | `65536` | how much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this |
@@ -332,7 +332,8 @@ the app pools recycle.
   loopback connect takes about 2 s on Windows (SYN retries); the module stops waiting at
   `appsec_timeout_ms`, and a deadline reached while still connecting counts as refused, so while
   the engine is stopped the requests that probe it (the first 5, then 5 every 10 s, plus any in
-  flight with them) wait `appsec_timeout_ms` each. Timeouts and
+  flight with them) wait `appsec_timeout_ms` each (at most about 2 s). A connect cut by the deadline
+  after an earlier call of the same request got an answer is a timeout. Timeouts and
   error statuses from AppSec fail only that request. Connection errors do not count while any
   AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
   local ports and make connects fail; so a client cannot trip the breaker with timeouts.

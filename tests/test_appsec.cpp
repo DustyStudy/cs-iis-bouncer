@@ -37,6 +37,7 @@ enum class Mode {
     SlowRead,      // reads the body 1 KB per 50 ms (a full socket buffer stalls the sender), then 200
     SlowResponse,  // reads the request, answers after 10 s
     DripResponse,  // reads the request, sends a 200 status line and headers, then 1 body byte per 100 ms
+    DripForbidden, // the same with 403
 };
 
 struct Server {
@@ -93,9 +94,10 @@ static void Serve(Server* sv, SOCKET s) {
         have += n;
     }
     const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    if (sv->mode == Mode::DripResponse) {
-        const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
-        send(s, head, sizeof(head) - 1, 0);
+    if (sv->mode == Mode::DripResponse || sv->mode == Mode::DripForbidden) {
+        const char* head = sv->mode == Mode::DripResponse ? "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
+                                                          : "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n";
+        send(s, head, static_cast<int>(strlen(head)), 0);
         for (int i = 0; i < 100 && Pause(sv, s, 100); ++i) send(s, "x", 1, 0);
     } else if (sv->mode != Mode::SlowResponse || Pause(sv, s, 10000)) {
         send(s, ok, sizeof(ok) - 1, 0);
@@ -257,6 +259,14 @@ int main() {
         // A 200 counts only if the whole answer came by the deadline: a stalled body is a timeout, not an allow.
         Result r = Call("200 then a dripped body", L"127.0.0.1", sv.port, 0, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, t) && NotEarly(r, t));
+        Stop(&sv);
+    }
+    {
+        Server sv;
+        Start(&sv, Mode::DripForbidden);
+        // A 403 blocks even if the rest of its answer is late.
+        Result r = Call("403 then a dripped body", L"127.0.0.1", sv.port, 0, t);
+        CHECK(r.status == 403 && InBounds(r, t));
         Stop(&sv);
     }
     {
