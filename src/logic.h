@@ -30,7 +30,8 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
-// The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX.
+// The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX. A Content-Type that
+// ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
 
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
@@ -42,6 +43,10 @@ std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
 
 // True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
 bool IsFormUrlencoded(const std::string& contentType);
+
+// True when Content-Type is a form to System.Web (prefix match) and JSON or XML to ASP.NET Core
+// (application/x-www-form-urlencoded+json): AppSec can parse the body only one way.
+bool FormAndJsonOrXml(const std::string& contentType);
 
 // True when Content-Type names a charset other than utf-8, us-ascii, iso-8859-1 or windows-1252, or
 // names one more than once: ASP.NET decodes the body with it (ibm037, utf-16, utf-7...), AppSec does not.
