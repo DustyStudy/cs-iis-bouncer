@@ -98,6 +98,8 @@ bool IsToken(const std::string& s) {
 // tokens and ignores what follows ("text/json, x" and "text/json (c)" are JSON to it), and the suffix after the
 // last '+' wins ("application/xml+json" is JSON). The media type ASP.NET sees goes to AppSec as
 // application/json or application/xml (the rest kept), so AppSec parses the body as the application does.
+// Classic ASP.NET MVC's JsonValueProviderFactory reads JSON from any Content-Type starting with
+// "application/json" in any case ("Application/JSONx"): that prefix goes to AppSec in lower case.
 std::string AppsecContentType(const std::string& ct) {
     auto skip = [&ct](size_t i, bool token) {
         while (i < ct.size() && (token ? IsTokenChar(ct[i]) : ct[i] == ' ' || ct[i] == '\t')) ++i;
@@ -113,7 +115,9 @@ std::string AppsecContentType(const std::string& ct) {
     const char* canon = (plain && sub == "json") || suffix("+json") ? "application/json"
                         : (plain && sub == "xml") || suffix("+xml") ? "application/xml"
                                                                      : nullptr;
-    return canon ? canon + ct.substr(se) : ct;
+    if (canon) return canon + ct.substr(se);
+    if (StartsWithI(ct.substr(tb), "application/json")) return "application/json" + ct.substr(tb + 16);
+    return ct;
 }
 
 }  // namespace
@@ -374,8 +378,10 @@ bool IsFormUrlencoded(const std::string& contentType) {
     return StartsWithI(Trim(contentType), "application/x-www-form-urlencoded");  // ASP.NET prefix-matches too
 }
 
-bool FormAndJsonOrXml(const std::string& contentType) {
-    return IsFormUrlencoded(contentType) && AppsecContentType(contentType) != contentType;
+bool AmbiguousBodyType(const std::string& contentType) {
+    std::string sent = AppsecContentType(contentType);
+    if (IsFormUrlencoded(contentType)) return sent != contentType;
+    return StartsWithI(Trim(contentType), "application/json") && sent.compare(0, 15, "application/xml") == 0;
 }
 
 namespace {

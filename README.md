@@ -70,14 +70,17 @@ anything else, rules on `json.*` body fields or XML never match. ASP.NET reads J
 `application/json`, `text/json` and any `+json` type, and XML from `application/xml`, `text/xml`
 and any `+xml` type, in any letter case (with spaces allowed around `/`); the suffix after the
 last `+` decides (`application/xml+json` is JSON), and ASP.NET Core MVC ignores whatever follows
-the subtype (`text/json, application/xml` is JSON). Such a `Content-Type` (for example
-`Application/JSON`, `text/json`, `application/vnd.api+json`, `application/soap+xml`) is sent to
-AppSec as `application/json` or `application/xml`, the rest of the value unchanged; the
-application still gets the original header, but AppSec rules that match the original media type
-(say `vnd.api+json`) no longer see it. A request with a body whose `Content-Type` is both a form
-to classic ASP.NET (which prefix-matches `application/x-www-form-urlencoded`) and JSON or XML to
-ASP.NET Core (`application/x-www-form-urlencoded+json`) is a detection (event reason
-`Content-Type is both a form and JSON/XML`): AppSec can parse it only one way.
+the subtype (`text/json, application/xml` is JSON); classic ASP.NET MVC reads JSON from any
+`Content-Type` starting with `application/json` in any case (`Application/JSONx`). Such a
+`Content-Type` (for example `Application/JSON`, `text/json`, `application/vnd.api+json`,
+`application/soap+xml`) is sent to AppSec as `application/json` or `application/xml`, the rest of
+the value unchanged; the application still gets the original header, but AppSec rules that match
+the original media type (say `vnd.api+json`) no longer see it. A request with a body whose
+`Content-Type` classic ASP.NET and ASP.NET Core read as different types, a form to classic ASP.NET
+(which prefix-matches `application/x-www-form-urlencoded`) and JSON or XML to ASP.NET Core
+(`application/x-www-form-urlencoded+json`), or JSON to classic MVC and XML to ASP.NET Core
+(`application/json+xml`), is a detection (event reason `Content-Type is a different body type to
+classic ASP.NET and ASP.NET Core`): AppSec can parse it only one way.
 A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`
 names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (or the aliases
 `utf8`, `ascii`, `latin1`, `cp1252`; any other label, such as `ibm037`, `utf-16`, `utf-7`, `UTF_8`), names `charset` more than once, or holds a byte outside printable

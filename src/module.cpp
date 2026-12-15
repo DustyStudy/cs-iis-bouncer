@@ -630,8 +630,8 @@ private:
                                             bodyCut);
         // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
         bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
-        // A form to System.Web, JSON or XML to ASP.NET Core: AppSec can read it only one way.
-        bool badType = hasBody && csb::FormAndJsonOrXml(ct);
+        // A form or JSON to classic ASP.NET, JSON or XML to ASP.NET Core: AppSec can read it only one way.
+        bool badType = hasBody && csb::AmbiguousBodyType(ct);
         // Client X-Crowdsec-Appsec-* headers never reach AppSec (they would spoof its inputs) but do reach the app.
         // Not part of the gate below: AppSec still inspects (and alerts on) the rest of the request.
         bool badHeader = csb::SpoofedAppsecHeader(headers);
@@ -698,7 +698,7 @@ private:
                              : badMultipart ? ": multipart body not in canonical form content_type=" + Cap(ct)
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
-                             : badType ? ": Content-Type is both a form and JSON/XML content_type=" + Cap(ct)
+                             : badType ? ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core content_type=" + Cap(ct)
                              : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
                              : localReject ? std::string(": appsec request rejected locally (invalid header)")
                                            : std::string()) +
