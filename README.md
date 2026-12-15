@@ -211,9 +211,9 @@ the app pools recycle.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint |
+| `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint. Use the IP address of AppSec's `listen_addr`, not a name: a name is resolved per connection and its addresses tried in turn (`localhost` tries `::1` first; a refused connect takes about 2 s, past the timeout, so AppSec is never reached). The module logs event 1003 at start for a name |
 | `api_key` | (none, required) | bouncer key from `cscli bouncers add` |
-| `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000). Size it for `max_body_bytes` (see Limits): a request that times out is blocked |
+| `appsec_timeout_ms` | `200` | one deadline for all AppSec work of a request (10-60000): connect, sending the headers and body, and the answer, for both calls when the cooked path is checked too. The module gives up within a few tens of ms after it (measured with an IP address in `appsec_url`). Size it for `max_body_bytes` (see Limits): a request that times out is blocked |
 | `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails; timeouts and failures of requests over 16 KiB (to AppSec) always fail closed |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks |
 | `max_body_bytes` | `65536` | how much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this |
@@ -329,10 +329,11 @@ the app pools recycle.
   `<remove>`) and protect it another way.
 - Circuit breaker: if AppSec cannot be reached (connection refused or reset, name not resolved)
   5 times in a row, it is skipped for 10 s and `appsec_failure_action` applies. A refused
-  loopback connect takes about 2 s on Windows (SYN retries) whatever `appsec_timeout_ms` is, so
-  while the engine is stopped the requests that probe it (the first 5, then 5 every 10 s, plus any
-  in flight with them) wait about 2 s each; a timeout while still connecting counts as refused.
-  Timeouts and
+  loopback connect takes about 2 s on Windows (SYN retries); the module stops waiting at
+  `appsec_timeout_ms`, and a deadline reached while still connecting counts as refused, so while
+  the engine is stopped the requests that probe it (the first 5, then 5 every 10 s, plus any in
+  flight with them) wait `appsec_timeout_ms` each (at most about 2 s). A connect cut by the deadline
+  after an earlier call of the same request got an answer is a timeout. Timeouts and
   error statuses from AppSec fail only that request. Connection errors do not count while any
   AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
   local ports and make connects fail; so a client cannot trip the breaker with timeouts.
@@ -356,10 +357,18 @@ the app pools recycle.
   cookies are stored from AppSec or added to calls). The client's own `Cookie` header is still
   forwarded to AppSec, like its other headers, so it can be inspected. A 3xx (or any status
   other than 200 and 403) from AppSec is an AppSec failure.
+- `appsec_timeout_ms` bounds the whole AppSec call, not each step: the call runs asynchronously and
+  is cancelled at the deadline (measured overshoot under 20 ms for a slow reader, a slow or dripped
+  answer, a refused connect and an unreachable host). Up to v0.2.1 it was a WinHTTP per-phase timeout,
+  which fires on a coarse timer and restarts with every byte: 200 ms waited about 4 s, 5000 ms 8 s, and
+  a dripped answer had no bound. Each request waiting on AppSec holds an IIS worker thread for at most
+  this long.
 - AppSec's time grows with the body: with the CRS (Coraza, one desktop core) about 3-5 ms per KB
-  of form, JSON or text (a 64 KB form 200-300 ms, 1 MB 3-4 s). On the live Server 2022 box (t3.large,
-  CRS inband) a 1 MB form did not finish in 8 s: at `appsec_timeout_ms: 5000` it failed closed after
-  `appsec_us` 8,011,988. So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body, and AppSec
+  of form, JSON or text (a 64 KB form 200-300 ms, 1 MB 3-4 s, so roughly 3-5 s per MB). On the live
+  Server 2022 box (t3.large, CRS inband) a 1 MB form did not finish in 8 s (with v0.2.1 at
+  `appsec_timeout_ms: 5000` it failed closed after `appsec_us` 8,011,988). A form near `max_body_bytes`
+  above a few hundred KB needs a timeout of seconds (several per MB), or a smaller `max_body_bytes`.
+  So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body, and AppSec
   keeps working on it after the module gives up, so a small request queued behind such bodies times out
   too. Therefore, even with `passthrough` (and unless `log_only`), the request is blocked (403, event
   1002 `appsec timeout (fails closed)` or `appsec failure on a request over 16 KiB (fails closed)`):
@@ -454,7 +463,9 @@ it, so AppSec gets the URI without that segment. The hub NemesIIS rule still mat
 ```
 
 Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and runs `test_logic.exe` (config parsing,
-AppSec header building, verdict mapping) for each architecture.
+AppSec header building, verdict mapping) and `test_appsec.exe` (the AppSec call against local
+stand-ins that read slowly, answer late, drip the answer, refuse or never answer: each call must end
+by its deadline plus 100 ms and keep its error) for each architecture.
 
 ```powershell
 .\tests\check-scripts.ps1

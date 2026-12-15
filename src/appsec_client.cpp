@@ -1,0 +1,170 @@
+// WinHTTP's own timeouts cannot bound an AppSec call: they are per phase, reset by every byte that
+// arrives, and fire on a coarse timer (measured: 200 ms and 1000 ms both end after about 4 s, 5000 ms
+// after 8 s, a refused loopback connect after 2 s). So the request runs asynchronously and this thread
+// waits for each step only until the one deadline, then cancels by closing the handle and returns at
+// once: every buffer WinHTTP may still touch belongs to the Call, which the last callback frees.
+#include "appsec_client.h"
+
+#include <algorithm>
+#include <cstring>
+#include <new>
+
+namespace csb {
+namespace {
+
+const DWORD kChunk = 64 * 1024;
+
+// Shared by the calling thread and WinHTTP's callbacks. Two references: the caller's, and WinHTTP's,
+// dropped at HANDLE_CLOSING (the last notification for the handle).
+struct Call {
+    volatile LONG refs = 1;
+    HANDLE step = nullptr;  // auto-reset: the pending operation finished (or failed)
+    volatile LONG connecting = 0, connected = 0;
+    DWORD bytesRead = 0;  // READ_COMPLETE
+    DWORD error = 0;      // REQUEST_ERROR
+    std::wstring headers;
+    char buf[kChunk];  // the body is sent from here, chunk by chunk, and the answer drained into it
+};
+
+void Release(Call* c) {
+    if (InterlockedDecrement(&c->refs) == 0) {
+        if (c->step) CloseHandle(c->step);
+        delete c;
+    }
+}
+
+void CALLBACK OnStatus(HINTERNET, DWORD_PTR context, DWORD status, LPVOID info, DWORD infoLen) {
+    Call* c = reinterpret_cast<Call*>(context);
+    if (!c) return;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
+        InterlockedExchange(&c->connecting, 1);
+        break;
+    case WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER:
+        InterlockedExchange(&c->connected, 1);
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        c->bytesRead = infoLen;
+        SetEvent(c->step);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: {
+        DWORD e = static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError;
+        c->error = e ? e : ERROR_WINHTTP_INTERNAL_ERROR;
+        SetEvent(c->step);
+        break;
+    }
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        SetEvent(c->step);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        Release(c);
+        break;
+    }
+}
+
+// Errors before WinHttpSendRequest come from our own config, never the client's bytes, so
+// ERROR_INVALID_PARAMETER there is remapped to keep the caller from treating it as a local reject.
+DWORD SetupError() {
+    DWORD e = GetLastError();
+    return e == ERROR_INVALID_PARAMETER ? ERROR_WINHTTP_INTERNAL_ERROR : e;
+}
+
+}  // namespace
+
+unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, const std::wstring& headers,
+                    const void* body, DWORD bodyLen, ULONGLONG deadline, DWORD* err) {
+    *err = 0;
+    if (GetTickCount64() >= deadline) {  // e.g. the second (cooked-path) call after a slow first one
+        *err = ERROR_WINHTTP_TIMEOUT;
+        return 0;
+    }
+    Call* c = new (std::nothrow) Call;
+    if (!c) {
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return 0;
+    }
+    try {
+        c->headers = headers;
+    } catch (const std::bad_alloc&) {
+        Release(c);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return 0;
+    }
+    c->step = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HINTERNET h = nullptr;
+    if (c->step)
+        h = WinHttpOpenRequest(connect, bodyLen ? L"POST" : L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                               WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
+    if (!h) {
+        *err = SetupError();
+        Release(c);
+        return 0;
+    }
+    // Never follow a redirect (the API key would go with it); no automatic cookie handling (the client's
+    // own Cookie header is still forwarded for inspection); a 3xx is a failure.
+    DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    DWORD_PTR context = reinterpret_cast<DWORD_PTR>(c);
+    bool armed = false;
+    if (WinHttpSetOption(h, WINHTTP_OPTION_DISABLE_FEATURE, &features, sizeof(features)) &&
+        WinHttpSetOption(h, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context))) {
+        InterlockedIncrement(&c->refs);  // WinHTTP's, released at HANDLE_CLOSING
+        armed = WinHttpSetStatusCallback(h, OnStatus,
+                                         WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES |
+                                             WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER,
+                                         0) != WINHTTP_INVALID_STATUS_CALLBACK;
+        if (!armed) InterlockedDecrement(&c->refs);  // never zero here: the caller's reference remains
+    }
+    if (!armed) {
+        *err = SetupError();
+        WinHttpCloseHandle(h);
+        Release(c);
+        return 0;
+    }
+
+    // Starts one asynchronous operation and waits for it until the deadline.
+    bool late = false;
+    auto step = [&](BOOL started) -> bool {
+        if (!started) {
+            *err = GetLastError();
+            return false;
+        }
+        ULONGLONG now = GetTickCount64();
+        DWORD left = now >= deadline ? 0 : static_cast<DWORD>((std::min)(deadline - now, ULONGLONG{INFINITE - 1}));
+        if (WaitForSingleObject(c->step, left) != WAIT_OBJECT_0) {
+            late = true;
+            *err = ERROR_WINHTTP_TIMEOUT;
+            return false;
+        }
+        if (c->error) *err = c->error;
+        return c->error == 0;
+    };
+    bool ok = step(WinHttpSendRequest(h, c->headers.c_str(), static_cast<DWORD>(c->headers.size()),
+                                      WINHTTP_NO_REQUEST_DATA, 0, bodyLen, context));
+    for (DWORD sent = 0, n = 0; ok && sent < bodyLen; sent += n) {
+        n = (std::min)(kChunk, bodyLen - sent);
+        memcpy(c->buf, static_cast<const char*>(body) + sent, n);
+        ok = step(WinHttpWriteData(h, c->buf, n, nullptr));
+    }
+    DWORD status = 0, size = sizeof(status);
+    ok = ok && step(WinHttpReceiveResponse(h, nullptr));
+    if (ok && !WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                   WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        *err = GetLastError();
+        ok = false;
+    }
+    // Read the small JSON verdict to its end (which also returns the keep-alive connection to the pool):
+    // an allow counts only if the whole answer came by the deadline; a 403 blocks whatever follows it.
+    bool gotStatus = ok;
+    while (ok && (ok = step(WinHttpReadData(h, c->buf, sizeof(c->buf), nullptr))) && c->bytesRead) {}
+    if (gotStatus && status == 403) ok = true;
+    // A refused loopback connect takes about 2 s on Windows (SYN retries): a deadline passed while still
+    // connecting (no pooled connection) is a stopped engine, not a slow answer.
+    if (late && c->connecting && !c->connected) *err = ERROR_WINHTTP_CANNOT_CONNECT;
+    WinHttpCloseHandle(h);  // cancels a pending operation
+    Release(c);
+    return ok ? status : 0;
+}
+
+}  // namespace csb
