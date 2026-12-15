@@ -231,6 +231,16 @@ int main() {
     CHECK(HasLine(ctSent("%{(#a)}+json"), "Content-Type: %{(#a)}+json\r\n"));
     CHECK(HasLine(ctSent("json"), "Content-Type: json\r\n"));
     CHECK(HasLine(BuildAppsecHeaders(r, {{"X-Type", "Text/Json"}}, "KEY"), "X-Type: Text/Json\r\n"));
+    CHECK(HasLine(ctSent(" \tText/Json"), "Content-Type: application/json\r\n"));
+    CHECK(HasLine(ctSent("Text/Json; a=\"x;y/z\"; b=1"), "Content-Type: application/json; a=\"x;y/z\"; b=1\r\n"));
+    // A form to System.Web (prefix match) that ASP.NET Core reads as JSON/XML: AppSec can parse only one of them.
+    CHECK(FormAndJsonOrXml("application/x-www-form-urlencoded+json"));
+    CHECK(FormAndJsonOrXml("Application/X-WWW-Form-Urlencoded+XML; charset=utf-8"));
+    CHECK(!FormAndJsonOrXml("application/x-www-form-urlencoded"));
+    CHECK(!FormAndJsonOrXml("application/x-www-form-urlencoded; charset=utf-8"));
+    CHECK(!FormAndJsonOrXml("application/json"));
+    CHECK(!FormAndJsonOrXml("text/json"));
+    CHECK(UnsafeMultipart("multipart/form-data+json; boundary=b", "--b--", false));  // already refused
 
     // Verdicts.
     CHECK(MapStatus(200) == Verdict::Allow);

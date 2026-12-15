@@ -44,6 +44,10 @@ std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
 // True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
 bool IsFormUrlencoded(const std::string& contentType);
 
+// True when Content-Type is a form to System.Web (prefix match) and JSON or XML to ASP.NET Core
+// (application/x-www-form-urlencoded+json): AppSec can parse the body only one way.
+bool FormAndJsonOrXml(const std::string& contentType);
+
 // True when Content-Type names a charset other than utf-8, us-ascii, iso-8859-1 or windows-1252, or
 // names one more than once: ASP.NET decodes the body with it (ibm037, utf-16, utf-7...), AppSec does not.
 // A byte outside printable ASCII (tab allowed) in Content-Type is unsafe too.

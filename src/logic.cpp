@@ -370,6 +370,10 @@ bool IsFormUrlencoded(const std::string& contentType) {
     return StartsWithI(Trim(contentType), "application/x-www-form-urlencoded");  // ASP.NET prefix-matches too
 }
 
+bool FormAndJsonOrXml(const std::string& contentType) {
+    return IsFormUrlencoded(contentType) && AppsecContentType(contentType) != contentType;
+}
+
 namespace {
 bool SafeCharset(const std::string& lower) {
     // Aliases .NET's Encoding.GetEncoding also accepts; every name here is an ASCII superset.
