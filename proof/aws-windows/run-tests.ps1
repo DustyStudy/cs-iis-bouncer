@@ -83,7 +83,7 @@ function Invoke-Req([string]$Path, [string]$Method = 'GET', [string[]]$Headers =
 function Test-Req {
     param([string]$Id, [string]$Name, [string]$Path, [string]$Method = 'GET', [string[]]$Headers = @(),
         [string]$BodyFile, [string]$Want, [int]$EventId, [string]$EventText, [switch]$NoBlockEvent,
-        [switch]$Observe, [switch]$ShowUri, [switch]$Fresh)
+        [switch]$Observe, [switch]$ShowUri, [switch]$Fresh, [long]$MaxUs)
     if ($Fresh) { Invoke-Recycle (Get-PoolFor $Path) }
     $mark = Get-Watermark
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -93,17 +93,29 @@ function Test-Req {
     $ev = Get-EventsSince $mark
     $codeOk = if ($Want -match '^!(\d+)$') { $r.code -ne $Matches[1] } else { $r.code -in ($Want -split '\|') }
     $evOk = $true
-    if ($EventId) { $evOk = [bool]($ev | Where-Object { $_.Id -eq $EventId -and (-not $EventText -or (Get-EventText $_) -like "*$EventText*") }) }
+    $hit = @($ev | Where-Object { $_.Id -eq $EventId -and (-not $EventText -or (Get-EventText $_) -like "*$EventText*") })
+    if ($EventId) { $evOk = $hit.Count -gt 0 }
     if ($NoBlockEvent) { $evOk = -not ($ev | Where-Object { $_.Id -in 1000, 1001 }) }
+    # Round 7: appsec_us of the matching event must be within the deadline plus a margin.
+    $us = if ($hit) { Get-AppsecDuration $hit[0] } else { $null }
+    if ($MaxUs -and -not ($null -ne $us -and $us -le $MaxUs)) { $evOk = $false }
     $result = if ($Observe) { 'OBSERVE' } elseif ($codeOk -and $evOk) { 'PASS' } else { 'FAIL' }
     $evShort = (@($ev | ForEach-Object { Format-Event $_ -Uri:$ShowUri }) -join ' | ')
-    Add-Row $Id $Name $Want $r.code $result $evShort
+    Add-Row $Id $Name $(if ($MaxUs) { "$Want us<=$($MaxUs / 1000)ms" } else { $Want }) $r.code $result $evShort
     $b = $r.body -replace '\s+', ' '
     if ($b.Length -gt 200) { $b = $b.Substring(0, 200) }
     $h = $Headers | ForEach-Object { if ($_.Length -gt 120) { $_.Substring(0, 120) + '...' } else { $_ } }
     Write-Detail "[$Id] $Name`n  $Method $Path  headers: $($h -join ' ; ')  body: $BodyFile`n  -> $($r.code) $result  response: $b"
     foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
-    $script:last = @{ code = $r.code; events = $ev; ms = $ms; exit = $r.exit }
+    $script:last = @{ code = $r.code; events = $ev; ms = $ms; exit = $r.exit; us = $us }
+}
+function Get-AppsecDuration($e) { if ((Get-EventText $e) -match 'appsec_us=(\d+)') { [long]$Matches[1] } else { $null } }
+# Fails the last row (with a note) when a check made after Test-Req does not hold.
+function Set-LastRow([bool]$Ok, [string]$Note) {
+    $row = $rows[$rows.Count - 1]
+    if (-not $Ok -and $row.Result -eq 'PASS') { $row.Result = 'FAIL' }
+    $row.Event = "$Note; $($row.Event)"
+    if ($row.Event.Length -gt 110) { $row.Event = $row.Event.Substring(0, 107) + '...' }
 }
 # Event 1002 is logged at most once a minute per worker process: tests that need a fresh one use -Fresh,
 # which recycles the pool serving the path (a new worker logs its first failure at once).
@@ -210,6 +222,10 @@ $hpp = 'id=1/*&id=*/union/*&id=*/select/*&id=*/pw'
 $hppTail = '&id=1/*&id=*/union/*&id=*/select/*'
 $copyCap = 'form copy for AppSec over its limit'
 $failClosedTimeout = 'appsec timeout (fails closed)'
+# Round 7 (PR #23): an AppSec call ends at appsec_timeout_ms (measured overshoot under 20 ms); allow 250 ms for
+# IIS and event overhead. 450 ms is the 200 ms default plus that margin.
+$marginUs = 250000
+$max200 = 200000 + $marginUs
 
 try {
     Write-Detail "curl: $(Invoke-Native curl.exe '-V')"
@@ -225,8 +241,8 @@ try {
     Test-Req '0a' 'x.aspx plain' '/x.aspx' -Want 200 -NoBlockEvent
     Test-Req '0b' 'x.aspx XSS query' $XssQuery -Want 403 -EventId 1000
     Stop-Service crowdsec
-    Test-Req '0c' 'XSS GET, CrowdSec stopped (passthrough)' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
-    Test-Req '0d' 'CrowdSec stopped: 20 KB form fails closed' '/params.ashx' POST @($form) (New-Body 'x-20k.txt' ('a=' + ('x' * 20000))) -Want 403 -EventId 1002 -EventText 'over 16 KiB (fails closed)' -Fresh
+    Test-Req '0c' 'XSS GET, CrowdSec stopped (passthrough)' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
+    Test-Req '0d' 'CrowdSec stopped: 20 KB form fails closed' '/params.ashx' POST @($form) (New-Body 'x-20k.txt' ('a=' + ('x' * 20000))) -Want 403 -EventId 1002 -EventText 'over 16 KiB (fails closed)' -Fresh -MaxUs $max200
     Test-Req '0e' 'CrowdSec stopped: 2 KB form passes' '/params.ashx' POST @($form) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
     Start-Service crowdsec; Wait-AppsecReady
 
@@ -286,13 +302,49 @@ try {
     $x1m = New-Body 'x-1m.txt' ('a=' + ('x' * 1000000) + '&id=1&id=2')
     Test-Req '18' 'copy cap: a= + 3.5 MB % (copy 10.5 MB)' '/params.ashx' POST @($form) $big35 -Want 403 -EventId 1000 -EventText $copyCap
     Test-Req '19a' 'copy cap: 3.3 MB % + HPP (copy 9.9 MB)' '/params.ashx' POST @($form) $big33 -Want 403 -EventId 1000 -EventText $copyCap
-    Test-Req '19c' 'under cap: 2.7 MB % + HPP, AppSec times out' '/params.ashx' POST @($form) $big27 -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
+    Test-Req '19c' 'under cap: 2.7 MB % + HPP, AppSec times out' '/params.ashx' POST @($form) $big27 -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh -MaxUs $max200
     $bytes19c = ($script:last.events | ForEach-Object { if ((Get-EventText $_) -match 'appsec_bytes=(\d+)') { $Matches[1] } }) -join ','
-    Test-Req '19b' '1 MB form, appsec_timeout_ms 200: fails closed' '/params.ashx' POST @($form) $x1m -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
+    Test-Req '19b' '1 MB form, appsec_timeout_ms 200: fails closed' '/params.ashx' POST @($form) $x1m -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh -MaxUs $max200
+
+    # Round 7: slow AppSec calls at once each end at the deadline, and a small GET sent meanwhile still answers
+    # quickly (the old sync calls held each IIS thread for about 4 s). Wall-clock bounds include curl and the
+    # 1 MB upload, so they are wider than the appsec_us bounds.
+    Invoke-Recycle 'DefaultAppPool'
+    [void](Invoke-Req '/x.aspx')  # start the worker first, so start-up time is not counted
+    $mark = Get-Watermark
+    $par = 6
+    $procs = @(foreach ($n in 1..$par) {
+        Start-Process curl.exe -PassThru -NoNewWindow -RedirectStandardOutput "$Bodies\par-$n.txt" -ArgumentList @(
+            '-s', '-o', 'NUL', '-w', '%{http_code}:%{time_total}', '--max-time', '60', '-H', 'Expect:', '-H', "`"$form`"",
+            '--data-binary', "@$x1m", "$Base/params.ashx")
+    })
+    Start-Sleep -Milliseconds 150
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $get = Invoke-Req '/x.aspx'
+    $getMs = $sw.ElapsedMilliseconds
+    while ($procs | Where-Object { -not $_.HasExited }) { Start-Sleep -Milliseconds 100 }
+    $par19 = foreach ($n in 1..$par) {
+        $o = [IO.File]::ReadAllText("$Bodies\par-$n.txt").Trim()
+        if ($o -match '^(\d+):([\d.]+)$') { @{ code = $Matches[1]; ms = [int]([double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) * 1000) } }
+        else { @{ code = $o; ms = 999999 } }
+    }
+    $parMax = ($par19 | ForEach-Object { $_.ms } | Measure-Object -Maximum).Maximum
+    $ev = Get-EventsSince $mark
+    $parUs = @($ev | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like "*$failClosedTimeout*" } | ForEach-Object { Get-AppsecDuration $_ })
+    # 1002 is logged once a minute per worker: expect one event, and its appsec_us within the bound.
+    $ok19e = -not ($par19 | Where-Object { $_.code -ne '403' }) -and $parMax -le 1000 -and $parUs.Count -gt 0 -and -not ($parUs | Where-Object { $_ -gt $max200 })
+    Add-Row '19e' "$par x 1 MB form at once, timeout 200" '403 <=1000ms' (($par19 | ForEach-Object { $_.code }) -join ',') $(if ($ok19e) { 'PASS' } else { 'FAIL' }) "max $parMax ms; 1002 us=$($parUs -join ',')"
+    Add-Row '19f' 'GET /x.aspx during 19e answers quickly' '200|403 <=700ms' $get.code $(if ($get.code -in '200', '403' -and $getMs -le 700) { 'PASS' } else { 'FAIL' }) "$getMs ms"
+    Write-Detail "[19e] $(($par19 | ForEach-Object { "$($_.code):$($_.ms)ms" }) -join ' ') [19f] $($get.code) in $getMs ms"
+    foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
     Set-BouncerConfig @{ appsec_timeout_ms = 5000 }
-    # Observe: on t3.large with CRS a 1 MB form took over 8 s (Dec 15), so 5000 ms may still fail closed (403/1002).
-    Test-Req '19d' '1 MB form, appsec_timeout_ms 5000 (observe)' '/params.ashx' POST @($form) $x1m -Want '200|403' -Observe
+    # On t3.large with CRS a 1 MB form took over 8 s (Dec 15). Round 7: a 403 is a timeout that ends at 5 s
+    # (appsec_us 5,000,000 up to the margin); a 200 means AppSec answered within the deadline.
+    Test-Req '19d' '1 MB form, appsec_timeout_ms 5000' '/params.ashx' POST @($form) $x1m -Want '200|403' -Fresh
     $ms19d = $script:last.ms
+    $us19d = @($script:last.events | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like "*$failClosedTimeout*" } | ForEach-Object { Get-AppsecDuration $_ })
+    $ok19d = if ($script:last.code -eq '403') { $us19d.Count -gt 0 -and $us19d[0] -ge 5000000 -and $us19d[0] -le 5000000 + $marginUs } else { $ms19d -lt 5000 + 500 }
+    Set-LastRow $ok19d "us=$($us19d -join ',') ms=$ms19d"
     Set-BouncerConfig @{ appsec_timeout_ms = 200 }
     Set-BodySizeAction 'drop'
     Add-Row '20' 'AppSec time for 1 MB form; 19c bytes sent' '-' '-' 'OBSERVE' "19d $($script:last.code) in ${ms19d} ms at timeout 5000; 19c appsec_bytes=$bytes19c"
@@ -350,14 +402,19 @@ try {
 
     # ---- 23: CrowdSec down mid-test: passthrough, then ban, then recovery ----
     Stop-Service crowdsec
-    Test-Req '23a' 'CrowdSec stopped, GET passthrough' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
+    Test-Req '23a' 'CrowdSec stopped, GET passthrough' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
     Set-BouncerConfig @{ appsec_failure_action = 'ban' }
     Test-Req '23b' 'CrowdSec stopped, ban' '/x.aspx' -Want '403|503' -EventId 1002
     Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
     Start-Service crowdsec; Wait-AppsecReady
     Test-Req '23c' 'CrowdSec back: XSS blocked again' $XssQuery -Want 403 -EventId 1000
     Set-BouncerConfig @{ appsec_timeout_ms = 10 }
-    Test-Req '23d' 'appsec_timeout_ms 10: GET likely fails closed' '/x.aspx' -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh -Observe
+    # Round 7: a deadline reached while connecting is "cannot connect" (passes under passthrough); any other
+    # missed deadline is a timeout (fails closed). Either way the call ends near 10 ms.
+    Test-Req '23d' 'appsec_timeout_ms 10: GET ends at the deadline' '/x.aspx' -Want '200|403' -EventId 1002 -Fresh -MaxUs (10000 + $marginUs)
+    $t23d = ($script:last.events | Where-Object { $_.Id -eq 1002 } | Select-Object -First 1 | ForEach-Object { Get-EventText $_ })
+    $ok23d = if ($script:last.code -eq '403') { $t23d -like "*$failClosedTimeout*" } else { $t23d -like '*request passed*' }
+    Set-LastRow $ok23d $(if ($script:last.code -eq '403') { 'timeout' } else { 'cannot connect' })
     Set-BouncerConfig @{ appsec_timeout_ms = 200 }
 
     # ---- 24: log_only true repeats 1, 12, 18, 19a, 19c ----
@@ -368,6 +425,30 @@ try {
     Test-Req '24d' 'log_only: test 19a' '/params.ashx' POST @($form) $big33 -Want 200 -EventId 1001 -EventText $copyCap
     Test-Req '24e' 'log_only: test 19c (timeout passes)' '/params.ashx' POST @($form) $big27 -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
     Set-BouncerConfig @{ log_only = 'false'; max_body_bytes = 65536 }
+
+    # ---- 26: event 1003 at start only when appsec_url uses a host name (round 7) ----
+    # The module logs these when a worker starts, which can be during the recycle: take the watermark before it.
+    $cfgBefore = [IO.File]::ReadAllBytes($BouncerCfg)
+    $url = if ([Text.Encoding]::UTF8.GetString($cfgBefore) -match '(?im)^[ \t]*appsec_url[ \t]*:[ \t]*(\S+)') { $Matches[1] } else { '?' }
+    foreach ($case in @(@{ id = '26a'; url = $null }, @{ id = '26b'; url = 'http://localhost:7422/' })) {
+        $mark = Get-Watermark
+        if ($case.url) { Set-BouncerConfig @{ appsec_url = $case.url } } else { Invoke-Recycle 'DefaultAppPool' }
+        $r = Invoke-Req '/x.aspx'
+        Start-Sleep -Milliseconds 500
+        $ev = Get-EventsSince $mark
+        $warn = @($ev | Where-Object { $_.Id -eq 1003 })
+        $started = [bool]($ev | Where-Object { $_.Id -eq 1004 })
+        if ($case.url) {
+            $ok = $started -and [bool]($warn | Where-Object { (Get-EventText $_) -like '*host is a name*' })
+            Add-Row $case.id 'appsec_url localhost: 1003 at start' '1003' $r.code $(if ($ok) { 'PASS' } else { 'FAIL' }) "1003x$($warn.Count) 1004=$started"
+        } else {
+            $ok = $started -and $warn.Count -eq 0
+            Add-Row $case.id "appsec_url $url`: no 1003 at start" 'no 1003' $r.code $(if ($ok) { 'PASS' } else { 'FAIL' }) "1003x$($warn.Count) 1004=$started"
+        }
+        foreach ($e in $ev) { Write-Detail "  [$($case.id)] event $($e.Id) $(Get-EventText $e)" }
+    }
+    Write-ConfigBytes $cfgBefore; Invoke-Recycle
+    Write-Detail 'config: appsec_url restored'
 
     # ---- 25: which build is installed ----
     $h = foreach ($d in 'System32', 'SysWOW64') { "$d $((Get-FileHash "$env:windir\$d\inetsrv\crowdsec-iis-bouncer.dll").Hash.Substring(0, 16).ToLower())" }
