@@ -82,9 +82,12 @@ function Invoke-Req([string]$Path, [string]$Method = 'GET', [string[]]$Headers =
 function Test-Req {
     param([string]$Id, [string]$Name, [string]$Path, [string]$Method = 'GET', [string[]]$Headers = @(),
         [string]$BodyFile, [string]$Want, [int]$EventId, [string]$EventText, [switch]$NoBlockEvent,
-        [switch]$Observe, [switch]$ShowUri)
+        [switch]$Observe, [switch]$ShowUri, [switch]$Fresh)
+    if ($Fresh) { Invoke-Recycle (Get-PoolFor $Path) }
     $mark = Get-Watermark
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = Invoke-Req -Path $Path -Method $Method -Headers $Headers -BodyFile $BodyFile
+    $ms = $sw.ElapsedMilliseconds
     Start-Sleep -Milliseconds 300  # the event is written before the response, but give the log a moment
     $ev = Get-EventsSince $mark
     $codeOk = if ($Want -match '^!(\d+)$') { $r.code -ne $Matches[1] } else { $r.code -in ($Want -split '\|') }
@@ -99,7 +102,12 @@ function Test-Req {
     $h = $Headers | ForEach-Object { if ($_.Length -gt 120) { $_.Substring(0, 120) + '...' } else { $_ } }
     Write-Detail "[$Id] $Name`n  $Method $Path  headers: $($h -join ' ; ')  body: $BodyFile`n  -> $($r.code) $result  response: $b"
     foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
-    $script:last = @{ code = $r.code; events = $ev }
+    $script:last = @{ code = $r.code; events = $ev; ms = $ms }
+}
+# Event 1002 is logged at most once a minute per worker process: tests that need a fresh one use -Fresh,
+# which recycles the pool serving the path (a new worker logs its first failure at once).
+function Get-PoolFor([string]$Path) {
+    switch -regex ($Path) { '^/core/' { 'CsCore' } '^/mvc5/' { 'CsMvc5' } '^/x86/' { 'CsX86' } default { 'DefaultAppPool' } }
 }
 function Add-Row($Id, $Name, $Want, $Got, $Result, $Ev) {
     $evCap = if ($Ev.Length -gt 110) { $Ev.Substring(0, 107) + '...' } else { $Ev }
@@ -198,6 +206,9 @@ $soap11 = '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http
 $soapAction = 'SOAPAction: "http://tempuri.org/Echo"'
 $form = 'Content-Type: application/x-www-form-urlencoded'
 $hpp = 'id=1/*&id=*/union/*&id=*/select/*&id=*/pw'
+$hppTail = '&id=1/*&id=*/union/*&id=*/select/*'
+$copyCap = 'form copy for AppSec over its limit'
+$failClosedTimeout = 'appsec timeout (fails closed)'
 
 try {
     Write-Detail "curl: $(Invoke-Native curl.exe '-V')"
@@ -212,9 +223,10 @@ try {
     # ---- Baseline ----
     Test-Req '0a' 'x.aspx plain' '/x.aspx' -Want 200 -NoBlockEvent
     Test-Req '0b' 'x.aspx XSS query' $XssQuery -Want 403 -EventId 1000
-    Invoke-Recycle 'DefaultAppPool'  # fresh worker: event 1002 is logged at most once a minute per worker
     Stop-Service crowdsec
-    Test-Req '0c' 'XSS, CrowdSec stopped (passthrough)' $XssQuery -Want 200 -EventId 1002
+    Test-Req '0c' 'XSS GET, CrowdSec stopped (passthrough)' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
+    Test-Req '0d' 'CrowdSec stopped: 20 KB form fails closed' '/params.ashx' POST @($form) (New-Body 'x-20k.txt' ('a=' + ('x' * 20000))) -Want 403 -EventId 1002 -EventText 'over 16 KiB (fails closed)' -Fresh
+    Test-Req '0e' 'CrowdSec stopped: 2 KB form passes' '/params.ashx' POST @($form) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
     Start-Service crowdsec; Wait-AppsecReady
 
     # ---- R1 (PR #16) ----
@@ -264,17 +276,24 @@ try {
     Test-Req '16' 'query id + cookie id join' '/params.ashx?id=1/*union/*' -Headers @('Cookie: id=*/select 1') -Want 403 -EventId 1000 -ShowUri
     Test-Req '17' 'no FP: ?lang=en + Cookie lang=en' '/params.ashx?lang=en' -Headers @('Cookie: lang=en') -Want 200 -NoBlockEvent
 
-    # ---- R5 (PR #20): max_body_bytes 4 MiB ----
+    # ---- R5 (PR #20) + round 6 (PR #22): max_body_bytes 4 MiB, form copy cap 8 MiB, timeouts fail closed ----
     Set-BouncerConfig @{ max_body_bytes = 4194304 }
-    $big35 = New-Body 'pct-3.5m.txt' ('a=' + ('%' * 3500000))
-    Test-Req '18' 'form copy cap: a= + 3.5 MB %' '/params.ashx' POST @($form) $big35 -Want 403 -EventId 1000 -EventText 'form copy for AppSec over its body limit'
-    $us18 = ($script:last.events | ForEach-Object { if ((Get-EventText $_) -match 'appsec_us=(\d+)') { $Matches[1] } }) -join ','
     Set-BodySizeAction 'partial'
-    Test-Req '19a' 'partial: 3.3 MB % + HPP at end' '/params.ashx' POST @($form) (New-Body 'pct-3.3m-hpp.txt' ('a=' + ('%' * 3300000) + '&id=1/*&id=*/union/*&id=*/select/*')) -Want 403 -EventId 1000
-    $us19 = ($script:last.events | ForEach-Object { if ((Get-EventText $_) -match 'appsec_us=(\d+)') { $Matches[1] } }) -join ','
-    Test-Req '19b' 'partial: 1 MB normal form + id=1&id=2' '/params.ashx' POST @($form) (New-Body 'x-1m.txt' ('a=' + ('x' * 1000000) + '&id=1&id=2')) -Want 200 -NoBlockEvent
+    $big35 = New-Body 'pct-3.5m.txt' ('a=' + ('%' * 3500000))
+    $big33 = New-Body 'pct-3.3m-hpp.txt' ('a=' + ('%' * 3300000) + $hppTail)
+    $big27 = New-Body 'pct-2.7m-hpp.txt' ('a=' + ('%' * 2700000) + $hppTail)
+    $x1m = New-Body 'x-1m.txt' ('a=' + ('x' * 1000000) + '&id=1&id=2')
+    Test-Req '18' 'copy cap: a= + 3.5 MB % (copy 10.5 MB)' '/params.ashx' POST @($form) $big35 -Want 403 -EventId 1000 -EventText $copyCap
+    Test-Req '19a' 'copy cap: 3.3 MB % + HPP (copy 9.9 MB)' '/params.ashx' POST @($form) $big33 -Want 403 -EventId 1000 -EventText $copyCap
+    Test-Req '19c' 'under cap: 2.7 MB % + HPP, AppSec times out' '/params.ashx' POST @($form) $big27 -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
+    $bytes19c = ($script:last.events | ForEach-Object { if ((Get-EventText $_) -match 'appsec_bytes=(\d+)') { $Matches[1] } }) -join ','
+    Test-Req '19b' '1 MB form, appsec_timeout_ms 200: fails closed' '/params.ashx' POST @($form) $x1m -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh
+    Set-BouncerConfig @{ appsec_timeout_ms = 5000 }
+    Test-Req '19d' '1 MB form, appsec_timeout_ms 5000: passes' '/params.ashx' POST @($form) $x1m -Want 200 -NoBlockEvent
+    $ms19d = $script:last.ms
+    Set-BouncerConfig @{ appsec_timeout_ms = 200 }
     Set-BodySizeAction 'drop'
-    Add-Row '20' 'appsec_us vs appsec_timeout_ms 200' '-' '-' 'OBSERVE' "appsec_us test18=$us18 test19a=$us19 (timeout 200000 us)"
+    Add-Row '20' 'AppSec time for 1 MB form; 19c bytes sent' '-' '-' 'OBSERVE' "19d request ${ms19d} ms at timeout 5000; 19c appsec_bytes=$bytes19c"
 
     # ---- 21: x86 pool, 16 MiB bodies, 10 at once ----
     Set-BouncerConfig @{ max_body_bytes = 16777216 }
@@ -323,20 +342,24 @@ try {
     }
 
     # ---- 23: CrowdSec down mid-test: passthrough, then ban, then recovery ----
-    Invoke-Recycle 'DefaultAppPool'
     Stop-Service crowdsec
-    Test-Req '23a' 'CrowdSec stopped, passthrough' $XssQuery -Want 200 -EventId 1002
+    Test-Req '23a' 'CrowdSec stopped, GET passthrough' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
     Set-BouncerConfig @{ appsec_failure_action = 'ban' }
     Test-Req '23b' 'CrowdSec stopped, ban' '/x.aspx' -Want '403|503' -EventId 1002
     Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
     Start-Service crowdsec; Wait-AppsecReady
     Test-Req '23c' 'CrowdSec back: XSS blocked again' $XssQuery -Want 403 -EventId 1000
+    Set-BouncerConfig @{ appsec_timeout_ms = 10 }
+    Test-Req '23d' 'appsec_timeout_ms 10: GET likely fails closed' '/x.aspx' -Want 403 -EventId 1002 -EventText $failClosedTimeout -Fresh -Observe
+    Set-BouncerConfig @{ appsec_timeout_ms = 200 }
 
-    # ---- 24: log_only true repeats 1, 12, 18 ----
+    # ---- 24: log_only true repeats 1, 12, 18, 19a, 19c ----
     Set-BouncerConfig @{ log_only = 'true'; max_body_bytes = 4194304 }
     Test-Req '24a' 'log_only: test 1a' '/core/home/json' POST @('Content-Type: application/json') $jsonHit -Want 200 -EventId 1001
     Test-Req '24b' 'log_only: test 12a' "/params.ashx?$hpp" -Want 200 -EventId 1001
-    Test-Req '24c' 'log_only: test 18' '/params.ashx' POST @($form) $big35 -Want 200 -EventId 1001 -EventText 'form copy for AppSec over its body limit'
+    Test-Req '24c' 'log_only: test 18' '/params.ashx' POST @($form) $big35 -Want 200 -EventId 1001 -EventText $copyCap
+    Test-Req '24d' 'log_only: test 19a' '/params.ashx' POST @($form) $big33 -Want 200 -EventId 1001 -EventText $copyCap
+    Test-Req '24e' 'log_only: test 19c (timeout passes)' '/params.ashx' POST @($form) $big27 -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
     Set-BouncerConfig @{ log_only = 'false'; max_body_bytes = 65536 }
 
     # ---- 25: which build is installed ----

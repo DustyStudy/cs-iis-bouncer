@@ -95,7 +95,7 @@ Run the live-test plan (about 10-15 minutes) and read the table:
 
 ```powershell
 $iid = terraform output -raw instance_id
-'{"commands":["& C:\\cs-proof\\run-tests.ps1"],"executionTimeout":["3600"]}' | Set-Content -Encoding ascii run-tests.json
+./ssm-files.ps1   # writes setup-check.json, reinstall.json (new build onto a running box) and run-tests.json
 $cid = aws ssm send-command --instance-ids $iid --document-name AWS-RunPowerShellScript --parameters file://run-tests.json --timeout-seconds 600 --query Command.CommandId --output text
 aws ssm get-command-invocation --instance-id $iid --command-id $cid --query '[Status,StandardOutputContent]' --output text
 ```
