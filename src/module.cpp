@@ -471,7 +471,7 @@ public:
             return RQ_NOTIFICATION_CONTINUE;  // no readable config or no api_key: no policy (logged at start)
         }
         bool bodyHeld = false;  // body bytes read but not yet put back
-        size_t sentBytes = 0;   // body bytes read so far, then what AppSec is sent
+        size_t sentBytes = 0;   // what AppSec is (or would be) sent so far; SIZE_MAX after a timeout
         try {
             return Check(ctx, &bodyHeld, &sentBytes);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
@@ -485,6 +485,12 @@ private:
     static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, bool* bodyHeld, size_t* sentBytes) {
         IHttpRequest* req = ctx->GetRequest();
         const HTTP_REQUEST* raw = req->GetRawHttpRequest();
+        // For the catch-all (FailureBlocks), counted before anything can throw: URL and header bytes.
+        size_t rawBytes = raw->RawUrlLength;
+        for (int i = 0; i < HttpHeaderRequestMaximum; ++i) rawBytes += raw->Headers.KnownHeaders[i].RawValueLength;
+        for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i)
+            rawBytes += raw->Headers.pUnknownHeaders[i].NameLength + raw->Headers.pUnknownHeaders[i].RawValueLength;
+        *sentBytes = rawBytes;
 
         csb::RequestInfo ri;
         ri.ip = FormatIp(req->GetRemoteAddress());
@@ -580,7 +586,7 @@ private:
                     break;
                 }
                 bodyLen += got;
-                *sentBytes = bodyLen;  // for the catch-all: a large request fails closed (FailureBlocks)
+                *sentBytes = rawBytes + bodyLen;
                 *bodyHeld = true;  // only once bytes were really consumed
             }
             // Put the bytes back before anything that can throw, so a request that continues keeps its body.
@@ -671,11 +677,12 @@ private:
         if (!localReject) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, !form.empty());
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
         size_t appsecBytes = appsecHeaders.size() + (std::max)(inspectLen, bodyLen);
-        *sentBytes = appsecBytes;
+        *sentBytes = (std::max)(*sentBytes, appsecBytes);
         bool timedOut = false;  // AppSec was reachable but too slow: something in this request may have made it so
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (!localReject && now >= Load64(&g_skipUntil)) {
             status = CallAndTrack(appsecHeaders, inspect, inspectLen, &localReject, &timedOut);
+            if (timedOut) *sentBytes = SIZE_MAX;  // a timeout fails closed, also if a later step throws
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
@@ -690,10 +697,11 @@ private:
                 cookedUri = rc.uri;
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
-                *sentBytes = appsecBytes;
+                *sentBytes = (std::max)(*sentBytes, appsecBytes);
                 unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, &localReject, &timedOut);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
+            if (timedOut) *sentBytes = SIZE_MAX;
         }
         localReject |= badHeader;
         QueryPerformanceCounter(&t1);
