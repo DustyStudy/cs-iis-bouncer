@@ -30,7 +30,8 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
-// The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX.
+// The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX. A Content-Type that
+// ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
 
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits

@@ -208,6 +208,30 @@ int main() {
     CHECK(HasLine(b, "X-Any: q%85q\r\n"));
     for (char ch : b) CHECK(static_cast<unsigned char>(ch) < 0x80);
 
+    // A Content-Type ASP.NET reads as JSON or XML goes to AppSec in the one spelling CrowdSec's base-config
+    // parses (case-sensitive ^application/json, ^application/xml); otherwise json.*/XML fields stay empty.
+    auto ctSent = [&r](const std::string& ct) { return BuildAppsecHeaders(r, {{"Content-Type", ct}}, "KEY"); };
+    CHECK(HasLine(ctSent("Application/JSON; charset=utf-8"), "Content-Type: application/json; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("text/json"), "Content-Type: application/json\r\n"));
+    CHECK(HasLine(ctSent("TEXT/JSON;charset=utf-8"), "Content-Type: application/json;charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("application/vnd.api+json"), "Content-Type: application/json\r\n"));
+    CHECK(HasLine(ctSent("application/+json"), "Content-Type: application/json\r\n"));     // .NET: suffix "json"
+    CHECK(HasLine(ctSent("text/x+JSON"), "Content-Type: application/json\r\n"));          // minimal APIs: any +json
+    CHECK(HasLine(ctSent("application / json ; x=1"), "Content-Type: application/json; x=1\r\n"));  // .NET skips the spaces
+    CHECK(HasLine(ctSent("Application/XML"), "Content-Type: application/xml\r\n"));
+    CHECK(HasLine(ctSent("Text/Xml; charset=utf-8"), "Content-Type: application/xml; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("application/soap+xml; action=\"a\""), "Content-Type: application/xml; action=\"a\"\r\n"));
+    // Left as sent: already parsed, not JSON/XML, or not a media type ASP.NET parses.
+    CHECK(HasLine(ctSent("application/json"), "Content-Type: application/json\r\n"));
+    CHECK(HasLine(ctSent("text/xml"), "Content-Type: text/xml\r\n"));
+    CHECK(HasLine(ctSent("text/plain; charset=utf-8"), "Content-Type: text/plain; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("Multipart/Form-Data; boundary=b"), "Content-Type: Multipart/Form-Data; boundary=b\r\n"));
+    CHECK(HasLine(ctSent("application/jsonx"), "Content-Type: application/jsonx\r\n"));
+    CHECK(HasLine(ctSent("application/js on"), "Content-Type: application/js on\r\n"));
+    CHECK(HasLine(ctSent("%{(#a)}+json"), "Content-Type: %{(#a)}+json\r\n"));
+    CHECK(HasLine(ctSent("json"), "Content-Type: json\r\n"));
+    CHECK(HasLine(BuildAppsecHeaders(r, {{"X-Type", "Text/Json"}}, "KEY"), "X-Type: Text/Json\r\n"));
+
     // Verdicts.
     CHECK(MapStatus(200) == Verdict::Allow);
     CHECK(MapStatus(403) == Verdict::Block);

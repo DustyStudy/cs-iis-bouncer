@@ -1,6 +1,7 @@
 #include "logic.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 namespace csb {
@@ -86,6 +87,29 @@ bool IsToken(const std::string& s) {
         if (!alnum && std::string("!#$%&'*+-.^_`|~").find(c) == std::string::npos) return false;
     }
     return true;
+}
+
+// CrowdSec's base-config turns on AppSec's JSON and XML body parsers with case-sensitive "^application/json",
+// "^application/xml" and "^text/xml"; any other media type leaves json.* and XML fields empty. ASP.NET reads
+// JSON from application/json, text/json and */*+json and XML from application/xml, text/xml and */*+xml, in
+// any case and with whitespace around '/'. Such a media type goes to AppSec as application/json or
+// application/xml (parameters kept), so AppSec parses the body as the application does.
+std::string AppsecContentType(const std::string& ct) {
+    for (const char* parsed : {"application/json", "application/xml", "text/xml"})
+        if (ct.compare(0, std::strlen(parsed), parsed) == 0) return ct;  // base-config matches it already
+    size_t slash = ct.find('/');
+    if (slash == std::string::npos) return ct;
+    size_t end = ct.find(';', slash);
+    if (end == std::string::npos) end = ct.size();
+    std::string type = Lower(Trim(ct.substr(0, slash)));
+    std::string sub = Lower(Trim(ct.substr(slash + 1, end - slash - 1)));
+    if (!IsToken(type) || !IsToken(sub)) return ct;  // ASP.NET's parser rejects it too
+    auto suffix = [&sub](const std::string& s) { return sub.size() >= s.size() && sub.compare(sub.size() - s.size(), s.size(), s) == 0; };
+    bool plain = type == "application" || type == "text";
+    const char* canon = (plain && sub == "json") || suffix("+json") ? "application/json"
+                        : (plain && sub == "xml") || suffix("+xml") ? "application/xml"
+                                                                     : nullptr;
+    return canon ? canon + ct.substr(end) : ct;
 }
 
 }  // namespace
@@ -213,7 +237,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         if (skipped) continue;
         // Never drop a header for its value: IIS and ASP.NET still use it (ASP.NET prefix-matches
         // Content-Type), so AppSec must see it too, minus the control bytes AppSec would reject.
-        b += h.first + ": " + HeaderValue(h.second) + "\r\n";
+        b += h.first + ": " + HeaderValue(name == "content-type" ? AppsecContentType(h.second) : h.second) + "\r\n";
     }
     return b;
 }
