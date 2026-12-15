@@ -44,6 +44,12 @@ std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
 // True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
 bool IsFormUrlencoded(const std::string& contentType);
 
+// For a query string or form body: "&name=v1,v2" for each name given more than once (names compared
+// decoded, ignoring ASCII case; pairs without '=' skipped), else "". ASP.NET's Request.Form["name"] and
+// Request.QueryString["name"] (ASP.NET Core's too) join repeated values with ',', so "id=1/*&id=*/union"
+// is "1/*,*/union" to the application while AppSec sees each value alone.
+std::string RepeatedArgs(std::string_view args);
+
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
 // classic MVC (prefix "application/json") and XML to ASP.NET Core (application/json+xml). AppSec can parse

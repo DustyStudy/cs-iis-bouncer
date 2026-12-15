@@ -1,6 +1,8 @@
 #include "logic.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <sstream>
 
 namespace csb {
@@ -100,6 +102,9 @@ bool IsToken(const std::string& s) {
 // application/json or application/xml (the rest kept), so AppSec parses the body as the application does.
 // Classic ASP.NET MVC's JsonValueProviderFactory reads JSON from any Content-Type starting with
 // "application/json" in any case ("Application/JSONx"): that prefix goes to AppSec in lower case.
+// WCF webHttp reads text/html as XML (TextMessageEncoder, MessageVersion.None). ASP.NET Core and Web API 2
+// read "application / x-www-form-urlencoded" as a form (MediaTypeHeaderValue skips the spaces), where
+// AppSec would see a raw body: it goes out as application/x-www-form-urlencoded.
 std::string AppsecContentType(const std::string& ct) {
     auto skip = [&ct](size_t i, bool token) {
         while (i < ct.size() && (token ? IsTokenChar(ct[i]) : ct[i] == ' ' || ct[i] == '\t')) ++i;
@@ -113,8 +118,10 @@ std::string AppsecContentType(const std::string& ct) {
     auto suffix = [&sub](const std::string& s) { return sub.size() >= s.size() && sub.compare(sub.size() - s.size(), s.size(), s) == 0; };
     bool plain = type == "application" || type == "text";
     const char* canon = (plain && sub == "json") || suffix("+json") ? "application/json"
-                        : (plain && sub == "xml") || suffix("+xml") ? "application/xml"
-                                                                     : nullptr;
+                        : (plain && sub == "xml") || suffix("+xml") || (type == "text" && sub == "html")
+                            ? "application/xml"
+                        : type == "application" && sub == "x-www-form-urlencoded" ? "application/x-www-form-urlencoded"
+                                                                                  : nullptr;
     if (canon) return canon + ct.substr(se);
     if (StartsWithI(ct.substr(tb), "application/json")) return "application/json" + ct.substr(tb + 16);
     return ct;
@@ -224,7 +231,10 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     size_t slashes = uri.find_first_not_of('/');
     if (slashes == std::string::npos) slashes = uri.size();
     if (slashes > 1) uri.erase(0, slashes - 1);
-    add("X-Crowdsec-Appsec-Uri", EscapeStrayPercent(uri));
+    uri = EscapeStrayPercent(uri);
+    size_t q = uri.find('?');
+    if (q != std::string::npos) uri += RepeatedArgs(std::string_view(uri).substr(q + 1));
+    add("X-Crowdsec-Appsec-Uri", uri);
     add("X-Crowdsec-Appsec-Host", r.host);
     add("X-Crowdsec-Appsec-Verb", r.verb);
     add("X-Crowdsec-Appsec-Api-Key", apiKey);
@@ -375,13 +385,58 @@ Verdict MapStatus(unsigned status) {
 }
 
 bool IsFormUrlencoded(const std::string& contentType) {
-    return StartsWithI(Trim(contentType), "application/x-www-form-urlencoded");  // ASP.NET prefix-matches too
+    // What AppSec parses as a form: System.Web prefix-matches, and AppsecContentType adds the spaced spellings.
+    return StartsWithI(Trim(AppsecContentType(contentType)), "application/x-www-form-urlencoded");
 }
 
 bool AmbiguousBodyType(const std::string& contentType) {
     std::string sent = AppsecContentType(contentType);
-    if (IsFormUrlencoded(contentType)) return sent != contentType;
+    if (StartsWithI(Trim(contentType), "application/x-www-form-urlencoded"))  // a form to System.Web
+        return !StartsWithI(sent, "application/x-www-form-urlencoded");
     return StartsWithI(Trim(contentType), "application/json") && sent.compare(0, 15, "application/xml") == 0;
+}
+
+std::string RepeatedArgs(std::string_view args) {
+    struct Arg {
+        std::string_view name;
+        std::vector<std::string_view> values;
+    };
+    // shortcut: names match ignoring ASCII case only (.NET ignores Unicode case too); widen if a rule needs it.
+    std::map<std::string, Arg> byName;
+    for (size_t b = 0; b <= args.size();) {
+        size_t e = std::min(args.find('&', b), args.size());
+        std::string_view pair = args.substr(b, e - b);
+        b = e + 1;
+        size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) continue;  // System.Web: a null name, Coraza: a name; left as is
+        std::string key;
+        for (size_t i = 0; i < eq; ++i) {  // decoded as both sides decode names: '+' and %XX
+            char c = pair[i];
+            if (c == '%' && i + 2 < eq && HexVal(pair[i + 1]) >= 0 && HexVal(pair[i + 2]) >= 0) {
+                c = static_cast<char>(HexVal(pair[i + 1]) * 16 + HexVal(pair[i + 2]));
+                i += 2;
+            } else if (c == '+') {
+                c = ' ';
+            }
+            key += c;
+        }
+        Arg& a = byName[Lower(key)];
+        if (a.values.empty()) a.name = pair.substr(0, eq);
+        a.values.push_back(pair.substr(eq + 1));
+    }
+    std::string out;
+    for (const auto& kv : byName) {
+        const Arg& a = kv.second;
+        if (a.values.size() < 2) continue;
+        out += '&';
+        out += a.name;
+        out += '=';
+        for (size_t i = 0; i < a.values.size(); ++i) {
+            if (i) out += ',';
+            out += a.values[i];
+        }
+    }
+    return out;
 }
 
 namespace {
@@ -397,12 +452,14 @@ bool UnsafeBodyCharset(const std::string& contentType) {
     // byte outside printable ASCII plus tab is not parsed here, it is unsafe.
     for (unsigned char u : contentType)
         if (u >= 0x7F || (u < 0x20 && u != '\t')) return true;
-    // Looser than ASP.NET's own lookup (any "charset" then '='), so it never finds fewer than ASP.NET.
+    // Looser than ASP.NET's own lookups (any "charset", then the next '=' before a ';'), so it never finds
+    // fewer: ASMX takes a ';' parameter that starts with "charset" and the value after its first '='
+    // ("text/xml; charset_=ibm037" decodes the SOAP body as EBCDIC).
     std::string l = Lower(contentType);
     int found = 0;
     bool unsafe = false;
     for (size_t at = l.find("charset"); at != std::string::npos; at = l.find("charset", at + 1)) {
-        size_t i = l.find_first_not_of(" \t", at + 7);
+        size_t i = l.find_first_of("=;", at + 7);
         if (i == std::string::npos || l[i] != '=') continue;
         if (++found > 1) return true;  // decided; copying the rest again for each repeat is quadratic
         i = l.find_first_not_of(" \t", i + 1);
