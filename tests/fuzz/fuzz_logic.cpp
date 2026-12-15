@@ -5,6 +5,7 @@
 // even though module.cpp would turn it into the failure action.
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <new>
 #include <string>
 #include <string_view>
@@ -97,7 +98,9 @@ void Run(uint8_t sel, std::string_view d) {
         auto [query, rest] = Split(d, std::string_view("\0", 1));
         auto [form, headers] = Split(rest, std::string_view("\0", 1));
         std::string out;
-        FormCopy(form, query, ParseHeaders(headers), d.size() * 4, &out);
+        // The module's limit for a max_body_bytes of the form's size: an ordinary form fits, a crafted one may not.
+        size_t limit = FormCopyLimit(static_cast<unsigned>(form.size()));
+        if (FormCopy(form, query, ParseHeaders(headers), limit, &out) && out.size() > limit) abort();
         break;
     }
     }

@@ -504,6 +504,15 @@ bool FormCopy(std::string_view body, std::string_view query, const Headers& head
     return true;
 }
 
+size_t FormCopyLimit(unsigned maxBodyBytes) {
+    const size_t appsecLimit = 10 * 1024 * 1024, m = maxBodyBytes;
+    return (std::max)(m, (std::min)(2 * m, appsecLimit));
+}
+
+bool FailureBlocks(const Config& c, size_t appsecBytes, bool timedOut) {
+    return !c.log_only && (c.failure_blocks || timedOut || appsecBytes > kFailClosedBytes);
+}
+
 namespace {
 bool SafeCharset(const std::string& lower) {
     // Aliases .NET's Encoding.GetEncoding also accepts; every name here is an ASCII superset.
