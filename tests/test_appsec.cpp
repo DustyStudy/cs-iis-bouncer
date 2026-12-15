@@ -36,7 +36,7 @@ enum class Mode {
     Fast,          // reads the request, answers 200 at once
     SlowRead,      // reads the body 1 KB per 50 ms (a full socket buffer stalls the sender), then 200
     SlowResponse,  // reads the request, answers after 10 s
-    DripResponse,  // reads the request, sends a 403 status line and headers, then 1 body byte per 100 ms
+    DripResponse,  // reads the request, sends a 200 status line and headers, then 1 body byte per 100 ms
 };
 
 struct Server {
@@ -94,7 +94,7 @@ static void Serve(Server* sv, SOCKET s) {
     }
     const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
     if (sv->mode == Mode::DripResponse) {
-        const char head[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n";
+        const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         send(s, head, sizeof(head) - 1, 0);
         for (int i = 0; i < 100 && Pause(sv, s, 100); ++i) send(s, "x", 1, 0);
     } else if (sv->mode != Mode::SlowResponse || Pause(sv, s, 10000)) {
@@ -221,6 +221,26 @@ int main() {
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, t) && NotEarly(r, t));
         r = Call("1 MB body, slow response", L"127.0.0.1", sv.port, 1 << 20, 5000);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, 5000) && NotEarly(r, 5000));
+        // Two calls on one deadline (the module's raw and cooked-path calls): both together end by it.
+        {
+            HINTERNET session = WinHttpOpen(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                                            WINHTTP_NO_PROXY_BYPASS, CSB_SESSION_FLAGS);
+            HINTERNET connect = WinHttpConnect(session, L"127.0.0.1", static_cast<INTERNET_PORT>(sv.port), 0);
+            LARGE_INTEGER f, t0, t1;
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&t0);
+            ULONGLONG deadline = GetTickCount64() + t;
+            DWORD e1 = 0, e2 = 0;
+            unsigned s1 = csb::CallAppsec(connect, L"/", false, L"", nullptr, 0, deadline, &e1);
+            unsigned s2 = csb::CallAppsec(connect, L"/", false, L"", nullptr, 0, deadline, &e2);
+            QueryPerformanceCounter(&t1);
+            Result r2;
+            r2.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+            std::printf("%-34s timeout=%5lu ms  errs=%lu,%lu  took=%8.1f ms\n", "two calls, one deadline", t, e1, e2, r2.ms);
+            CHECK(s1 == 0 && s2 == 0 && e1 == ERROR_WINHTTP_TIMEOUT && e2 == ERROR_WINHTTP_TIMEOUT && InBounds(r2, t));
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+        }
         // Many at once: each still ends by its own deadline (the waits do not queue behind each other).
         const int kParallel = 16;
         std::vector<Result> rs(kParallel);
@@ -234,9 +254,9 @@ int main() {
     {
         Server sv;
         Start(&sv, Mode::DripResponse);
-        // The status is known once the headers are in; draining the rest stops at the deadline.
-        Result r = Call("403 then a dripped body", L"127.0.0.1", sv.port, 0, t);
-        CHECK(r.status == 403 && InBounds(r, t));
+        // A 200 counts only if the whole answer came by the deadline: a stalled body is a timeout, not an allow.
+        Result r = Call("200 then a dripped body", L"127.0.0.1", sv.port, 0, t);
+        CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && InBounds(r, t) && NotEarly(r, t));
         Stop(&sv);
     }
     {
