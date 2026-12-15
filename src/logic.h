@@ -32,7 +32,9 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
 // The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
-std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
+// formCopy: the body goes to AppSec as a form copy that carries the Request.Params pairs (see ParamsArgs).
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey,
+                               bool formCopy = false);
 
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
 // (that failure would let the request through uninspected) and hides anything after '#':
@@ -49,6 +51,12 @@ bool IsFormUrlencoded(const std::string& contentType);
 // Request.QueryString["name"] (ASP.NET Core's too) join repeated values with ',', so "id=1/*&id=*/union"
 // is "1/*,*/union" to the application while AppSec sees each value alone.
 std::string RepeatedArgs(std::string_view args);
+
+// "&name=v1,v2,v3" for each name given in more than one of query, form and the Cookie headers, the
+// values in that order, else "". System.Web's Request.Params["name"] joins them so: "?id=1/*", a form
+// "id=*/union/*" and a cookie "id=*/select/*" read "1/*,*/union/*,*/select/*". Cookies go out %XX-encoded.
+// shortcut: multipart form fields and server variables (also in Request.Params) are not joined.
+std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers);
 
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to

@@ -217,7 +217,7 @@ std::string ToOriginForm(const std::string& raw) {
     return raw;
 }
 
-std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey) {
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey, bool formCopy) {
     std::string b;
     auto add = [&b](const char* name, const std::string& value) {
         b += name;
@@ -233,7 +233,11 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     if (slashes > 1) uri.erase(0, slashes - 1);
     uri = EscapeStrayPercent(uri);
     size_t q = uri.find('?');
-    if (q != std::string::npos) uri += RepeatedArgs(std::string_view(uri).substr(q + 1));
+    if (q != std::string::npos) {
+        std::string_view query = std::string_view(uri).substr(q + 1);
+        // Both built before uri changes. With a form copy, the full Params join (form values included) is there.
+        uri += RepeatedArgs(query) + (formCopy ? std::string() : ParamsArgs(query, {}, original));
+    }
     add("X-Crowdsec-Appsec-Uri", uri);
     add("X-Crowdsec-Appsec-Host", r.host);
     add("X-Crowdsec-Appsec-Verb", r.verb);
@@ -396,38 +400,46 @@ bool AmbiguousBodyType(const std::string& contentType) {
     return StartsWithI(Trim(contentType), "application/json") && sent.compare(0, 15, "application/xml") == 0;
 }
 
-std::string RepeatedArgs(std::string_view args) {
+namespace {
+// "&name=v1,v2" for each name given more than once in all parts (spanning: in more than one part).
+std::string JoinRepeated(std::initializer_list<std::string_view> parts, bool spanning) {
     struct Arg {
         std::string_view name;
         std::vector<std::string_view> values;
+        unsigned parts = 0;  // a bit per part the name is in
     };
     // shortcut: names match ignoring ASCII case only (.NET ignores Unicode case too); widen if a rule needs it.
     std::map<std::string, Arg> byName;
-    for (size_t b = 0; b <= args.size();) {
-        size_t e = std::min(args.find('&', b), args.size());
-        std::string_view pair = args.substr(b, e - b);
-        b = e + 1;
-        size_t eq = pair.find('=');
-        if (eq == std::string_view::npos) continue;  // System.Web: a null name, Coraza: a name; left as is
-        std::string key;
-        for (size_t i = 0; i < eq; ++i) {  // decoded as both sides decode names: '+' and %XX
-            char c = pair[i];
-            if (c == '%' && i + 2 < eq && HexVal(pair[i + 1]) >= 0 && HexVal(pair[i + 2]) >= 0) {
-                c = static_cast<char>(HexVal(pair[i + 1]) * 16 + HexVal(pair[i + 2]));
-                i += 2;
-            } else if (c == '+') {
-                c = ' ';
+    unsigned bit = 1;
+    for (std::string_view args : parts) {
+        for (size_t b = 0; b <= args.size();) {
+            size_t e = std::min(args.find('&', b), args.size());
+            std::string_view pair = args.substr(b, e - b);
+            b = e + 1;
+            size_t eq = pair.find('=');
+            if (eq == std::string_view::npos) continue;  // System.Web: a null name, Coraza: a name; left as is
+            std::string key;
+            for (size_t i = 0; i < eq; ++i) {  // decoded as both sides decode names: '+' and %XX
+                char c = pair[i];
+                if (c == '%' && i + 2 < eq && HexVal(pair[i + 1]) >= 0 && HexVal(pair[i + 2]) >= 0) {
+                    c = static_cast<char>(HexVal(pair[i + 1]) * 16 + HexVal(pair[i + 2]));
+                    i += 2;
+                } else if (c == '+') {
+                    c = ' ';
+                }
+                key += c;
             }
-            key += c;
+            Arg& a = byName[Lower(key)];
+            if (a.values.empty()) a.name = pair.substr(0, eq);
+            a.values.push_back(pair.substr(eq + 1));
+            a.parts |= bit;
         }
-        Arg& a = byName[Lower(key)];
-        if (a.values.empty()) a.name = pair.substr(0, eq);
-        a.values.push_back(pair.substr(eq + 1));
+        bit <<= 1;
     }
     std::string out;
     for (const auto& kv : byName) {
         const Arg& a = kv.second;
-        if (a.values.size() < 2) continue;
+        if (a.values.size() < 2 || (spanning && (a.parts & (a.parts - 1)) == 0)) continue;
         out += '&';
         out += a.name;
         out += '=';
@@ -437,6 +449,47 @@ std::string RepeatedArgs(std::string_view args) {
         }
     }
     return out;
+}
+}  // namespace
+
+std::string RepeatedArgs(std::string_view args) { return JoinRepeated({args}, false); }
+
+std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers) {
+    // System.Web's cookies: split on ';', trimmed, the name before the first '=', neither part URL-decoded.
+    // They go to AppSec %XX-encoded, so it decodes them back to the bytes the application reads.
+    static const char hex[] = "0123456789ABCDEF";
+    auto encode = [](std::string* out, std::string_view s) {
+        for (unsigned char c : s) {
+            if ((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '-' || c == '.' ||
+                c == '_' || c == '~') {
+                *out += static_cast<char>(c);
+                continue;
+            }
+            *out += '%';
+            *out += hex[c >> 4];
+            *out += hex[c & 0x0F];
+        }
+    };
+    std::string jar;
+    for (const auto& h : headers) {
+        if (Lower(h.first) != "cookie") continue;
+        for (size_t b = 0; b <= h.second.size();) {
+            size_t e = std::min(h.second.find(';', b), h.second.size());
+            std::string_view one = std::string_view(h.second).substr(b, e - b);
+            b = e + 1;
+            // .NET's Trim takes more than Trim does here (\v, \f, U+0085, U+00A0...): any control or non-ASCII byte.
+            auto ws = [](unsigned char c) { return c <= 0x20 || c >= 0x7F; };
+            while (!one.empty() && ws(one.front())) one.remove_prefix(1);
+            while (!one.empty() && ws(one.back())) one.remove_suffix(1);
+            size_t eq = one.find('=');
+            if (eq == std::string_view::npos) continue;
+            jar += '&';
+            encode(&jar, one.substr(0, eq));
+            jar += '=';
+            encode(&jar, one.substr(eq + 1));
+        }
+    }
+    return JoinRepeated({query, form, jar}, true);
 }
 
 namespace {

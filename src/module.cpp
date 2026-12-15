@@ -637,21 +637,23 @@ private:
         bool badHeader = csb::SpoofedAppsecHeader(headers);
         bool localReject = badCharset || badMultipart || badEncoding || badType;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
-        // with those translated and repeated names' values joined as Request.Form joins them (the
-        // application keeps the original bytes).
+        // with those translated and repeated names' values joined as Request.Form and Request.Params join
+        // them (the application keeps the original bytes).
         const void* inspect = body;
         DWORD inspectLen = bodyLen;
         std::string form;
         if (bodyLen && csb::IsFormUrlencoded(ct)) {
             form = csb::EscapeStrayPercent(std::string_view(static_cast<const char*>(body), bodyLen), false);
-            form += csb::RepeatedArgs(form);
+            size_t q = ri.uri.find('?');
+            std::string query = q == std::string::npos ? std::string() : csb::EscapeStrayPercent(ri.uri.substr(q + 1));
+            form += csb::RepeatedArgs(form) + csb::ParamsArgs(query, form, headers);
             inspect = form.data();
             inspectLen = static_cast<DWORD>(form.size());
         }
         std::string cookedUri;
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (!localReject && now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
+            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, !form.empty()), inspect, inspectLen, &localReject);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
@@ -665,7 +667,7 @@ private:
                 rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
                 unsigned cookedStatus =
-                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
+                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty()), inspect, inspectLen, &localReject);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }
