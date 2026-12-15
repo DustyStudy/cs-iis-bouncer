@@ -265,6 +265,18 @@ int main() {
     CHECK(!AmbiguousBodyType("application/json"));
     CHECK(!AmbiguousBodyType("text/json"));
     CHECK(!AmbiguousBodyType("application/x-www-form-urlencoded, application/json"));  // MVC: a form too
+    // Round 3: ASP.NET Core and Web API 2 read a spaced form type as a form (AppSec: raw body); WCF webHttp
+    // reads text/html as XML.
+    CHECK(HasLine(ctSent("application /x-www-form-urlencoded"), "Content-Type: application/x-www-form-urlencoded\r\n"));
+    CHECK(HasLine(ctSent("Application/ X-WWW-Form-Urlencoded; charset=utf-8"),
+                  "Content-Type: application/x-www-form-urlencoded; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("application\t/x-www-form-urlencoded"), "Content-Type: application/x-www-form-urlencoded\r\n"));
+    CHECK(HasLine(ctSent("Text/HTML; charset=utf-8"), "Content-Type: application/xml; charset=utf-8\r\n"));
+    CHECK(HasLine(ctSent("application/x-www-form-urlencodedx"), "Content-Type: application/x-www-form-urlencodedx\r\n"));
+    CHECK(!AmbiguousBodyType("Application/X-WWW-Form-Urlencoded; charset=utf-8"));
+    CHECK(!AmbiguousBodyType("application /x-www-form-urlencoded"));
+    CHECK(!AmbiguousBodyType("application/x-www-form-urlencodedx"));
+    CHECK(!AmbiguousBodyType("text/html"));
     CHECK(UnsafeMultipart("multipart/form-data+json; boundary=b", "--b--", false));  // already refused
 
     // Verdicts.
@@ -324,6 +336,25 @@ int main() {
     CHECK(IsFormUrlencoded("application/x-www-form-urlencodedXYZ"));  // ASP.NET prefix-matches
     CHECK(!IsFormUrlencoded("multipart/form-data; boundary=x"));
     CHECK(!IsFormUrlencoded(""));
+    CHECK(IsFormUrlencoded("application / x-www-form-urlencoded"));
+    CHECK(IsFormUrlencoded("Application\t/X-WWW-Form-Urlencoded; charset=utf-8"));
+    CHECK(!IsFormUrlencoded("application/x-www-form-urlencoded+json"));
+    CHECK(!IsFormUrlencoded("text/x-www-form-urlencoded"));
+
+    // Repeated names: ASP.NET joins their values with ','; AppSec gets the joined value too.
+    CHECK(RepeatedArgs("id=1(&ID=)union(&i%64=)select&x=1") == "&id=1(,)union(,)select");
+    CHECK(RepeatedArgs("a=1&b=2&c") == "");
+    CHECK(RepeatedArgs("c&c&=1&=2") == "&=1,2");
+    CHECK(RepeatedArgs("a+b=1&a%20b=2&a=%41") == "&a+b=1,2");
+    CHECK(RepeatedArgs("") == "" && RepeatedArgs("&&&") == "" && RepeatedArgs("%=1&%=2") == "&%=1,2");
+    CHECK(RepeatedArgs("k=1&k=") == "&k=1," && RepeatedArgs("k%4=1&k%4=2&k%=3") == "&k%4=1,2");
+    {
+        RequestInfo rq = r;
+        rq.uri = "/s?q=a&q=b&%u0071=c";
+        CHECK(Has(BuildAppsecHeaders(rq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?q=a&q=b&%71=c&q=a,b,c\r\n"));
+        rq.uri = "/s?q=a&r=b";
+        CHECK(Has(BuildAppsecHeaders(rq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?q=a&r=b\r\n"));
+    }
 
     // Body charsets ASP.NET would decode but AppSec cannot read.
     CHECK(!UnsafeBodyCharset(""));
@@ -341,6 +372,13 @@ int main() {
     CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\x85=ibm037"));
     CHECK(UnsafeBodyCharset("application/x-www-form-urlencoded; charset\v=ibm037"));
     CHECK(!UnsafeBodyCharset("text/plain;\tcharset=utf-8"));
+    // ASMX: a parameter starting with "charset", value after its first '='.
+    CHECK(UnsafeBodyCharset("text/xml; charset_=ibm037"));
+    CHECK(UnsafeBodyCharset("text/xml; charsetx=utf-16"));
+    CHECK(UnsafeBodyCharset("application/soap+xml; charset x=ibm037"));
+    CHECK(UnsafeBodyCharset("text/xml; charset-a = \"ibm037\""));
+    CHECK(!UnsafeBodyCharset("text/xml; charset_=utf-8"));
+    CHECK(!UnsafeBodyCharset("text/xml; charset; a=b"));
     {  // repeated charset= without a delimiter: still unsafe, and linear (no copy of the rest per repeat)
         std::string ct = "a/b; ";
         for (int i = 0; i < 20000; ++i) ct += "charset=";

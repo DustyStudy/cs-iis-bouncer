@@ -18,7 +18,8 @@ namespace {
 enum Target {
     kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
-    kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kTargets
+    kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
+    kRepeatedArgs, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -84,6 +85,8 @@ void Run(uint8_t sel, std::string_view d) {
         NeedsCookedCheck(std::string(raw), std::string(cooked));
         break;
     }
+    case kAmbiguousBodyType: AmbiguousBodyType(s); break;
+    case kRepeatedArgs: RepeatedArgs(d); break;
     }
 }
 

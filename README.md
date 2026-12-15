@@ -64,6 +64,12 @@ with `%uXXXX` and stray `%` translated the same way (`#` is left alone), because
 `Request.Form` decodes `%uXXXX` too; the application still gets the original bytes. A stray `%`
 becomes `%25`, so that copy can be up to 3x the inspected body: AppSec's own request body limit
 must allow 3x `max_body_bytes`, or such a body is an AppSec failure (`appsec_failure_action`).
+ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `Request.Form` and
+`Request.Query` too) join the values of a repeated name with `,`, so `id=1/*&id=*/union` is
+`1/*,*/union` to the application while AppSec sees each value alone: for each name given more than
+once in the query string or form body, AppSec also gets one more `name=v1,v2` pair at the end (names
+compared decoded, ignoring ASCII case). AppSec's `REQUEST_URI` and the URI in its alerts then end
+with that pair.
 CrowdSec's `base-config` turns on AppSec's JSON and XML body parsers only for a `Content-Type`
 starting with exactly `application/json`, `application/xml` or `text/xml` (case-sensitive); for
 anything else, rules on `json.*` body fields or XML never match. ASP.NET reads JSON from
@@ -74,7 +80,9 @@ the subtype (`text/json, application/xml` is JSON); classic ASP.NET MVC reads JS
 `Content-Type` starting with `application/json` in any case (`Application/JSONx`). Such a
 `Content-Type` (for example `Application/JSON`, `text/json`, `application/vnd.api+json`,
 `application/soap+xml`) is sent to AppSec as `application/json` or `application/xml`, the rest of
-the value unchanged; the application still gets the original header, but AppSec rules that match
+the value unchanged. So is `text/html` (WCF webHttp reads it as XML) and, as
+`application/x-www-form-urlencoded`, a form type with spaces around `/` (ASP.NET Core and Web API 2
+read `application / x-www-form-urlencoded` as a form, AppSec would see a raw body); the application still gets the original header, but AppSec rules that match
 the original media type (say `vnd.api+json`) no longer see it. A request with a body whose
 `Content-Type` classic ASP.NET and ASP.NET Core read as different types, a form to classic ASP.NET
 (which prefix-matches `application/x-www-form-urlencoded`) and JSON or XML to ASP.NET Core
@@ -83,7 +91,9 @@ the original media type (say `vnd.api+json`) no longer see it. A request with a 
 classic ASP.NET and ASP.NET Core`): AppSec can parse it only one way.
 A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`
 names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (or the aliases
-`utf8`, `ascii`, `latin1`, `cp1252`; any other label, such as `ibm037`, `utf-16`, `utf-7`, `UTF_8`), names `charset` more than once, or holds a byte outside printable
+`utf8`, `ascii`, `latin1`, `cp1252`; any other label, such as `ibm037`, `utf-16`, `utf-7`, `UTF_8`), names `charset` more than once
+(any text starting with `charset` followed by `=` before the next `;` counts: ASMX reads
+`text/xml; charset_=ibm037` as IBM037), or holds a byte outside printable
 ASCII, is treated as a detection without asking AppSec. So is any request, body or not, whose
 `x-up-devcap-post-charset` header names a charset outside that list or is sent twice (ASP.NET
 prefers that header for `UP...` user agents). ASP.NET would decode the body and the query string
@@ -215,6 +225,9 @@ the app pools recycle.
   rules, add AppSec rules that also match the path as clients send it.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed
   after them is not seen (logged as `body=truncated-to-max_body_bytes`).
+- AppSec parses only the first 1000 arguments of a query string, form or JSON body
+  (`SecArgumentsLimit`); ASP.NET reads more. CrowdSec 1.8.3 and later block a request over that
+  limit (`too_many_args`); older versions let the rest through uninspected, so run 1.8.3 or later.
 - The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run
   at once, and at most 8 from one client (an IPv4 address, or an IPv6 /64); past either limit, a
   request with a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is
