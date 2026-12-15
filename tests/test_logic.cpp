@@ -358,6 +358,9 @@ int main() {
         rq.uri = "/s?id=1(&q=a&q=b";
         CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "x=1; ID=)select("}}, "KEY"),
                   "X-Crowdsec-Appsec-Uri: /s?id=1(&q=a&q=b&q=a,b&id=1(,%29select%28\r\n"));
+        // With a form copy the full join (form values included) is in the body, not a partial one here.
+        CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "x=1; ID=)select("}}, "KEY", true),
+                  "X-Crowdsec-Appsec-Uri: /s?id=1(&q=a&q=b&q=a,b\r\n"));
         rq.uri = "/s";
         CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "id=1"}}, "KEY"), "X-Crowdsec-Appsec-Uri: /s\r\n"));
     }

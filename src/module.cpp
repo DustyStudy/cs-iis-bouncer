@@ -653,7 +653,7 @@ private:
         std::string cookedUri;
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (!localReject && now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
+            status = CallAndTrack(csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, !form.empty()), inspect, inspectLen, &localReject);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
@@ -667,7 +667,7 @@ private:
                 rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
                 unsigned cookedStatus =
-                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key), inspect, inspectLen, &localReject);
+                    CallAndTrack(csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty()), inspect, inspectLen, &localReject);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }

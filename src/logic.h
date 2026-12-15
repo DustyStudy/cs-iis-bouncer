@@ -32,7 +32,9 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
 // The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
-std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey);
+// formCopy: the body goes to AppSec as a form copy that carries the Request.Params pairs (see ParamsArgs).
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey,
+                               bool formCopy = false);
 
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
 // (that failure would let the request through uninspected) and hides anything after '#':

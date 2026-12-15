@@ -74,7 +74,8 @@ with that pair. System.Web's `Request.Params["id"]` joins the query string, form
 of a name (`?id=1/*`, form `id=*/union/*`, cookie `id=*/select/*` read `1/*,*/union/*,*/select/*`):
 for each name in more than one of them, AppSec gets that joined pair too, in the form copy, or in
 the URI when there is no form body (cookie names and values `%XX`-encoded). Multipart form fields
-and server variables, which `Request.Params` also holds, are not joined.
+and server variables, which `Request.Params` also holds, are not joined, and a cookie value with
+repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
 CrowdSec's `base-config` turns on AppSec's JSON and XML body parsers only for a `Content-Type`
 starting with exactly `application/json`, `application/xml` or `text/xml` (case-sensitive); for
 anything else, rules on `json.*` body fields or XML never match. ASP.NET reads JSON from

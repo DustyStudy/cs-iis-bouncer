@@ -217,7 +217,7 @@ std::string ToOriginForm(const std::string& raw) {
     return raw;
 }
 
-std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey) {
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey, bool formCopy) {
     std::string b;
     auto add = [&b](const char* name, const std::string& value) {
         b += name;
@@ -235,7 +235,8 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     size_t q = uri.find('?');
     if (q != std::string::npos) {
         std::string_view query = std::string_view(uri).substr(q + 1);
-        uri += RepeatedArgs(query) + ParamsArgs(query, {}, original);  // both built before uri changes
+        // Both built before uri changes. With a form copy, the full Params join (form values included) is there.
+        uri += RepeatedArgs(query) + (formCopy ? std::string() : ParamsArgs(query, {}, original));
     }
     add("X-Crowdsec-Appsec-Uri", uri);
     add("X-Crowdsec-Appsec-Host", r.host);
