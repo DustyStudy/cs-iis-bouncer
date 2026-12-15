@@ -27,7 +27,7 @@ request body.
 |---|---|
 | 200 | request continues |
 | 403, or 431 (AppSec got more than 1 MB of headers, which only a client's own headers cause) | `log_only: true`: logged, request continues. `log_only: false`: client gets 403 |
-| any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the circuit breaker (see Limits) | `appsec_failure_action` (default `passthrough`; `ban` blocks unless `log_only`). A request that sends AppSec more than 16 KiB is blocked either way unless `log_only`: a large body alone can make AppSec time out (see Limits) |
+| any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the circuit breaker (see Limits) | `appsec_failure_action` (default `passthrough`; `ban` blocks unless `log_only`). A timeout, or any failure of a request that sends AppSec more than 16 KiB, blocks either way unless `log_only`: a client can make AppSec time out (see Limits) |
 
 Verdicts go to their own Windows event log, **CrowdSec IIS Bouncer** (Event Viewer: Applications
 and Services Logs; 20 MB, oldest events overwritten), source `crowdsec-iis-bouncer`. A separate log
@@ -69,8 +69,9 @@ drop`, the default), cuts the body (`partial`, which would cut off the joined pa
 skips body inspection (`allow`); and AppSec's time grows with the copy (a 10 MB copy took 3.8 s in
 the live test). So a form copy longer than 2x `max_body_bytes` (at most 10 MiB, or `max_body_bytes`
 when that is larger), or one the module cannot allocate, is never sent: the request is a detection
-(event reason `form copy for AppSec over its limit`). An ordinary form's copy (repeated names joined,
-no stray `%`) stays under 2x. Keep AppSec's `max_body_size` at least 10 MiB, or `max_body_bytes` when
+(event reason `form copy for AppSec over its limit`). An ordinary form's copy (no stray `%`, some repeated
+names joined) stays under 2x; one whose names nearly all repeat, and also appear in a long query or
+cookie, can exceed it and is blocked. Keep AppSec's `max_body_size` at least 10 MiB, or `max_body_bytes` when
 larger, which the default already is.
 ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `Request.Form` and
 `Request.Query` too) join the values of a repeated name with `,`, so `id=1/*&id=*/union` is
@@ -212,8 +213,8 @@ the app pools recycle.
 |---|---|---|
 | `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint |
 | `api_key` | (none, required) | bouncer key from `cscli bouncers add` |
-| `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000). Size it for `max_body_bytes` (see Limits): a request over 16 KiB that times out is blocked |
-| `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails; requests over 16 KiB (to AppSec) always fail closed |
+| `appsec_timeout_ms` | `200` | per-phase WinHTTP timeout (10-60000). Size it for `max_body_bytes` (see Limits): a request that times out is blocked |
+| `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails; timeouts and failures of requests over 16 KiB (to AppSec) always fail closed |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks |
 | `max_body_bytes` | `65536` | how much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this |
 
@@ -357,18 +358,23 @@ the app pools recycle.
   other than 200 and 403) from AppSec is an AppSec failure.
 - AppSec's time grows with the body: with the CRS (Coraza, one desktop core) about 3-5 ms per KB
   of form, JSON or text (a 64 KB form 200-300 ms, 1 MB 3-4 s); the live Server 2022 box was about 3x
-  faster. So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body. An AppSec
-  failure (timeout, error status, unreachable or skipped by the circuit breaker) therefore blocks (403,
-  event 1002 `appsec failure on a request over 16 KiB (fails closed)`) whenever the request sends AppSec
-  more than 16 KiB (its header block plus the body or form copy; `appsec_bytes` in the event), even with
-  `passthrough`. Smaller requests take AppSec a few tens of ms with the CRS, and keep `passthrough`.
-  The cost is availability: while AppSec is down or too slow, such requests (large uploads, but also
-  small posts with large cookies) are refused. Size `appsec_timeout_ms` for `max_body_bytes`: send a
-  form of `max_body_bytes` (2x for a form with repeated names) through a test rule that blocks, read
-  `appsec_us` in event 1000 and set the timeout well above it, or lower `max_body_bytes`. Event 1002 is
-  logged at most once a minute (with a count).
-- With the default `passthrough`, anyone who can make AppSec fail or exceed the timeout on a request of
-  16 KiB or less gets through uninspected. Watch event 1002, or use `ban`.
+  faster. So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body, and AppSec
+  keeps working on it after the module gives up, so a small request queued behind such bodies times out
+  too. Therefore, even with `passthrough` (and unless `log_only`), the request is blocked (403, event
+  1002 `appsec timeout (fails closed)` or `appsec failure on a request over 16 KiB (fails closed)`):
+  - on any AppSec timeout;
+  - on any other failure (error status, unreachable, skipped by the circuit breaker, body read error,
+    internal error) of a request that sends AppSec more than 16 KiB (its header block plus the body or
+    form copy; `appsec_bytes` in the event).
+  A stopped engine refuses the connection (not a timeout), so small requests still pass while it is
+  down. The cost is availability: while AppSec is too slow, every request that times out is refused, and
+  while it is down, larger requests (uploads, but also small posts with large cookies) are refused. Size
+  `appsec_timeout_ms` for `max_body_bytes`: send a form of `max_body_bytes` (2x for a form with repeated
+  names) through a test rule that blocks, read `appsec_us` in event 1000 and set the timeout well above
+  it, or lower `max_body_bytes`. Event 1002 is logged at most once a minute (with a count).
+- With the default `passthrough`, anyone who can make AppSec fail in another way than a timeout (an
+  error status, for example) on a request of 16 KiB or less gets through uninspected. Watch event 1002,
+  or use `ban`.
 - Responses served from the http.sys kernel cache (static files) never reach the module.
 - The module entry is locked (`lockItem`) in `applicationHost.config`, so a site's
   `web.config` cannot `<remove>` it. An administrator can still remove or unlock it.

@@ -69,14 +69,15 @@ bool FormCopy(std::string_view body, std::string_view query, const Headers& head
 // with CRS), and at most AppSec's default 10 MiB body limit unless max_body_bytes is above that.
 size_t FormCopyLimit(unsigned maxBodyBytes);
 
-// AppSec failures (timeout, error status, unreachable) on a request that sends AppSec more than this
-// (header block plus body or form copy) block even under passthrough: a large enough body makes AppSec
-// time out, so passing it would be a bypass any client can trigger. Smaller requests take AppSec a few
-// tens of ms with CRS, far inside the timeout.
+// AppSec failures (error status, unreachable, skipped by the circuit breaker, body read error) on a request
+// that sends AppSec more than this (header block plus body or form copy) block even under passthrough.
 constexpr size_t kFailClosedBytes = 16 * 1024;
 
-// True when an AppSec failure blocks the request: ban, or more than kFailClosedBytes sent; never in log_only.
-bool FailureBlocks(const Config& c, size_t appsecBytes);
+// True when an AppSec failure blocks the request: ban; a timeout (a large body makes AppSec slow, and so
+// do other clients' large bodies queued ahead of a small one: passing it would be a bypass any client can
+// trigger); or more than kFailClosedBytes sent. Never in log_only. A stopped engine (connect refused) is
+// not a timeout, so small requests still pass while it is down.
+bool FailureBlocks(const Config& c, size_t appsecBytes, bool timedOut = false);
 
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to

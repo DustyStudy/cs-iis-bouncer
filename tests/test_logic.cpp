@@ -401,6 +401,8 @@ int main() {
         CHECK(!FailureBlocks(pass, kFailClosedBytes));
         CHECK(FailureBlocks(pass, kFailClosedBytes + 1));
         CHECK(FailureBlocks(pass, 9900000));                // 19a: a timed-out 9.9 MB copy no longer passes
+        CHECK(FailureBlocks(pass, 300, true));              // a small request queued behind slow ones times out
+        CHECK(!FailureBlocks(pass, 300, false));            // engine stopped (connect refused): passes
         Config ban = pass;
         ban.failure_blocks = true;
         CHECK(FailureBlocks(ban, 0));

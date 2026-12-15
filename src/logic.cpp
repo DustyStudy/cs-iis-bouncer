@@ -509,8 +509,8 @@ size_t FormCopyLimit(unsigned maxBodyBytes) {
     return (std::max)(m, (std::min)(2 * m, appsecLimit));
 }
 
-bool FailureBlocks(const Config& c, size_t appsecBytes) {
-    return !c.log_only && (c.failure_blocks || appsecBytes > kFailClosedBytes);
+bool FailureBlocks(const Config& c, size_t appsecBytes, bool timedOut) {
+    return !c.log_only && (c.failure_blocks || timedOut || appsecBytes > kFailClosedBytes);
 }
 
 namespace {

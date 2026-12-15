@@ -397,12 +397,13 @@ bool EngineUnreachable(DWORD err) {
 // AppSec is skipped for 10 s so a dead engine does not cost every request a connect attempt.
 // *localReject is set when WinHTTP refused the request itself (ERROR_INVALID_PARAMETER): only the
 // client's bytes can cause that, so it must not become a passthrough failure.
-unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, bool* localReject) {
+unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, bool* localReject, bool* timedOut) {
     DWORD err = 0;
     unsigned status = CallAppsec(headers, body, bodyLen, &err);
     if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
     LONG64 now = static_cast<LONG64>(GetTickCount64());
     if (status == 0 && err == ERROR_WINHTTP_TIMEOUT) {
+        *timedOut = true;
         InterlockedExchange64(&g_lastTimeout, now);
     } else if (status == 0 && EngineUnreachable(err)) {
         LONG64 lastTimeout = Load64(&g_lastTimeout);
@@ -449,9 +450,11 @@ REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const cha
 }
 
 // The bouncer itself failed (no memory, exception, init failure, body read error): apply appsec_failure_action,
-// as for an AppSec failure, since passing would be a bypass a client could trigger. Never throws.
-REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, const std::string& detail) {
-    bool block = g_cfg.failure_blocks && !g_cfg.log_only;
+// as for an AppSec failure, since passing would be a bypass a client could trigger; a request that sent
+// (or would send) AppSec more than kFailClosedBytes, or timed out, is blocked either way. Never throws.
+REQUEST_NOTIFICATION_STATUS ApplyFailure(IHttpContext* ctx, const char* what, const std::string& detail,
+                                         size_t appsecBytes = 0, bool timedOut = false) {
+    bool block = csb::FailureBlocks(g_cfg, appsecBytes, timedOut);
     try {
         LogFailure(block, what, detail);
         if (block) return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n");
@@ -468,17 +471,18 @@ public:
             return RQ_NOTIFICATION_CONTINUE;  // no readable config or no api_key: no policy (logged at start)
         }
         bool bodyHeld = false;  // body bytes read but not yet put back
+        size_t sentBytes = 0;   // body bytes read so far, then what AppSec is sent
         try {
-            return Check(ctx, &bodyHeld);
+            return Check(ctx, &bodyHeld, &sentBytes);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
             // A request whose body was consumed must not go on without it, whatever the failure action.
             if (bodyHeld) return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
-            return ApplyFailure(ctx, "unexpected error in the bouncer", std::string());
+            return ApplyFailure(ctx, "unexpected error in the bouncer", std::string(), sentBytes);
         }
     }
 
 private:
-    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, bool* bodyHeld) {
+    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, bool* bodyHeld, size_t* sentBytes) {
         IHttpRequest* req = ctx->GetRequest();
         const HTTP_REQUEST* raw = req->GetRawHttpRequest();
 
@@ -576,6 +580,7 @@ private:
                     break;
                 }
                 bodyLen += got;
+                *sentBytes = bodyLen;  // for the catch-all: a large request fails closed (FailureBlocks)
                 *bodyHeld = true;  // only once bytes were really consumed
             }
             // Put the bytes back before anything that can throw, so a request that continues keeps its body.
@@ -665,10 +670,12 @@ private:
         std::string appsecHeaders;
         if (!localReject) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, !form.empty());
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
-        size_t appsecBytes = appsecHeaders.size() + inspectLen;
+        size_t appsecBytes = appsecHeaders.size() + (std::max)(inspectLen, bodyLen);
+        *sentBytes = appsecBytes;
+        bool timedOut = false;  // AppSec was reachable but too slow: something in this request may have made it so
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (!localReject && now >= Load64(&g_skipUntil)) {
-            status = CallAndTrack(appsecHeaders, inspect, inspectLen, &localReject);
+            status = CallAndTrack(appsecHeaders, inspect, inspectLen, &localReject, &timedOut);
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
@@ -683,7 +690,8 @@ private:
                 cookedUri = rc.uri;
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
-                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, &localReject);
+                *sentBytes = appsecBytes;
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, &localReject, &timedOut);
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
         }
@@ -703,7 +711,7 @@ private:
                      " appsec_status=" + std::to_string(status) + " appsec_us=" + std::to_string(us) + bodyNote;
         } catch (...) {
         }
-        if (readFailure && v != csb::Verdict::Block) return ApplyFailure(ctx, readFailure, detail);
+        if (readFailure && v != csb::Verdict::Block) return ApplyFailure(ctx, readFailure, detail, appsecBytes, timedOut);
         bool block;
         if (v == csb::Verdict::Block) {
             block = !g_cfg.log_only;
@@ -729,11 +737,12 @@ private:
             } catch (...) {
             }
         } else {
-            block = csb::FailureBlocks(g_cfg, appsecBytes);
+            block = csb::FailureBlocks(g_cfg, appsecBytes, timedOut);
             try {  // a throw here would skip Pass() and its 408 for a timed-out body
                 LogFailure(block,
-                           block && !g_cfg.failure_blocks ? "appsec failure on a request over 16 KiB (fails closed)"
-                                                          : "appsec failure",
+                           !block || g_cfg.failure_blocks ? "appsec failure"
+                           : timedOut                     ? "appsec timeout (fails closed)"
+                                                          : "appsec failure on a request over 16 KiB (fails closed)",
                            detail + " appsec_bytes=" + std::to_string(appsecBytes));
             } catch (...) {
             }
