@@ -7,6 +7,7 @@
 #include <winhttp.h>
 #include <httpserv.h>
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -49,6 +50,7 @@ const int kMaxBodyReadsPerIp = 8;
 volatile LONG g_bodyReads = 0;
 SRWLOCK g_ipLock = SRWLOCK_INIT;
 std::unordered_map<std::string, int> g_ipBodyReads;  // guarded by g_ipLock
+const size_t kAppsecBodyLimit = 10 * 1024 * 1024;  // CrowdSec AppSec's default max_body_size
 const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
 const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
 
@@ -639,14 +641,24 @@ private:
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated and repeated names' values joined as Request.Form and Request.Params join
         // them (the application keeps the original bytes).
+        // That copy can be 9x the body. Past AppSec's body limit (CrowdSec max_body_size, 10 MiB by default,
+        // at least max_body_bytes per the README) AppSec drops it, cuts the joined pairs off its end
+        // ("partial") or skips the body ("allow"), and building it can run a 32-bit pool out of memory
+        // (the failure action): a copy over that limit, or one that cannot be built, is a detection.
         const void* inspect = body;
         DWORD inspectLen = bodyLen;
         std::string form;
-        if (bodyLen && csb::IsFormUrlencoded(ct)) {
-            form = csb::EscapeStrayPercent(std::string_view(static_cast<const char*>(body), bodyLen), false);
+        bool badCopy = false;
+        if (bodyLen && !localReject && csb::IsFormUrlencoded(ct)) {
             size_t q = ri.uri.find('?');
-            std::string query = q == std::string::npos ? std::string() : csb::EscapeStrayPercent(ri.uri.substr(q + 1));
-            form += csb::RepeatedArgs(form) + csb::ParamsArgs(query, form, headers);
+            std::string_view query = q == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(q + 1);
+            try {
+                badCopy = !csb::FormCopy(std::string_view(static_cast<const char*>(body), bodyLen), query, headers,
+                                         (std::max)(size_t{g_cfg.max_body_bytes}, kAppsecBodyLimit), &form);
+            } catch (const std::bad_alloc&) {
+                badCopy = true;
+            }
+            localReject = badCopy;
             inspect = form.data();
             inspectLen = static_cast<DWORD>(form.size());
         }
@@ -703,6 +715,8 @@ private:
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
                              : badType ? ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core content_type=" + Cap(ct)
+                             : badCopy ? ": form copy for AppSec over its body limit (max_body_bytes or 10 MiB)"
+                                         " body_bytes=" + std::to_string(bodyLen)
                              : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
                              : localReject ? std::string(": appsec request rejected locally (invalid header)")
                                            : std::string()) +

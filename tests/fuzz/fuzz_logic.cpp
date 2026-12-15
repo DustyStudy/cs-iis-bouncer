@@ -19,7 +19,7 @@ enum Target {
     kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
-    kRepeatedArgs, kParamsArgs, kTargets
+    kRepeatedArgs, kParamsArgs, kFormCopy, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -91,6 +91,13 @@ void Run(uint8_t sel, std::string_view d) {
         auto [query, rest] = Split(d, std::string_view("\0", 1));
         auto [form, headers] = Split(rest, std::string_view("\0", 1));
         ParamsArgs(query, form, ParseHeaders(headers));
+        break;
+    }
+    case kFormCopy: {  // query NUL form NUL headers; a limit that lets some copies through and stops others
+        auto [query, rest] = Split(d, std::string_view("\0", 1));
+        auto [form, headers] = Split(rest, std::string_view("\0", 1));
+        std::string out;
+        FormCopy(form, query, ParseHeaders(headers), d.size() * 4, &out);
         break;
     }
     }

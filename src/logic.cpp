@@ -384,7 +384,8 @@ bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8)
 
 Verdict MapStatus(unsigned status) {
     if (status == 200) return Verdict::Allow;
-    if (status == 403) return Verdict::Block;
+    // 431: AppSec's Go server got over 1 MB of headers; only the client's own headers grow that large.
+    if (status == 403 || status == 431) return Verdict::Block;
     return Verdict::Failure;  // 401 bad key, 500 engine error, 0 timeout/unreachable, anything unexpected
 }
 
@@ -490,6 +491,17 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
         }
     }
     return JoinRepeated({query, form, jar}, true);
+}
+
+bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out) {
+    std::string form = EscapeStrayPercent(body, false);
+    if (form.size() > limit) return false;  // checked after each step: each can add up to 3x
+    std::string extra = RepeatedArgs(form);
+    if (extra.size() > limit - form.size()) return false;
+    extra += ParamsArgs(EscapeStrayPercent(query), form, headers);
+    if (extra.size() > limit - form.size()) return false;
+    *out = std::move(form) + extra;
+    return true;
 }
 
 namespace {

@@ -282,6 +282,7 @@ int main() {
     // Verdicts.
     CHECK(MapStatus(200) == Verdict::Allow);
     CHECK(MapStatus(403) == Verdict::Block);
+    CHECK(MapStatus(431) == Verdict::Block);  // headers too large for AppSec: client-made, never a pass
     CHECK(MapStatus(401) == Verdict::Failure);
     CHECK(MapStatus(500) == Verdict::Failure);
     CHECK(MapStatus(0) == Verdict::Failure);
@@ -371,6 +372,20 @@ int main() {
           "&a=1,%2541%2B%26b,y");  // "a " is another name; cookies are not URL-decoded
     CHECK(ParamsArgs("i%64=1", "", {{"Cookie", "%69d=2;id=3"}}) == "&i%64=1,3");
     CHECK(ParamsArgs("", "", {{"Cookie", "a=1;a=2"}}) == "" && ParamsArgs("a=1", "a=2", {}) == "&a=1,2");
+    // The form copy, capped: past AppSec's body limit it would be dropped, cut (joins lost) or skipped.
+    {
+        const std::string want = "id=1&id=%41&x=%25&id=1,%41&id=q%25,1,%41&x=%25,c";
+        const Headers ck = {{"Cookie", "x=c"}};
+        std::string out = "old";
+        CHECK(FormCopy("id=1&id=%u0041&x=%", "id=q%&y", ck, want.size(), &out) && out == want);
+        out = "old";
+        CHECK(!FormCopy("id=1&id=%u0041&x=%", "id=q%&y", ck, want.size() - 1, &out) && out == "old");
+        CHECK(!FormCopy("id=1&id=%u0041&x=%", "", ck, 16, &out) && out == "old");  // escaped body alone is 17
+        // About 9x: a stray '%' triples, then the Form and the Params joins repeat the values.
+        const std::string pct = "a=" + std::string(1000, '%') + "&a=";
+        CHECK(FormCopy(pct, "a=", {}, 1 << 20, &out) && out.size() > 9 * pct.size() - 100);
+        CHECK(!FormCopy(pct, "a=", {}, 9000, &out));
+    }
 
     // Body charsets ASP.NET would decode but AppSec cannot read.
     CHECK(!UnsafeBodyCharset(""));
