@@ -64,6 +64,21 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
 // untouched, when the copy would be longer than limit.
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out);
 
+// The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
+// make AppSec work much more than for a max_body_bytes body (its time grows with the bytes, ~1-5 ms per KB
+// with CRS), and at most AppSec's default 10 MiB body limit unless max_body_bytes is above that.
+size_t FormCopyLimit(unsigned maxBodyBytes);
+
+// AppSec failures (error status, unreachable, skipped by the circuit breaker, body read error) on a request
+// that sends AppSec more than this (header block plus body or form copy) block even under passthrough.
+constexpr size_t kFailClosedBytes = 16 * 1024;
+
+// True when an AppSec failure blocks the request: ban; a timeout (a large body makes AppSec slow, and so
+// do other clients' large bodies queued ahead of a small one: passing it would be a bypass any client can
+// trigger); or more than kFailClosedBytes sent. Never in log_only. A stopped engine (connect refused) is
+// not a timeout, so small requests still pass while it is down.
+bool FailureBlocks(const Config& c, size_t appsecBytes, bool timedOut = false);
+
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
 // classic MVC (prefix "application/json") and XML to ASP.NET Core (application/json+xml). AppSec can parse
