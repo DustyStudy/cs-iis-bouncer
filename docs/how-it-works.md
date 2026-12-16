@@ -23,8 +23,15 @@ IP, raw URI, host, verb, user agent, HTTP version, the client's headers and (up 
 `max_body_bytes`) the request body.
 
 When IIS's decoded path differs from the raw one (for example `%u002E`, `\`, `..`), AppSec is asked
-a second time with the decoded path, shown as `cooked_uri`, also when the first call failed. A 403
-from either call blocks.
+a second time with the decoded path, shown as `cooked_uri`, also when the first call failed.
+
+When the decoded path has more after a segment ending in a handler extension (`.aspx`, `.asmx`,
+`.ashx`, `.axd`, `.svc`, `.cshtml`, `.vbhtml`, `.cshtm`, `.vbhtm`, `.rem`, `.soap`, `.xamlx`, `.xoml`,
+`.rules`, `.php`, `.asp`; any case), the handler runs and reads the rest as PATH_INFO
+(`/upload.aspx/a` runs `/upload.aspx`). One more call then sends the path cut after that segment, so
+rules anchored on `/upload.aspx` see it. A request can therefore take up to three AppSec calls (raw,
+decoded, handler path), all within one `appsec_timeout_ms`, so PATH_INFO requests with large bodies are
+likelier to time out (which fails closed). A block (403 or 431) from any call blocks.
 
 ## Verdicts
 
@@ -147,7 +154,8 @@ through, while .NET may still read the payload. So a body that AppSec would read
   levels of `[]`, reach it first); and JSON nested more than 1000 levels;
 - **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references, or an
   unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or inside an entity
-  reference (`&am`), where AppSec drops the last text node or fails the whole document;
+  reference (`&am`), where AppSec drops the last text node or fails the whole document (a body cut
+  inside a UTF-8 character is sent without that partial character, so it is not refused for that);
 - any `<!DOCTYPE` or other `<!` declaration (an internal entity is expanded by XmlDocument, kept
   literal by AppSec);
 - an `<?xml?>` declaration with a version other than 1.0 or an encoding other than utf-8;
