@@ -395,6 +395,21 @@ int main() {
         const std::string pct = "a=" + std::string(1000, '%') + "&a=";
         CHECK(FormCopy(pct, "a=", {}, 1 << 20, &out) && out.size() > 9 * pct.size() - 100);
         CHECK(!FormCopy(pct, "a=", {}, 9000, &out));
+        auto copy = [&out](const char* body) { return FormCopy(body, "", {}, 1 << 20, &out) ? out : "fail"; };
+        // Coraza's form parser keeps one value list per lower-cased name, in Go map order: names Go folds together
+        // go as their first spelling, so a later spelling cannot overwrite the value with the payload.
+        CHECK(copy("cmd=ls&CMD=x") == "cmd=ls&cmd=x&cmd=ls,x");
+        CHECK(copy("k=1&%E2%84%AA=2") == "k=1&k=2&k=1,2");                    // Kelvin sign: Go lower-cases it to k
+        CHECK(copy("i=1&%C4%B0=2") == "i=1&i=2&i=1,2");                       // U+0130: Go's i, not .NET's
+        CHECK(copy("%C3%A9=1&%C3%89=2") == "%C3%A9=1&%C3%A9=2&%C3%A9=1,2");
+        CHECK(copy("x%FF=1&X%FF=2") == "x%FF=1&x%FF=2&x%FF=1,2");             // invalid UTF-8: U+FFFD for both
+        CHECK(copy("a&A=1") == "a&a=1" && copy("id=1") == "id=1");
+        // ASP.NET Core's jQuery names: x[] and [x] bind x, x[y] binds x.y; indexes and malformed names stay.
+        CHECK(copy("jk[]=1") == "jk[]=1&jk=1" && copy("jk%5B%5D=1") == "jk%5B%5D=1&jk=1" && copy("[jk]=1") == "[jk]=1&jk=1");
+        CHECK(copy("a[b]=1") == "a[b]=1&a.b=1" && copy("a[0]=1") == "a[0]=1" && copy("a[b=1") == "a[b=1" && copy(".x=1") == ".x=1");
+        RequestInfo jq;
+        jq.uri = "/s?jk[]=1&Q=1&q=2";
+        CHECK(Has(BuildAppsecHeaders(jq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?jk[]=1&Q=1&q=2&Q=1,2&jk=1\r\n"));
     }
 
     // Round 6 (live test 19a): the copy is capped at 2x max_body_bytes (within AppSec's 10 MiB), and an AppSec
@@ -916,6 +931,13 @@ int main() {
             CHECK(json(doc.substr(0, k)) == (doc.substr(0, k).find_first_not_of(" ") != std::string::npos));
         }
         CHECK(json("{\"a\":1,}", true) && json("{'a", true) && json("{\"a\" x", true));
+        // gjson takes the escape after a high surrogate as its pair and drops it: \u0027 vanishes for AppSec.
+        CHECK(json("{\"a\":\"\\ud800\\u0027 or 1=1\"}") && json("{\"a\":\"\\ud800x\"}") && json("{\"a\":\"\\uD800\\uE000\"}"));
+        CHECK(!json("{\"a\":\"\\ud83d\\ude00\\uDBFF\\uDFFF\"}") && !json("{\"a\":\"\\udc00\"}"));
+        CHECK(!json("{\"a\":\"\\ud800\\u", true) && !json("{\"a\":\"\\ud800", true) && json("{\"a\":\"\\ud800\\x", true));
+        // Lane 4's L4-5: the array-length entries of 62 nested arrays pass Coraza's flatten budget; 61 do not.
+        auto nest = [](int d) { return "{\"a\":" + std::string(d, '[') + std::string(d, ']') + ",\"VMwareSSOToken\":\"saml2\"}"; };
+        CHECK(!json(nest(61)) && json(nest(62)));
         // Coraza stops flattening at 8x the body (json.kkk.kkk...l0=1 entries): the field after it is never read.
         std::string deep;
         for (int k = 0; k < 30; ++k) deep += "{\"kkkkkkkkkk\":";
@@ -972,9 +994,14 @@ int main() {
                               "isindex", "base", "meta"})
             CHECK(xml(std::string("<a><") + t + " k='v'>x</" + t + "></a>"));
         CHECK(!xml("<a><params>x</params><linker>y</linker><colour/><meta/><br /></a>"));
-        // A cut body: judged up to the cut.
+        CHECK(xml("<a><lin\xE2\x84\xAA>x</lin\xE2\x84\xAA></a>") && xml("<a><ba\xC5\xBF" "e>x</ba\xC5\xBF" "e></a>"));  // EqualFold
+        // A cut body: judged up to the cut. Go fails at the end inside CDATA, or inside a character in a tag.
         std::string soap = "<?xml version=\"1.0\"?><e><b><a>x &amp; y</a><c><![CDATA[y]]></c><!-- c --></b></e>";
-        for (size_t k = 1; k < soap.size(); ++k) CHECK(!xml(soap.substr(0, k), true));
+        const size_t c0 = soap.find("<![CDATA[") + 9, c1 = soap.find("]]>") + 3;
+        for (size_t k = 1; k < soap.size(); ++k) CHECK(xml(soap.substr(0, k), true) == (k >= c0 && k < c1));
+        CHECK(xml("<a>x</a><![CDATA[y") && xml("<a><![CDATA[y]]", true));
+        CHECK(xml("<a><c x=\"\xC3", true) && xml("<a><c\xE2\x82", true));
+        CHECK(!xml("<a>t\xC3", true) && !xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
         CHECK(!xml("<a>x</a><!", true) && !xml("<a>x</a><![CD", true) && xml("<a>x</a><!x", true));
         CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
     }
