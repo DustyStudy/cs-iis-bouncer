@@ -162,7 +162,7 @@ int main() {
     CHECK(HandlerPath("/a/B.AsMx/x") == "/a/B.AsMx" && HandlerPath("/s.svc/js") == "/s.svc");
     CHECK(HandlerPath("/a.ashx/b.aspx/c") == "/a.ashx");
     for (const char* x : {"/x.cshtml/p", "/x.vbhtml/p", "/x.rem/p", "/x.soap/p", "/x.axd/p", "/x.cshtm/p", "/x.vbhtm/p",
-                          "/x.xamlx/p", "/x.xoml/p", "/x.rules/p"})
+                          "/x.xamlx/p", "/x.xoml/p", "/x.rules/p", "/wp/xmlrpc.php/x", "/a/Default.ASP/x"})
         CHECK(HandlerPath(x) == std::string(x).substr(0, std::string(x).size() - 2));
     CHECK(HandlerPath("/a/b.aspx") == "/a/b.aspx" && HandlerPath("/x.aspxfoo/y") == "/x.aspxfoo/y");
     CHECK(HandlerPath("/") == "/" && HandlerPath("") == "" && HandlerPath("/a/b/c") == "/a/b/c");
