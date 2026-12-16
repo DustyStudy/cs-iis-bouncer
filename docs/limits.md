@@ -280,8 +280,11 @@ blocked; rules that match a whole element's text miss it.
 - **Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.** On
   shared hosting, any site's code can read the key, and can also hold the file open without sharing:
   every app pool that starts meanwhile cannot read it and passes requests uninspected (event 1003
-  with error 32, then event 1002). Do not rely on the module to protect co-hosted sites from each
-  other's code.
+  with error 32, then event 1002). With the key, site code can also call AppSec itself with any
+  `X-Crowdsec-Appsec-Ip`: a few blocked requests get that IP banned (a 4 h `appsec-native` ban on
+  CrowdSec 1.8.3), by every bouncer on that LAPI, firewall bouncers included, so an admin's or a
+  monitoring host's IP can be locked out. Do not rely on the module to protect co-hosted sites from
+  each other's code.
 - The event log is readable only by SYSTEM, Administrators and Event Log Readers (install.ps1 sets
   its `CustomSD`), but every app pool (IIS_IUSRS) can write to it, so any site's code can add fake
   events or fill it.
