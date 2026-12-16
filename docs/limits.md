@@ -264,6 +264,12 @@ blocked; rules that match a whole element's text miss it.
   1 MiB (1048576 bytes) or larger: error 13), its policy is unknown too: the default `passthrough`
   applies to every request, logged as event 1003 (with the error code) and event 1002 at most once a
   minute.
+- The module reads the config only if it is not a link (symlink or other reparse point), is owned by
+  Administrators, SYSTEM or TrustedInstaller, and its ACL gives write, append, change-permissions,
+  take-ownership or delete to no one else. Otherwise it logs event 1003 ("a link, or owned or
+  writable by someone other than Administrators, SYSTEM or TrustedInstaller") and every request gets
+  `appsec_failure_action` (`passthrough` by default). install.ps1 sets an ACL that passes; if you edit
+  the ACL by hand, keep the file writable by admins only.
 - The module finds ProgramData in HKLM (ProfileList), not in the worker's `%ProgramData%`, which an
   app pool identity can change for its own profile. If that lookup fails, init fails (event 1003),
   the config is not read, and the default `passthrough` applies to every request, logged as event
