@@ -1353,6 +1353,16 @@ bool UnsafeXml(std::string_view s, bool truncated) {
 }
 }  // namespace
 
+size_t Utf8CutLength(std::string_view s) {
+    for (size_t k = 1; k <= 3 && k <= s.size(); ++k) {
+        unsigned char c = static_cast<unsigned char>(s[s.size() - k]);
+        if ((c & 0xC0) == 0x80) continue;  // continuation byte: look further back for its lead
+        size_t need = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        return need > k ? s.size() - k : s.size();
+    }
+    return s.size();
+}
+
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated) {
     if (body.empty()) return false;
     std::string sent = Trim(AppsecContentType(Trim(contentType)));

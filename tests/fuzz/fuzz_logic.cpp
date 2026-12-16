@@ -83,6 +83,9 @@ void Run(uint8_t sel, std::string_view d) {
     case kUnsafeStructuredBody: {  // Content-Type NUL or LF body; bit 0x80: truncated
         auto [ct, body] = Split(d, std::string_view("\0\n", 2));
         UnsafeStructuredBody(std::string(ct), body, (sel & 0x80) != 0);
+        size_t n = Utf8CutLength(body);  // and the cut body module.cpp inspects
+        if (n > body.size() || body.size() - n > 3) std::abort();
+        UnsafeStructuredBody(std::string(ct), body.substr(0, n), true);
         break;
     }
     case kHandlerPath: HandlerPath(s); break;

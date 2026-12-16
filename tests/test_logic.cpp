@@ -1007,6 +1007,14 @@ int main() {
         CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
     }
 
+    // Utf8CutLength: only a trailing incomplete character is dropped.
+    CHECK(Utf8CutLength("") == 0 && Utf8CutLength("abc") == 3 && Utf8CutLength("a\xC3") == 1);
+    CHECK(Utf8CutLength("a\xE4\xB8") == 1 && Utf8CutLength("a\xF0\x9F\x98") == 1 && Utf8CutLength("a\xF0\x9F\x98\x80") == 5);
+    CHECK(Utf8CutLength("\xE4\xB8\xAD") == 3 && Utf8CutLength("a\xC3\xA9") == 3 && Utf8CutLength("\xC3") == 0);
+    CHECK(Utf8CutLength("a\x80") == 2 && Utf8CutLength("a\xFF") == 2 && Utf8CutLength("a\xC0") == 2);
+    CHECK(Utf8CutLength("a\xC3\xA9\x80") == 4 && Utf8CutLength("\x80\x80\x80\x80") == 4 && Utf8CutLength("a\xF5\x80") == 3);
+    CHECK(!UnsafeStructuredBody("application/xml", std::string_view("<a>t\xE4\xB8", Utf8CutLength("<a>t\xE4\xB8")), true));
+
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;
 }

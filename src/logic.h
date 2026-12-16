@@ -134,6 +134,11 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
 // base...) that is not self-closed. body is the inspected part; truncated means it is only a prefix.
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated);
 
+// The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer
+// continuation bytes than it needs); any other ending is kept whole. Go's XML reader fails a document that ends
+// inside a character but tolerates one that ends cleanly, so a cut body is inspected and sent this long.
+size_t Utf8CutLength(std::string_view body);
+
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);
 
