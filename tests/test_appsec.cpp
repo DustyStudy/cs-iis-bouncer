@@ -203,6 +203,13 @@ int main() {
         // A header char WinHTTP cannot narrow is refused locally (the module's local-reject signal).
         r = Call("header WinHTTP cannot narrow", L"127.0.0.1", sv.port, 0, t, 0, L"X-Test: \u0100\r\n");
         CHECK(r.status == 0 && r.err == ERROR_INVALID_PARAMETER);
+        // WinHTTP refuses a second copy of a single-value header with ERROR_ALREADY_EXISTS: also a local
+        // reject, never an AppSec failure (which passes small requests under passthrough).
+        r = Call("duplicate single-value header", L"127.0.0.1", sv.port, 0, t, 0, L"Referer: a\r\nReferer: b\r\n");
+        CHECK(r.status == 0 && r.err == ERROR_INVALID_PARAMETER);
+        r = Call("duplicate Content-Type, POST", L"127.0.0.1", sv.port, 10, t, 0,
+                 L"Content-Type: a/b\r\ncontent-type: c/d\r\n");
+        CHECK(r.status == 0 && r.err == ERROR_INVALID_PARAMETER);
         Stop(&sv);
     }
     {
