@@ -148,7 +148,9 @@ JSON and XML bodies that AppSec cannot parse are a detection (see
 [How it works](how-it-works.md#json-and-xml-bodies)). Known legitimate senders that get blocked:
 
 - JSON with a UTF-8 byte-order mark, for example written with .NET's `StreamWriter(stream, Encoding.UTF8)`;
-- XML-RPC (its `<param>` elements) and RSS or Atom feeds (`<link>`) posted as XML;
+- XML-RPC (its `<params><param>` elements) and RSS or Atom feeds (`<link>`) posted as XML;
+- WCF and ASMX messages whose data contract has an element named `param`, `area`, `link`, `meta`,
+  `base`, `input`, `col` or `frame` (any case) with content;
 - XML declared as `ISO-8859-1` or `us-ascii`.
 
 Text split by a child element (`<q>1' union <x/>select</q>`) is still a gap: `XElement.Value` and
