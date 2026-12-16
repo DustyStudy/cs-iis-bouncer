@@ -290,8 +290,14 @@ blocked; rules that match a whole element's text miss it.
   events or fill it.
 - Config file permissions: install.ps1 gives the file owner Administrators and an ACL with only
   SYSTEM, Administrators (full) and IIS_IUSRS (read). The `bouncers` folder gets the same only when
-  install.ps1 creates it; a folder that already exists (usually created by CrowdSec) keeps its own
-  ACL, and so do the `eventlog-backup-*.reg` files written there. install.ps1 refuses to run if the
+  install.ps1 creates it; a folder that already exists keeps its own ACL, so other bouncers that read
+  through it keep working. Then install.ps1 warns if that folder or `C:\ProgramData\CrowdSec` lets
+  anyone else delete or rename files there: they could delete the config, and without a config the
+  module is off. The CrowdSec and firewall bouncer installers set no ACL on `C:\ProgramData\CrowdSec`
+  (it inherits the ProgramData default) and do not create `bouncers` (their bouncers use
+  `config\bouncers`), so that warning usually means someone changed the ACL. The
+  `eventlog-backup-*.reg` exports go to the locked install folder
+  (`C:\Program Files\CrowdSec IIS Bouncer`). install.ps1 refuses to run if the
   folder or file is a link (checked again after locking the folder and before writing), if the file
   has more than one hard link, or if `C:\ProgramData\CrowdSec`, the `bouncers` folder or an existing
   config is owned by anyone other than Administrators, SYSTEM or TrustedInstaller.
