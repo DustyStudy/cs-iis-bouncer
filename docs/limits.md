@@ -155,6 +155,8 @@ JSON and XML bodies that AppSec cannot parse are a detection (see
 - JSON whose flattening exceeds Coraza's budget, for example a chart payload with about 150 or more
   small integers in nested arrays.
 
+When `max_body_bytes` cuts an XML body inside a tag, that tag's attributes are not inspected.
+
 jQuery-style names (`x[]`) in multipart fields are not rewritten to the name ASP.NET Core binds, so a
 rule keyed to `x` misses them there.
 

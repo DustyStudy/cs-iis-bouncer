@@ -145,8 +145,8 @@ through, while .NET may still read the payload. So a body that AppSec would read
 - JSON whose flattened `json.a.b` entries would exceed Coraza's budget (8x the body, at least
   4096 bytes): Coraza stops walking there, so later fields go unseen;
 - **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references, or an
-  unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or in the middle of a
-  character inside a tag;
+  unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or inside an entity
+  reference (`&am`), where AppSec drops the last text node or fails the whole document;
 - any `<!DOCTYPE` or other `<!` declaration (an internal entity is expanded by XmlDocument, kept
   literal by AppSec);
 - an `<?xml?>` declaration with a version other than 1.0 or an encoding other than utf-8;
