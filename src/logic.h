@@ -122,6 +122,23 @@ bool SpoofedAppsecHeader(const Headers& headers);
 // close. body is the inspected part of the body; truncated means it is only a prefix (no close needed).
 bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated);
 
+// True when AppSec parses the body as JSON or XML (the Content-Type it gets, see BuildAppsecHeaders, starts with
+// application/json, application/xml or text/xml) and its parser would fail, stop early or split a value ASP.NET
+// reads whole, so no JSON or XML rule sees what the application reads.
+// JSON: anything but strict RFC 8259 (Newtonsoft and JavaScriptSerializer also read single quotes, bare names,
+// comments, trailing commas; .NET skips a byte-order mark), nesting over 1000, or a flattened form (Coraza's
+// json.a.b=v entries) over 8x the body, where Coraza stops reading.
+// XML: not UTF-8, or a character XML 1.0 forbids (also as &#N;); a <!DOCTYPE or other <! declaration; an <?xml?>
+// whose version is not 1.0 or encoding not utf-8; more than one text piece (text or CDATA, split by a comment,
+// processing instruction or CDATA) between two tags; an element Go's HTML mode auto-closes (param, input, link,
+// base...) that is not self-closed. body is the inspected part; truncated means it is only a prefix.
+bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated);
+
+// The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer
+// continuation bytes than it needs); any other ending is kept whole. Go's XML reader fails a document that ends
+// inside a character but tolerates one that ends cleanly, so a cut body is inspected and sent this long.
+size_t Utf8CutLength(std::string_view body);
+
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);
 
@@ -129,6 +146,12 @@ std::string PercentEncodePath(const std::string& utf8);
 // while AppSec gets the raw one. True when the raw path (before '?'), %XX-decoded only, differs
 // from the cooked path: then path-anchored rules must also see the cooked form.
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
+
+// The cooked path cut right after its first segment ending (ASCII case-insensitive) in an ASP.NET handler
+// extension (.aspx .asmx .ashx .axd .svc .cshtml .vbhtml .rem .soap) when more follows it: ASP.NET runs that
+// handler and reads the rest as PATH_INFO ("/upload.aspx/a" runs /upload.aspx), so rules anchored on the
+// handler's path must see it. Otherwise cookedUtf8 unchanged.
+std::string HandlerPath(const std::string& cookedUtf8);
 
 enum class Verdict { Allow, Block, Failure };
 // Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict. 431 (headers too large

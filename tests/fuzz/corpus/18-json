@@ -1,0 +1,2 @@
+application/json
+{"a":[1,-2.5e3,true,null,{"b":"x\u0041"}],"c":{}}

@@ -142,6 +142,9 @@ unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, co
     };
     bool ok = step(WinHttpSendRequest(h, c->headers.c_str(), static_cast<DWORD>(c->headers.size()),
                                       WINHTTP_NO_REQUEST_DATA, 0, bodyLen, context));
+    // WinHTTP refuses a second copy of a single-value header (Referer, Range, Content-Type...) with
+    // ERROR_ALREADY_EXISTS: like ERROR_INVALID_PARAMETER, only the client's headers can cause that.
+    if (!ok && *err == ERROR_ALREADY_EXISTS) *err = ERROR_INVALID_PARAMETER;
     for (DWORD sent = 0, n = 0; ok && sent < bodyLen; sent += n) {
         n = (std::min)(kChunk, bodyLen - sent);
         memcpy(c->buf, static_cast<const char*>(body) + sent, n);
