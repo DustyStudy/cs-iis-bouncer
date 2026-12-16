@@ -38,10 +38,13 @@ if ($osArch -ne 'AMD64') { throw "This module supports x64 (AMD64) Windows only;
 $WinDir = Split-Path ([Environment]::SystemDirectory)
 # As module.cpp ConfigPath: HKLM ProfileList, %SystemDrive% is the Windows drive.
 $ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
-if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
+if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%') -or $ProgramData -match "['\u2018-\u201B]") { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
 # Program Files likewise: the SYSTEM hub task runs a script from it, and an elevated admin's HKCU\Environment can redirect the ProgramFiles variable.
 $ProgramFiles = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion').GetValue('ProgramFilesDir')
-if ($ProgramFiles -isnot [string] -or $ProgramFiles -notmatch '^[A-Za-z]:\\' -or $ProgramFiles.Contains('%')) { throw "ProgramFilesDir in HKLM ('$ProgramFiles') is not a local path." }
+if ($ProgramFiles -isnot [string] -or $ProgramFiles -notmatch '^[A-Za-z]:\\' -or $ProgramFiles.Contains('%') -or $ProgramFiles -match "['\u2018-\u201B]") { throw "ProgramFilesDir in HKLM ('$ProgramFiles') is not a local path." }
+
+# One http(s) URL on one line: it goes into the config, where a newline would add lines (a second api_key, say).
+if ($AppsecUrl -cnotmatch '\Ahttps?://[^\s#"'']+\z') { throw "-AppsecUrl '$AppsecUrl' is not a single http(s) URL." }
 
 $Name      = 'CrowdSecAppSecBouncer'
 $InstallDir = Join-Path $ProgramFiles 'CrowdSec IIS Bouncer'
@@ -128,6 +131,13 @@ function Assert-NoLink([string[]]$Paths) {
 }
 # A pre-existing folder owned by someone else may have been created by a user who still holds an open
 # handle with WRITE_DAC or DELETE on it; our ACL would not shut them out.
+# An Allow entry for someone other than Administrators, SYSTEM, TrustedInstaller or CREATOR OWNER with delete child, delete,
+# WRITE_DAC, WRITE_OWNER or GENERIC_ALL/WRITE; on files (object inherit) also write or append data.
+function Test-WeakAce($Rule) {
+    $m = 0x500D0040L
+    if ($Rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit) { $m = $m -bor 0x6 }
+    $Rule.AccessControlType -eq 'Allow' -and $Rule.IdentityReference.Value -notin ($trusted + 'S-1-3-0') -and ([int64]$Rule.FileSystemRights -band $m) -ne 0
+}
 function Assert-TrustedOwner([string]$Path, [string]$What) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -165,6 +175,14 @@ Assert-NoLink $ConfigDir
 # off sibling bouncers' services that read their config through an inherited entry. Our config has its own
 # protected ACL, an admin owner and the link checks, which do not depend on the folder's ACL.
 if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
+else {
+    # Others who may delete or rename files there, or the folder itself through its parent, can remove our config (locked or
+    # not): the module then passes everything.
+    $weak = @(foreach ($d in $ConfigDir, (Split-Path $ConfigDir)) {
+        (Get-Acl -LiteralPath $d).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { Test-WeakAce $_ } |
+            ForEach-Object { "$($_.IdentityReference.Value) on $d" } })
+    if ($weak) { Write-Warning "These entries let others delete or rename files in $ConfigDir, so they can remove this bouncer's config and turn it off: $($weak -join '; '). Remove them (other bouncers there need only read access)." }
+}
 Assert-NoLink $ConfigDir, $ConfigPath
 # Everything from here to the scheduled task is one transaction: record what exists now, and the catch
 # block below puts back whatever was changed (config bytes, Event Log keys, IIS config, DLLs, hub script).
@@ -278,14 +296,15 @@ function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is no
     try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
     catch { Write-Verbose "no $section entry '$n' to remove" }  # 5.1 + Stop throws on appcmd's stderr
 }
-# Backups stay in admin-only places (inetsrv\backup, inetsrv) or, for the Event Log exports, in the config
-# folder under a fresh GUID name (users there cannot change or replace a file we create), never in TEMP: when
+# Backups stay in admin-only places (inetsrv\backup, inetsrv, the locked install folder), not in the bouncers folder (a kept one
+# keeps its ACL, which may let users replace a file there for the rollback to reg-import as SYSTEM) and never in TEMP: when
 # run as SYSTEM, TEMP is C:\Windows\Temp, where any user can pre-create a folder and plant a file for the
 # rollback to copy in.
 $Backup = "crowdsec-iis-bouncer-$([guid]::NewGuid())"
 $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
 $evSaved = @{}  # Event Log key -> its reg export; no entry when the key did not exist
 $bouncerAdded = $configTouched = $evTouched = $backedUp = $dllsTouched = $hubTouched = $false
+$installDirExisted = $true  # until step 3 looks: the rollback removes the folder only if this run created it
 $iisStopped = $false
 $iisDown = $null
 $installed = $false
@@ -360,9 +379,14 @@ max_body_bytes: 65536
     # 3. Event Log source in its own log, so a flood of attacker-triggered events cannot wrap the shared
     #    Application log; with the .NET message DLL so events read as plain text. A source can live in one
     #    log only: drop the Application one from earlier installs. Both keys are exported first for the rollback.
+    $installDirExisted = Test-Path -LiteralPath $InstallDir
+    New-Item -ItemType Directory -Force $InstallDir | Out-Null
+    Assert-NoLink $InstallDir
+    Assert-TrustedOwner $InstallDir 'folder'  # its creator may hold a WRITE_DAC handle that Set-LockedAcl does not revoke
+    Set-LockedAcl $InstallDir -Directory
     foreach ($k in $evKeys) {
         if (-not (Test-Path $k)) { continue }
-        $f = Join-Path $ConfigDir "eventlog-backup-$([guid]::NewGuid()).reg"
+        $f = Join-Path $InstallDir "eventlog-backup-$([guid]::NewGuid()).reg"
         & $RegExe export ($k -replace '^HKLM:', 'HKLM') $f /y | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "reg export $k failed ($LASTEXITCODE)" }
         $evSaved[$k] = $f
@@ -435,7 +459,6 @@ max_body_bytes: 65536
     # 5. Daily hub update so new virtual-patching rules arrive without manual work. Last step of the
     #    transaction: Register-ScheduledTask is one call, so if it fails the previous task is unchanged and
     #    only the hub script needs restoring; the whole install is rolled back.
-    $installDirExisted = Test-Path -LiteralPath $InstallDir
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     # SYSTEM runs the hub script: folder and script get the admin-only ACL, whatever an existing folder had (not rolled back).
     Assert-NoLink $InstallDir, $hubScript
@@ -503,9 +526,6 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
             try {
                 if ($hubExisted) { [IO.File]::WriteAllBytes($hubScript, $prevHub) }
                 elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
-                # A folder this run created goes too, but only while empty (never a recursive delete).
-                if (-not $installDirExisted -and (Test-Path -LiteralPath $InstallDir -PathType Container) -and
-                    -not (Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-Item -LiteralPath $InstallDir -Force }
             } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
         }
         # Config not restored: the module may still be registered and loaded. Keep what it needs, as uninstall.ps1 does
@@ -529,6 +549,10 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
                     }
                 } catch { $failed += "Event Log key $k (reg import $($evSaved[$k]), or delete the key if no file is named)"; Write-Warning "Could not restore $k. $_" }
             }
+        }
+        # A folder this run created goes too, but only while empty (never a recursive delete): after the Event Log imports.
+        if (-not $installDirExisted -and (Test-Path -LiteralPath $InstallDir -PathType Container) -and -not (Get-ChildItem -LiteralPath $InstallDir -Force)) {
+            try { Remove-Item -LiteralPath $InstallDir -Force } catch { Write-Warning "Could not remove the empty $InstallDir. $_" }
         }
         if ($configTouched -and $configRestored) {
             try {
