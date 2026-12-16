@@ -18,8 +18,11 @@ param(
     [string]$ApiKeyFile,
     [string]$AppsecUrl = 'http://127.0.0.1:7422/',
     [switch]$Enforce,
-    [string]$SourceDir = (Join-Path $PSScriptRoot '..\out')
+    [string]$SourceDir = "$PSScriptRoot\..\out"  # a string: a command here would run before the PATH below is set
 )
+# First, before any command: PowerShell looks up a cmdlet whose module is not loaded yet (Split-Path, Get-Service...)
+# on PATH before autoloading it, so a user-writable folder on the machine PATH would run its Split-Path.cmd as SYSTEM.
+$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
 $ErrorActionPreference = 'Stop'
 # A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
@@ -60,7 +63,9 @@ if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not fou
 if (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig)) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
 # A standard user can create a task with this name in the root folder; Register-ScheduledTask -Force would update it
 # and keep that user's rights on it (run it at a chosen time, disable it). Only ours runs as SYSTEM, which a user cannot set.
-$oldTask = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+$oldTask = $null
+try { $oldTask = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop }
+catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw "Cannot read scheduled task '$TaskName' ($_); check who made it, delete it and rerun." } }
 if ($oldTask -and $oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18') { throw "A scheduled task '$TaskName' exists and does not run as SYSTEM ($($oldTask.Principal.UserId)): not ours. Check who made it, delete it and rerun." }
 # IIS Shared Configuration: appcmd and Microsoft.Web.Administration would register the module in the farm's shared
 # applicationHost.config, but the DLLs are copied to this server only; every other node's app pools would fail (503).
@@ -440,6 +445,8 @@ max_body_bytes: 65536
     if ($hubExisted) { $prevHub = [IO.File]::ReadAllBytes($hubScript) }
     $hubTouched = $true
     @"
+# System folders only on PATH (SYSTEM runs this daily; see install.ps1).
+`$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
 # Restart CrowdSec only when the upgrade changed something: a restart leaves AppSec down for ~20 s (passthrough
 # lets requests through uninspected). Only with a config it can load, and an error event if it does not come back.
 function Stop-WithEvent([string]`$Message) {

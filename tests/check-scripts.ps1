@@ -288,11 +288,32 @@ else { $fail++; 'FAIL install.ps1 must install the DLL bytes Assert-PeDll checke
 if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
 else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
 # A user may create a task of that name first; -Force would keep their rights on it. Refused before the transaction.
-$own = $iText.IndexOf("if (`$oldTask -and `$oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18') { throw ")
-if ($iText.Contains("`$oldTask = Get-ScheduledTask -TaskName `$TaskName -TaskPath '\' ") -and $own -ge 0 -and $own -lt $iText.IndexOf('$installed = $false') -and
+# AST, top level: comments and strings cannot satisfy it. Any error other than not-found (an unreadable task) is refused.
+$top = @($ast.EndBlock.Statements)
+$getTask = $top | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text -eq "{ `$oldTask = Get-ScheduledTask -TaskName `$TaskName -TaskPath '\' -ErrorAction Stop }" -and $_.CatchClauses[0].Body.Extent.Text -match "^\{ if \(\`$_\.CategoryInfo\.Category -ne 'ObjectNotFound'\) \{ throw " }
+$ownIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq "`$oldTask -and `$oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18'" -and $_.Clauses[0].Item2.Extent.Text -match '^\{ throw ' }
+$txStart = ($top | Where-Object { $_.Extent.Text -eq '$installed = $false' } | Select-Object -First 1).Extent.StartOffset
+if ($getTask -and $ownIf -and $getTask.Extent.StartOffset -lt $ownIf.Extent.StartOffset -and $ownIf.Extent.EndOffset -lt $txStart -and
     @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' -and $_.Extent.Text -match '-Force:\(\[bool\]\$oldTask\) \| Out-Null$|-Force:\(\[bool\]\$oldTask\)$' }).Count -eq 1 -and
     @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' }).Count -eq 1) { 'ok   install.ps1 refuses an existing hub task that does not run as SYSTEM' }
 else { $fail++; 'FAIL install.ps1 must refuse an existing non-SYSTEM hub task and use -Force only over the SYSTEM task it checked' }
+# Cmdlets of modules not loaded yet are looked up on PATH before autoloading: both scripts and the hub script set a
+# System32-only PATH before any command, and no param default runs a command.
+$pathLine = "`$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'"
+foreach ($s in 'install.ps1', 'uninstall.ps1') {
+    $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
+    $defaultCmds = @(if ($sAst.ParamBlock) { $sAst.ParamBlock.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
+    if ($sAst.EndBlock.Statements[0].Extent.Text -ceq $pathLine -and -not $defaultCmds) { "ok   $s sets a System32-only PATH before any command" }
+    else { $fail++; "FAIL $s must set `$env:Path to the system folders as its first statement, with no command in a param default" }
+    # Commands inside cmd /c strings: only reg.exe and cscli, both by full path.
+    $badCmd = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$CmdExe ' }, $true) |
+        Where-Object { $_.CommandElements.Count -ne 3 -or $_.CommandElements[1].Extent.Text -ne '/c' -or $_.CommandElements[2].Extent.Text -notmatch '^"(\$RegExe |`"\$Cscli`" )' } | ForEach-Object { $_.Extent.Text })
+    if (-not $badCmd) { "ok   $s cmd /c lines run full-path tools only" } else { $fail++; "FAIL $s cmd /c line without a full-path tool: $($badCmd -join ' ;; ')" }
+}
+$hubAt2 = $iText.IndexOf('$hubTouched = $true')
+$hubPath = $iText.IndexOf($pathLine.Replace('$env:', '`$env:'), [Math]::Max(0, $hubAt2))
+if ($hubAt2 -ge 0 -and $hubPath -gt $hubAt2 -and $hubPath -lt $iText.IndexOf('function Stop-WithEvent', $hubAt2)) { 'ok   install.ps1 hub script sets a System32-only PATH first' }
+else { $fail++; 'FAIL install.ps1 hub script must set a System32-only PATH before its first command' }
 # A failed reinstall must not leave a kept (admin-only) config readable by IIS_IUSRS again.
 if ($iText -match 'if \(\$configExisted\) \{ \$prevAcl = Get-Acl -LiteralPath \$ConfigPath \}' -and $iText -match 'Set-Acl -LiteralPath \$ConfigPath -AclObject \$prevAcl') { 'ok   install.ps1 rollback restores a kept config''s ACL' }
 else { $fail++; 'FAIL install.ps1 rollback must restore the ACL of a kept config' }

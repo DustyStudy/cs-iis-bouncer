@@ -8,6 +8,9 @@
   cannot be checked; to revoke the key anyway, run cscli bouncers delete crowdsec-iis-bouncer.
 #>
 param([switch]$RemoveConfig)
+# First, before any command: PowerShell looks up a cmdlet whose module is not loaded yet (Split-Path, Get-Service...)
+# on PATH before autoloading it, so a user-writable folder on the machine PATH would run its Split-Path.cmd as SYSTEM.
+$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
 $ErrorActionPreference = 'Stop'
 # A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
