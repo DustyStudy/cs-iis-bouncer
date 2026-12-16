@@ -102,10 +102,13 @@ if ($fns['Assert-PeDll']) {
         @($AppCmd, 0x8664, $false), @((Join-Path $root 'scripts\install.ps1'), 0x8664, $false))
     foreach ($e in $expect) {
         $ok = $true
-        try { Assert-PeDll $e[0] $e[1] } catch { $ok = $false }
+        try { $null = Assert-PeDll $e[0] $e[1] } catch { $ok = $false }
         if ($ok -eq $e[2]) { "ok   Assert-PeDll $(Split-Path -Leaf $e[0]) 0x$('{0:X}' -f $e[1]) -> $($e[2])" }
         else { $fail++; "FAIL Assert-PeDll $($e[0]) 0x$('{0:X}' -f $e[1]): expected $($e[2])" }
     }
+    # The checked bytes are what gets installed: a source swapped after the check must not reach System32\inetsrv.
+    $got = Assert-PeDll $dll.FullName 0x8664
+    if ($got -is [byte[]] -and $got.Length -eq $dll.Length) { 'ok   Assert-PeDll returns the bytes it checked' } else { $fail++; 'FAIL Assert-PeDll must return the checked bytes as one byte[]' }
 }
 if ($fns['Test-SharedConfig']) {
     # IIS Shared Configuration (redirection.config enabled) puts the registration in a farm-wide file: install must refuse.
@@ -251,9 +254,12 @@ foreach ($s in 'install.ps1', 'uninstall.ps1') {
     try { foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) } } finally { $env:ProgramData = $savedPd; $env:ProgramFiles = $savedPf }
     $sText = $sAst.Extent.Text
     if ($defs.Count -eq 3 -and $ProgramData -match '^[A-Za-z]:\\' -and $ProgramData -ne 'Z:\elsewhere' -and $ProgramFiles -match '^[A-Za-z]:\\' -and $ProgramFiles -ne 'Z:\elsewhere' -and
-        $WinDir -eq (Split-Path ([Environment]::SystemDirectory)) -and $sText -notmatch '\$env:Program(Data|Files)' -and $sText -notmatch 'Join-Path \$env:windir' -and
+        $WinDir -eq (Split-Path ([Environment]::SystemDirectory)) -and $sText -notmatch '(?i)env:\\?\{?Program|\$\{env:|GetEnvironmentVariable|ProgramW6432' -and $sText -notmatch 'Join-Path \$env:windir' -and
         $sText -match "\`$ConfigDir  = Join-Path \`$ProgramData " -and $sText -match "\`$InstallDir = Join-Path \`$ProgramFiles " -and $sText -match "\`$Cscli      = Join-Path \`$ProgramFiles ") { "ok   $s takes ProgramData ($ProgramData) and Program Files ($ProgramFiles) from HKLM, not the environment" }
     else { $fail++; "FAIL $s must build its paths from HKLM ProgramData, ProgramFilesDir and the system Windows folder (got '$ProgramData', '$ProgramFiles', '$WinDir', $($defs.Count) defs)" }
+    $multi = @('$InstallDir', '$Cscli', '$ConfigDir', '$ConfigPath', '$hubScript' | Where-Object { $v = $_
+        @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq $v }.GetNewClosure(), $true)).Count -gt 1 })
+    if (-not $multi) { "ok   $s assigns its install paths once" } else { $fail++; "FAIL $s assigns $($multi -join ', ') more than once" }
     # `Join-Path $WinDir"x"` parses as one argument, so Join-Path prompts for ChildPath: every call needs Path and ChildPath.
     $badJoins = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Join-Path' }, $true) |
         Where-Object { @($_.CommandElements | Select-Object -Skip 1 | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }).Count -ne 2 } |
@@ -263,9 +269,22 @@ foreach ($s in 'install.ps1', 'uninstall.ps1') {
 Remove-Variable WinDir, ProgramData, ProgramFiles -ErrorAction SilentlyContinue
 # Each CrowdSec restart by the hub task leaves AppSec unreachable for ~20 s (passthrough: requests pass uninspected). A fixed
 # 03:00 start would make that window predictable; the task also runs powershell.exe by full path, not through PATH.
-if ($iText -match 'New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay \(New-TimeSpan -Hours [1-9]\)' -and
-    $iText -match "New-ScheduledTaskAction -Execute \(Join-Path \`$WinDir 'System32\\WindowsPowerShell\\v1\.0\\powershell\.exe'\)") { 'ok   install.ps1 hub task starts at a random time and runs powershell.exe by full path' }
-else { $fail++; 'FAIL install.ps1 hub task needs -RandomDelay on its daily trigger and the full powershell.exe path' }
+$cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+$trig = @($cmds | Where-Object { $_.GetCommandName() -eq 'New-ScheduledTaskTrigger' })
+$act = @($cmds | Where-Object { $_.GetCommandName() -eq 'New-ScheduledTaskAction' })
+if ($trig.Count -eq 1 -and $trig[0].Extent.Text -match '-RandomDelay \(New-TimeSpan -Hours [1-9]\)$' -and
+    $act.Count -eq 1 -and $act[0].Extent.Text -match "^New-ScheduledTaskAction -Execute \(Join-Path \`$WinDir 'System32\\WindowsPowerShell\\v1\.0\\powershell\.exe'\) ") { 'ok   install.ps1 hub task starts at a random time and runs powershell.exe by full path' }
+else { $fail++; 'FAIL install.ps1 hub task needs one trigger with -RandomDelay and one action running the full powershell.exe path' }
+# SYSTEM runs the hub script: folder and script get the admin-only ACL. It tests the config before a restart and logs a failed one.
+$hubAt = $iText.IndexOf('$hubTouched = $true')
+if ($iText.IndexOf('Set-LockedAcl $InstallDir -Directory') -in 0..$hubAt -and $iText.IndexOf('Set-LockedAcl $hubScript') -gt $hubAt -and
+    $iText.IndexOf('Set-LockedAcl $hubScript') -lt $iText.LastIndexOf('Register-ScheduledTask -TaskName') -and
+    $iText.IndexOf('& ''$Crowdsec'' -c ''$CrowdsecConfig'' -t *> `$null') -in ($hubAt + 1)..$iText.IndexOf('Restart-Service crowdsec') -and
+    $iText.IndexOf('if (`$LASTEXITCODE -ne 0) { Stop-WithEvent ''crowdsec -t rejects') -in ($hubAt + 1)..$iText.IndexOf('Restart-Service crowdsec')) { 'ok   install.ps1 locks the hub script''s ACL and the script tests the config before restarting CrowdSec' }
+else { $fail++; 'FAIL install.ps1 must lock the hub folder and script ACL before registering the task, and test the config (crowdsec -t) before Restart-Service' }
+# The checked source DLL bytes are installed, never a second read of the source.
+if ($iText -notmatch 'Copy-Item[^\r\n]*\$t\.src' -and $iText -match '\$t\.bytes = Assert-PeDll \$t\.src' -and $iText -match '\[IO\.File\]::WriteAllBytes\(\$t\.dst, \$t\.bytes\)') { 'ok   install.ps1 installs the DLL bytes it checked' }
+else { $fail++; 'FAIL install.ps1 must install the DLL bytes Assert-PeDll checked, not copy the source again' }
 if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
 else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
 

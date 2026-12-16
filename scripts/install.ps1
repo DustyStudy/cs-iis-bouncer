@@ -46,10 +46,13 @@ $ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
+$Crowdsec   = Join-Path $ProgramFiles 'CrowdSec\crowdsec.exe'
+$CrowdsecConfig = Join-Path $ProgramData 'CrowdSec\config\config.yaml'
 $TaskName   = 'CrowdSec hub upgrade'
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
+if (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig)) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
 # IIS Shared Configuration: appcmd and Microsoft.Web.Administration would register the module in the farm's shared
 # applicationHost.config, but the DLLs are copied to this server only; every other node's app pools would fail (503).
 function Test-SharedConfig([string]$Path) {
@@ -72,12 +75,14 @@ function Assert-PeDll([string]$Path, [int]$Machine) {
     $m = [BitConverter]::ToUInt16($b, $pe + 4)
     if ($m -ne $Machine) { throw ('{0} is built for machine 0x{1:X4}, expected 0x{2:X4}.' -f $Path, $m, $Machine) }
     if (-not ([BitConverter]::ToUInt16($b, $pe + 22) -band 0x2000)) { throw "$Path is not a DLL." }
+    , $b
 }
 $Targets = @(@{ arch = 'x64'; dir = 'System32'; machine = 0x8664 }, @{ arch = 'x86'; dir = 'SysWOW64'; machine = 0x14C })
 foreach ($t in $Targets) {
     $t.src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
     $t.dst = Join-Path $WinDir "$($t.dir)\inetsrv\crowdsec-iis-bouncer.dll"
-    Assert-PeDll $t.src $t.machine
+    # Installed from these bytes, not copied later: the source folder may be one another user can write to.
+    $t.bytes = Assert-PeDll $t.src $t.machine
     # A .bak that differs from the installed DLL is either an incomplete rollback's restore source or the old DLL
     # left by an install that committed but skipped cleanup (IIS did not start, or it was interrupted). The
     # transaction below would delete it, so the admin decides. One equal to the DLL is a stale copy.
@@ -385,7 +390,7 @@ max_body_bytes: 65536
         if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
     }
     $dllsTouched = $true
-    foreach ($t in $Targets) { if (Test-Path -LiteralPath (Split-Path $t.dst)) { Copy-Item -LiteralPath $t.src $t.dst -Force } }
+    foreach ($t in $Targets) { if (Test-Path -LiteralPath (Split-Path $t.dst)) { [IO.File]::WriteAllBytes($t.dst, $t.bytes) } }
 
     foreach ($n in $Name, "${Name}32") {  # ${Name}32: entry from earlier prototype installs
         Remove-AppCmdEntry system.webServer/modules $n
@@ -416,23 +421,38 @@ max_body_bytes: 65536
     #    only the hub script needs restoring; the whole install is rolled back.
     $installDirExisted = Test-Path -LiteralPath $InstallDir
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
+    # SYSTEM runs the hub script: folder and script get the admin-only ACL, whatever an existing folder had (not rolled back).
+    Assert-NoLink $InstallDir, $hubScript
+    Set-LockedAcl $InstallDir -Directory
     $hubExisted = Test-Path -LiteralPath $hubScript
     $prevHub = $null
     if ($hubExisted) { $prevHub = [IO.File]::ReadAllBytes($hubScript) }
     $hubTouched = $true
     @"
-# Restart CrowdSec only when the upgrade changed something: a restart briefly leaves sites uninspected.
+# Restart CrowdSec only when the upgrade changed something: a restart leaves AppSec down for ~20 s (passthrough
+# lets requests through uninspected). Only with a config it can load, and an error event if it does not come back.
+function Stop-WithEvent([string]`$Message) {
+    Write-EventLog -LogName 'CrowdSec IIS Bouncer' -Source crowdsec-iis-bouncer -EventId 1005 -EntryType Error -Message "CrowdSec hub upgrade: `$Message"
+    exit 1
+}
 & '$Cscli' hub update
 `$before = & '$Cscli' hub list -o raw | Out-String
 & '$Cscli' hub upgrade
 `$after = & '$Cscli' hub list -o raw | Out-String
-if (`$before -ne `$after) { Restart-Service crowdsec }
+if (`$before -eq `$after) { exit 0 }
+& '$Crowdsec' -c '$CrowdsecConfig' -t *> `$null
+if (`$LASTEXITCODE -ne 0) { Stop-WithEvent 'crowdsec -t rejects the upgraded config; CrowdSec was not restarted and runs the old rules. Fix the hub items (cscli hub list) before CrowdSec restarts, or it will not start.' }
+Restart-Service crowdsec
+for (`$i = 0; `$i -lt 60 -and (Get-Service crowdsec).Status -ne 'Running'; `$i++) { Start-Sleep 1 }
+if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did not start after the upgrade: AppSec is down and requests get appsec_failure_action.' }
 "@ | Set-Content -Encoding UTF8 $hubScript
+    Assert-NoLink $hubScript
+    Set-LockedAcl $hubScript
     $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
-    # A restart leaves AppSec unreachable for ~20 s (passthrough lets requests through): a random start keeps that window unpredictable.
+    # Each run starts at another random time, so an outage does not come at a fixed hour (it can still be noticed once it starts).
     $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-    Write-Host "Scheduled task '$TaskName' runs daily at 03:00"
+    Write-Host "Scheduled task '$TaskName' runs daily at a random time between 03:00 and 07:00"
     $installed = $true
 } catch {
     Write-Warning "Install failed, restoring what it changed: $_"
