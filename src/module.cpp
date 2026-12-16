@@ -590,24 +590,24 @@ private:
         LONG64 now = static_cast<LONG64>(GetTickCount64());
         unsigned status = 0;
         std::string ct = Known(raw, HttpHeaderContentType);
+        // What AppSec inspects of the body: a body cut short (max_body_bytes, read stop) without a trailing partial
+        // UTF-8 character, on which Go's XML reader would fail; the application still gets every byte.
+        std::string_view seen(static_cast<const char*>(body), bodyLen);
+        if (bodyCut) seen = seen.substr(0, csb::Utf8CutLength(seen));
         // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
         // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
         // bytes and would see nothing, so a charset it cannot read is a detection.
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
         bool badCharset = (hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
-                          (bodyLen && csb::UnsafeBodyEncoding(
-                                          std::string_view(static_cast<const char*>(body), bodyLen)));
+                          (!seen.empty() && csb::UnsafeBodyEncoding(seen));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
         // files; a multipart body not in the canonical form browsers send is a detection.
         bool badMultipart =
-            hasBody && csb::UnsafeMultipart(ct, bodyLen ? std::string_view(static_cast<const char*>(body), bodyLen)
-                                                        : std::string_view(),
-                                            bodyCut);
+            hasBody && csb::UnsafeMultipart(ct, seen, bodyCut);
         // A JSON or XML body AppSec's parser fails on, stops in or splits differently from ASP.NET's would hide its
         // fields from AppSec's rules: judged on the raw body (the form copy is for forms only).
         bool badStructure =
-            hasBody && bodyLen &&
-            csb::UnsafeStructuredBody(ct, std::string_view(static_cast<const char*>(body), bodyLen), bodyCut);
+            hasBody && !seen.empty() && csb::UnsafeStructuredBody(ct, seen, bodyCut);
         // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
         bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
         // A form or JSON to classic ASP.NET, JSON or XML to ASP.NET Core: AppSec can read it only one way.
@@ -624,14 +624,14 @@ private:
         // cuts the joined pairs off its end ("partial") or skips the body ("allow"); and building it can run a
         // 32-bit pool out of memory: a copy over FormCopyLimit, or one that cannot be built, is a detection.
         const void* inspect = body;
-        DWORD inspectLen = bodyLen;
+        DWORD inspectLen = static_cast<DWORD>(seen.size());
         std::string form;
         bool badCopy = false;
-        if (bodyLen && !localReject && csb::IsFormUrlencoded(ct)) {
+        if (!seen.empty() && !localReject && csb::IsFormUrlencoded(ct)) {
             size_t q = ri.uri.find('?');
             std::string_view query = q == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(q + 1);
             try {
-                badCopy = !csb::FormCopy(std::string_view(static_cast<const char*>(body), bodyLen), query, headers,
+                badCopy = !csb::FormCopy(seen, query, headers,
                                          csb::FormCopyLimit(g_cfg.max_body_bytes), &form);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
