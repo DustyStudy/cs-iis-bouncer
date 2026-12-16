@@ -894,6 +894,264 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
     }
 }
 
+namespace {
+constexpr size_t kBad = std::string_view::npos, kCut = kBad - 1;  // a token that is invalid, or ends with the input
+
+// Past the JSON string at s[i] ('"'): no control byte, only RFC 8259 escapes.
+size_t SkipJsonString(std::string_view s, size_t i) {
+    for (++i; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '"') return i + 1;
+        if (c < 0x20) return kBad;
+        if (c != '\\') continue;
+        if (++i == s.size()) return kCut;
+        if (s[i] == 'u') {
+            for (int k = 0; k < 4; ++k)
+                if (++i == s.size()) return kCut;
+                else if (HexVal(s[i]) < 0) return kBad;
+        } else if (std::string_view("\"\\/bfnrt").find(s[i]) == std::string_view::npos) {
+            return kBad;
+        }
+    }
+    return kCut;
+}
+
+// Past the JSON number or literal at s[i]; the caller checks what follows.
+size_t SkipJsonScalar(std::string_view s, size_t i) {
+    const size_t n = s.size();
+    for (std::string_view lit : {"true", "false", "null"}) {
+        size_t k = 0;
+        while (k < lit.size() && i + k < n && s[i + k] == lit[k]) ++k;
+        if (k == lit.size()) return i + k;
+        if (k) return i + k == n ? kCut : kBad;  // the first letters differ, so this was the literal
+    }
+    auto digits = [&s, n](size_t j) {
+        while (j < n && s[j] >= '0' && s[j] <= '9') ++j;
+        return j;
+    };
+    size_t j = i + (s[i] == '-');
+    if (j == n) return kCut;
+    if (s[j] == '0') ++j;
+    else if (s[j] >= '1' && s[j] <= '9') j = digits(j);
+    else return kBad;
+    if (j < n && s[j] == '.') {
+        size_t d = digits(++j);
+        if (d == j) return d == n ? kCut : kBad;
+        j = d;
+    }
+    if (j < n && (s[j] == 'e' || s[j] == 'E')) {
+        if (++j < n && (s[j] == '+' || s[j] == '-')) ++j;
+        size_t d = digits(j);
+        if (d == j) return d == n ? kCut : kBad;
+        j = d;
+    }
+    return j;
+}
+
+// Coraza (gjson) reads only strict JSON: on anything else it reports an error and fills no or few ARGS, and the
+// request goes on. It also flattens the body into "json.a.0.b" = value entries and stops at 8x the body's length
+// (at least 4096 bytes); that size is counted here from the raw lengths, which only overstates it.
+bool UnsafeJson(std::string_view s, bool truncated) {
+    const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
+    struct Level {
+        bool object;
+        size_t path, count;  // the container's flattened key length, its members so far
+    };
+    std::vector<Level> stack;
+    size_t i = 0, total = 0, path = 4;  // "json"
+    auto ws = [&] {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+    };
+    auto digitCount = [](size_t v) {
+        size_t d = 1;
+        while (v >= 10) v /= 10, ++d;
+        return d;
+    };
+    ws();
+    if (i == n) return false;  // nothing that could hide a field
+    for (;;) {
+        // A value at the key of length path.
+        ws();
+        if (i == n) return !truncated;
+        char c = s[i];
+        bool opened = false;  // a non-empty container: its first member comes next
+        if (c == '{' || c == '[') {
+            if (stack.size() >= 1000) return true;  // Coraza's depth limit is 1024
+            stack.push_back({c == '{', path, 0});
+            ++i;
+            ws();
+            if (i == n) return !truncated;
+            opened = s[i] != (c == '{' ? '}' : ']');
+            if (!opened) {  // empty: no entry
+                ++i;
+                stack.pop_back();
+            }
+        } else {
+            size_t e = c == '"' ? SkipJsonString(s, i) : SkipJsonScalar(s, i);
+            if (e == kBad) return true;
+            if (e == kCut) return !truncated;
+            size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
+            total += (stack.empty() ? 11 : path) + len;  // a scalar root is "json.0" plus a length entry "json"=1
+            i = e;
+        }
+        // After a value: ',' or the container's end, which is itself a value of the level above.
+        while (!opened) {
+            if (total > budget) return true;
+            ws();
+            if (stack.empty()) return i != n;
+            if (i == n) return !truncated;
+            Level& top = stack.back();
+            ++top.count;
+            if (s[i] == ',') {
+                ++i;
+                break;
+            }
+            if (s[i] != (top.object ? '}' : ']')) return true;
+            ++i;
+            if (!top.object) total += top.path + digitCount(top.count);  // the array's length entry
+            stack.pop_back();
+        }
+        // The next member: an array's index or an object's "key":.
+        Level& top = stack.back();
+        if (!top.object) {
+            path = top.path + 1 + digitCount(top.count);
+            continue;
+        }
+        ws();
+        if (i == n) return !truncated;
+        if (s[i] != '"') return true;
+        size_t e = SkipJsonString(s, i);
+        if (e == kBad) return true;
+        if (e == kCut) return !truncated;
+        path = top.path + 1 + (e - i - 2);
+        i = e;
+        ws();
+        if (i == n) return !truncated;
+        if (s[i++] != ':') return true;
+    }
+}
+
+// XML 1.0's Char production, which Go's decoder enforces on text and attributes (raw or as &#N;) even when not Strict.
+bool XmlChar(unsigned long c) {
+    return c == 0x9 || c == 0xA || c == 0xD || (c >= 0x20 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) ||
+           (c >= 0x10000 && c <= 0x10FFFF);
+}
+
+// Go's procInst: the value of the first `param=` followed by a quote, else "".
+std::string_view GoProcInst(std::string_view s, std::string_view param) {
+    for (size_t i = 0;;) {
+        size_t k = s.find(param, i);
+        if (k == std::string_view::npos || k + param.size() + 1 >= s.size()) return {};
+        if (s[k + param.size()] != '=') {
+            i = k + 1;
+            continue;
+        }
+        char q = s[k + param.size() + 1];
+        i = k + param.size() + 2;
+        if (q != '"' && q != '\'') continue;
+        size_t e = s.find(q, i);
+        return e == std::string_view::npos ? std::string_view() : s.substr(i, e - i);
+    }
+}
+
+// Coraza reads XML with Go's encoding/xml (Strict off, HTML auto-close and entities) and, on any error, fills no
+// XML field at all; it also keeps each text or CDATA piece as its own value, where .NET's readers join the text of
+// an element across comments, processing instructions and CDATA.
+bool UnsafeXml(std::string_view s, bool truncated) {
+    const size_t n = s.size(), npos = std::string_view::npos;
+    // UTF-8 as Go decodes it (no overlong form, surrogate or code point over U+10FFFF), XML characters only.
+    for (size_t i = 0; i < n;) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        if (!len) return true;
+        if (i + len > n) {  // cut inside a character
+            if (!truncated) return true;
+            break;
+        }
+        unsigned long cp = len == 1 ? c : c & (0x7F >> len);
+        for (size_t k = 1; k < len; ++k) {
+            unsigned char t = static_cast<unsigned char>(s[i + k]);
+            if ((t & 0xC0) != 0x80) return true;
+            cp = cp << 6 | (t & 0x3F);
+        }
+        if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || !XmlChar(cp)) return true;
+        i += len;
+    }
+    for (size_t a = s.find("&#"); a != npos; a = s.find("&#", a + 2)) {
+        size_t j = a + 2;
+        bool hex = j < n && s[j] == 'x';
+        j += hex;
+        unsigned long v = 0;
+        size_t d = j;
+        for (; j < n && (hex ? HexVal(s[j]) >= 0 : s[j] >= '0' && s[j] <= '9'); ++j)
+            v = (std::min)(v * (hex ? 16 : 10) + HexVal(s[j]), 0x110000ul);
+        if (j > d && j < n && s[j] == ';' && !XmlChar(v)) return true;  // Go fails; .NET's readers take it
+    }
+    static const char* const kAutoClose[] = {"basefont", "br",  "area",    "link", "img",  "param", "hr",
+                                             "input",    "col", "frame",   "isindex", "base", "meta"};
+    int pieces = 0;  // text pieces (non-blank text, CDATA) since the last tag: .NET joins them, Coraza does not
+    for (size_t i = 0; i < n;) {
+        if (s[i] != '<') {
+            size_t e = (std::min)(s.find('<', i), n);
+            if (s.substr(i, e - i).find_first_not_of(" \t\r\n") != npos && ++pieces > 1) return true;
+            i = e;
+            continue;
+        }
+        std::string_view r = s.substr(i);
+        auto starts = [&r, truncated](std::string_view p) {
+            if (r.substr(0, p.size()) == p) return 1;
+            return truncated && r.size() < p.size() && p.substr(0, r.size()) == r ? -1 : 0;  // cut inside p
+        };
+        int comment = starts("<!--"), cdata = starts("<![CDATA[");
+        if (comment < 0 || cdata < 0) break;
+        if (comment || cdata) {
+            size_t e = s.find(comment ? "-->" : "]]>", i + (comment ? 4 : 9));
+            if (cdata && ++pieces > 1) return true;
+            if (e == npos) break;
+            i = e + 3;
+            continue;
+        }
+        if (r.substr(0, 2) == "<!") return true;  // DOCTYPE and its entities: XmlDocument expands them, Go does not
+        if (r.substr(0, 2) == "<?") {
+            size_t e = s.find("?>", i + 2);
+            if (e == npos) break;
+            std::string_view pi = s.substr(i + 2, e - i - 2);
+            size_t t = pi.find_first_of(" \t\r\n");
+            if (pi.substr(0, t) == "xml") {  // Go checks every <?xml?>, not just the declaration
+                std::string_view ver = GoProcInst(pi, "version"), enc = GoProcInst(pi, "encoding");
+                if ((!ver.empty() && ver != "1.0") || (!enc.empty() && Lower(std::string(enc)) != "utf-8")) return true;
+            }
+            i = e + 2;
+            continue;
+        }
+        // A tag, up to '>' outside quotes.
+        pieces = 0;
+        size_t j = i + 1;
+        for (char q = 0; j < n && (q || s[j] != '>'); ++j)
+            if (q ? s[j] == q : s[j] == '"' || s[j] == '\'') q = q ? 0 : s[j];
+        if (j == n) break;
+        if (s[i + 1] != '/' && s[j - 1] != '/') {
+            // Go's HTML mode closes these as soon as they open: an end tag after content then fails the document.
+            std::string_view name = s.substr(i + 1, j - i - 1);
+            name = name.substr(0, name.find_first_of(" \t\r\n/"));
+            name = name.substr(name.find(':') + 1);  // the local name (npos + 1 == 0)
+            for (const char* a : kAutoClose)
+                if (Lower(std::string(name)) == a) return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+}  // namespace
+
+bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated) {
+    if (body.empty()) return false;
+    std::string sent = Trim(AppsecContentType(Trim(contentType)));
+    if (StartsWithI(sent, "application/json")) return UnsafeJson(body, truncated);
+    if (StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml")) return UnsafeXml(body, truncated);
+    return false;
+}
+
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
     return !chunked && bodyLen < contentLength;
 }

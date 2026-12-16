@@ -1,0 +1,2 @@
+’application/soap+xml
+<!DOCTYPE a [<!ENTITY e "x">]><a>sa<!--x-->ml&#1;<input>x</input>é
