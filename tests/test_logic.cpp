@@ -155,6 +155,16 @@ int main() {
     CHECK(NeedsCookedCheck("/Telerik.Web.UI.WebResource%u002Eaxd", "/Telerik.Web.UI.WebResource.axd"));
     CHECK(NeedsCookedCheck("/api\\..\\x/handler.axd", "/x/handler.axd"));
     CHECK(NeedsCookedCheck("/a/./b", "/a/b"));
+    // HandlerPath: ASP.NET runs the first handler segment and reads the rest as PATH_INFO.
+    CHECK(HandlerPath("/upload.aspx/a") == "/upload.aspx");
+    CHECK(HandlerPath("/Telerik.Web.UI.WebResource.axd/") == "/Telerik.Web.UI.WebResource.axd");
+    CHECK(HandlerPath("/v1.0/upload.aspx/x/y") == "/v1.0/upload.aspx");
+    CHECK(HandlerPath("/a/B.AsMx/x") == "/a/B.AsMx" && HandlerPath("/s.svc/js") == "/s.svc");
+    CHECK(HandlerPath("/a.ashx/b.aspx/c") == "/a.ashx");
+    for (const char* x : {"/x.cshtml/p", "/x.vbhtml/p", "/x.rem/p", "/x.soap/p", "/x.axd/p"})
+        CHECK(HandlerPath(x) == std::string(x).substr(0, std::string(x).size() - 2));
+    CHECK(HandlerPath("/a/b.aspx") == "/a/b.aspx" && HandlerPath("/x.aspxfoo/y") == "/x.aspxfoo/y");
+    CHECK(HandlerPath("/") == "/" && HandlerPath("") == "" && HandlerPath("/a/b/c") == "/a/b/c");
     CHECK(!NeedsCookedCheck("/a/b.aspx", "/a/b.aspx"));
     CHECK(!NeedsCookedCheck("/a%2Fb%41%c3%a9", "/a/bA\xC3\xA9"));
     CHECK(NeedsCookedCheck("/a\\b", "/a/b"));  // AppSec must also see the '/' form http.sys routes on

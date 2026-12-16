@@ -142,6 +142,12 @@ std::string PercentEncodePath(const std::string& utf8);
 // from the cooked path: then path-anchored rules must also see the cooked form.
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
 
+// The cooked path cut right after its first segment ending (ASCII case-insensitive) in an ASP.NET handler
+// extension (.aspx .asmx .ashx .axd .svc .cshtml .vbhtml .rem .soap) when more follows it: ASP.NET runs that
+// handler and reads the rest as PATH_INFO ("/upload.aspx/a" runs /upload.aspx), so rules anchored on the
+// handler's path must see it. Otherwise cookedUtf8 unchanged.
+std::string HandlerPath(const std::string& cookedUtf8);
+
 enum class Verdict { Allow, Block, Failure };
 // Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict. 431 (headers too large
 // for AppSec) blocks: it would otherwise be a failure any client can force by sending large headers.
