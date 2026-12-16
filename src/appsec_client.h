@@ -12,7 +12,8 @@ namespace csb {
 // WINHTTP_FLAG_ASYNC, and returns its HTTP status, or 0 with the WinHTTP error in *err.
 // The whole call (connect, send, receive) ends by `deadline` (a GetTickCount64 value) plus the
 // time to cancel: a deadline passed while connecting is ERROR_WINHTTP_CANNOT_CONNECT (the engine is
-// not there), any other is ERROR_WINHTTP_TIMEOUT.
+// not there), any other is ERROR_WINHTTP_TIMEOUT. A header block WinHTTP refuses (a char it cannot
+// narrow, a line over 64 KB, a repeated single-value header) is ERROR_INVALID_PARAMETER.
 unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, const std::wstring& headers,
                     const void* body, DWORD bodyLen, ULONGLONG deadline, DWORD* err);
 
