@@ -17,4 +17,9 @@ namespace csb {
 unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, const std::wstring& headers,
                     const void* body, DWORD bodyLen, ULONGLONG deadline, DWORD* err);
 
+// True when the open file `f` (opened with READ_CONTROL and FILE_FLAG_OPEN_REPARSE_POINT) is not a link, is
+// owned by BUILTIN\Administrators, SYSTEM or TrustedInstaller, and lets no one else write it: the only config
+// the module trusts (install.ps1 Assert-TrustedOwner and its protected ACL).
+bool TrustedConfigFile(HANDLE f);
+
 }  // namespace csb

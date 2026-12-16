@@ -6,6 +6,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <atomic>
 #include <cstdio>
@@ -30,7 +32,9 @@ static int g_fails = 0;
 #endif
 
 // Overshoot allowed past the deadline: GetTickCount64 granularity (about 16 ms) plus cancelling.
-const double kSlackMs = 100;
+// Covers scheduler stalls on loaded or instrumented (CodeQL) runners; still far below WinHTTP's own
+// fallbacks (2 s SYN retries, 30 s+ default timeouts), which is what the bound catches.
+const double kSlackMs = 250;
 
 enum class Mode {
     Fast,          // reads the request, answers 200 at once
@@ -193,8 +197,11 @@ int main() {
     {
         Server sv;
         Start(&sv, Mode::Fast);
-        Result r = Call("fast GET", L"127.0.0.1", sv.port, 0, t);
-        CHECK(r.status == 200 && r.err == 0 && InBounds(r, t));
+        // Unchecked warm-up: a fresh process's first connect on a CI runner has stalled 0.4-2 s (scan/monitor
+        // agents), which no deadline check should measure.
+        Call("warm-up", L"127.0.0.1", sv.port, 0, 10000);
+        Result r = Call("fast GET", L"127.0.0.1", sv.port, 0, 2000);  // a success test, not a bound test
+        CHECK(r.status == 200 && r.err == 0 && InBounds(r, 2000));
         r = Call("fast 1 MB POST", L"127.0.0.1", sv.port, 1 << 20, 2000);
         CHECK(r.status == 200 && r.err == 0);
         // A deadline already gone (the second, cooked-path call after a slow first one) sends nothing.
@@ -285,6 +292,80 @@ int main() {
         // Unreachable host (TEST-NET-1, RFC 5737): no answer, or an immediate unreachable error.
         r = Call("unreachable host 192.0.2.1", L"192.0.2.1", 7422, 0, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+    }
+
+    // Config file (L3-8): refused when owned by a plain user, when admin-owned but writable by others (also via
+    // a hard link), and when a symlink; trusted when admin-owned with install.ps1's ACL, and kernel32.dll.
+    {
+        auto trusted = [](const std::wstring& p) {
+            HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            bool t = h != INVALID_HANDLE_VALUE && csb::TrustedConfigFile(h);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            return t;
+        };
+        auto setSd = [](const std::wstring& p, SECURITY_INFORMATION si, PSID owner, PACL dacl) {
+            // Share everything: a scanner may still hold the file (or a new hard link to it) open.
+            // Ask only for the rights this step needs (once Administrators owns the file, WRITE_OWNER may be
+            // gone); SetSecurityInfo reads the current descriptor for a DACL change, hence READ_CONTROL.
+            DWORD access = READ_CONTROL | (si & OWNER_SECURITY_INFORMATION ? WRITE_OWNER : 0) |
+                           (si & DACL_SECURITY_INFORMATION ? WRITE_DAC : 0);
+            HANDLE h = CreateFileW(p.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, 0, nullptr);
+            DWORD e = h == INVALID_HANDLE_VALUE ? GetLastError()
+                                                : SetSecurityInfo(h, SE_FILE_OBJECT, si, owner, nullptr, dacl, nullptr);
+            if (e != ERROR_SUCCESS)
+                std::printf("setSd %s error %lu (si=0x%lx)\n", h == INVALID_HANDLE_VALUE ? "open" : "set", e, si);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            return e == ERROR_SUCCESS;
+        };
+        wchar_t dir[MAX_PATH], tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, dir);
+        GetTempFileNameW(dir, L"csb", 0, tmp);
+        std::wstring file = tmp, link = file + L".lnk", sym = file + L".sym";
+        HANDLE tok = nullptr;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok);
+        alignas(TOKEN_USER) BYTE buf[256];
+        DWORD n = 0;
+        GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &n);
+        CloseHandle(tok);
+        CHECK(setSd(file, OWNER_SECURITY_INFORMATION, reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, nullptr));
+        CHECK(!trusted(file));
+        // Elevated (CI) only: a filtered token cannot make Administrators the owner.
+        BYTE admins[SECURITY_MAX_SID_SIZE];
+        DWORD size = sizeof(admins);
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size);
+        bool elevated = setSd(file, OWNER_SECURITY_INFORMATION, admins, nullptr);
+        if (elevated) {
+            CHECK(!trusted(file));  // still has the temp folder's inherited ACL: this user can write it
+            CHECK(CreateHardLinkW(link.c_str(), file.c_str(), nullptr));
+            CHECK(!trusted(link));
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            PACL dacl = nullptr;
+            BOOL present = FALSE, defaulted = FALSE;
+            CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;IS)",
+                                                                       SDDL_REVISION_1, &sd, nullptr) &&
+                  GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted));
+            CHECK(setSd(file, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, dacl));
+            LocalFree(sd);
+            CHECK(trusted(file));
+            DeleteFileW(link.c_str());
+        }
+        wchar_t sys[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        std::wstring k32 = std::wstring(sys) + L"\\kernel32.dll";
+        CHECK(trusted(k32));
+        // A symlink needs the privilege (elevated) or Developer Mode; skipped without either.
+        bool symlink = CreateSymbolicLinkW(sym.c_str(), k32.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+        if (symlink) {
+            CHECK(!trusted(sym));
+            DeleteFileW(sym.c_str());
+        }
+        DeleteFileW(file.c_str());
+        std::printf("config file: user-owned refused, kernel32.dll trusted%s%s\n",
+                    elevated ? ", admin-owned writable/hard link refused, locked ACL trusted"
+                             : " (not elevated: admin-owned cases skipped)",
+                    symlink ? ", symlink refused" : " (no symlink privilege: skipped)");
     }
 
     WSACleanup();
