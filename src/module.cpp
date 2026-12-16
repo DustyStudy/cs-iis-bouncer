@@ -656,7 +656,7 @@ private:
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
-            // may have made it fail on purpose). A 403 from either call blocks; otherwise a failure
+            // may have made it fail on purpose). A block (403, 431) from any call blocks; otherwise a failure
             // of either call is a failure; otherwise the request is allowed.
             // ASP.NET also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the
             // cooked path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
@@ -666,7 +666,9 @@ private:
             std::string handler = csb::HandlerPath(cooked);
             bool reached = status != 0;
             for (const std::string* alt : {&cooked, &handler}) {
-                if (status == 403 || localReject || alt->empty() || !csb::NeedsCookedCheck(rawPath, *alt)) continue;
+                if (csb::MapStatus(status) == csb::Verdict::Block || localReject || alt->empty() ||
+                    !csb::NeedsCookedCheck(rawPath, *alt))
+                    continue;
                 if (alt == &handler && handler == cooked) continue;  // already sent
                 csb::RequestInfo rc = ri;
                 rc.uri = csb::PercentEncodePath(*alt) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
@@ -677,7 +679,7 @@ private:
                 unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, reached,
                                                      &localReject, &timedOut);
                 reached |= cookedStatus != 0;
-                if (cookedStatus == 403 || status == 200) status = cookedStatus;
+                if (csb::MapStatus(cookedStatus) == csb::Verdict::Block || status == 200) status = cookedStatus;
             }
             if (timedOut) *sentBytes = SIZE_MAX;
         }
