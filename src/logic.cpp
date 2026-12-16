@@ -368,6 +368,18 @@ std::string PercentEncodePath(const std::string& utf8) {
     return out;
 }
 
+std::string HandlerPath(const std::string& cooked) {
+    static const char* const kExt[] = {".aspx", ".asmx", ".ashx", ".axd", ".svc", ".cshtml", ".vbhtml", ".rem", ".soap"};
+    for (size_t b = 0, e; (e = cooked.find('/', b)) != std::string::npos; b = e + 1) {
+        std::string seg = Lower(cooked.substr(b, e - b));
+        for (const char* x : kExt) {
+            size_t n = std::char_traits<char>::length(x);
+            if (seg.size() >= n && seg.compare(seg.size() - n, n, x) == 0) return cooked.substr(0, e);
+        }
+    }
+    return cooked;  // the last segment has nothing after it
+}
+
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8) {
     std::string d;
     for (size_t i = 0; i < rawPath.size(); ++i) {

@@ -20,7 +20,7 @@ enum Target {
     kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
-    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kTargets
+    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kHandlerPath, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -85,6 +85,7 @@ void Run(uint8_t sel, std::string_view d) {
         UnsafeStructuredBody(std::string(ct), body, (sel & 0x80) != 0);
         break;
     }
+    case kHandlerPath: HandlerPath(s); break;
     case kPercentEncodePath: PercentEncodePath(s); break;
     case kNeedsCookedCheck: {
         auto [raw, cooked] = Split(d, std::string_view("\0", 1));
