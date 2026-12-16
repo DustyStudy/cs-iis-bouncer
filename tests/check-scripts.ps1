@@ -214,7 +214,8 @@ if ($fns['New-LockedFile']) {
             $a.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') { 'ok   New-LockedFile creates the file with the locked ACL' }
         else { $fail++; "FAIL New-LockedFile ACL: owner $($a.Owner), rules $($ids -join ',')" }
         Remove-Item $tmp
-    } else { 'skip New-LockedFile ACL check (not elevated)' }
+    } elseif ($env:GITHUB_ACTIONS) { $fail++; 'FAIL New-LockedFile ACL check skipped: the CI runner is not elevated' }
+    else { 'skip New-LockedFile ACL check (not elevated)' }
 }
 if ($fns['Write-ConfigFile']) {
     # A reader like w3wp (sharing read only) for 0.7 s: the write is retried until it is gone.
@@ -457,6 +458,56 @@ $nl = $iText.IndexOf('New-LockedFile $ConfigPath')
 $ct = $iText.IndexOf('$configTouched = $true')
 if ($nl -ge 0 -and $ct -gt $nl -and $iText -notmatch 'Remove-Item -LiteralPath \$ConfigPath' -and $iText -match '\[IO\.File\]::Delete\(\$ConfigPath\)') { 'ok   install.ps1 rollback deletes only a config file it created' }
 else { $fail++; 'FAIL install.ps1: set $configTouched after New-LockedFile, delete the config with [IO.File]::Delete only' }
+# Event Log exports go to the locked install folder (the rollback reg-imports them as SYSTEM), not the bouncers folder.
+$exp = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$f' -and $n.Right.Extent.Text -match 'eventlog-backup-' }, $true))
+$lockAt = $iText.IndexOf("    Set-LockedAcl `$InstallDir -Directory`n")
+if ($lockAt -lt 0) { $lockAt = $iText.IndexOf("    Set-LockedAcl `$InstallDir -Directory`r`n") }
+if ($exp.Count -eq 1 -and $exp[0].Right.Extent.Text -match '^Join-Path \$InstallDir "eventlog-backup-' -and $lockAt -ge 0 -and $lockAt -lt $exp[0].Extent.StartOffset) { 'ok   install.ps1 writes Event Log exports to the locked install folder' }
+else { $fail++; 'FAIL install.ps1 must write Event Log exports into $InstallDir after locking its ACL' }
+# -AppsecUrl and the HKLM paths go into one-line config values and single-quoted hub script paths.
+$urlIf = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match '^\$AppsecUrl -cnotmatch ' }
+if ($urlIf) {
+    $rx = $urlIf.Clauses[0].Item1.Find({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true).Value
+    $got = @('http://127.0.0.1:7422/', 'https://h:1/x', "http://a/`nlog_only: true", 'file:///c:/x', "http://a/'x", 'http://a/ #x' | ForEach-Object { $_ -cmatch $rx })
+} else { $got = @() }
+if (($got -join ',') -eq 'True,True,False,False,False,False') { 'ok   install.ps1 accepts only a single-line http(s) -AppsecUrl' } else { $fail++; "FAIL install.ps1 -AppsecUrl check: $($got -join ',')" }
+if (@($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match '\$Program(Data|Files)\.Contains\("''"\)' }, $true)).Count -eq 2) { 'ok   install.ps1 refuses a quote in the HKLM ProgramData/ProgramFilesDir paths' }
+else { $fail++; 'FAIL install.ps1 must refuse a single quote in ProgramData and ProgramFilesDir (the hub script single-quotes them)' }
+# A kept bouncers folder whose ACL lets others delete files there gets a warning: run the check on real ACLs.
+$weakAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$weak' }, $true)
+$trAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
+if ($weakAst -and $trAst) {
+    $weakOf = { param($ConfigDir) . ([scriptblock]::Create($trAst.Extent.Text)); . ([scriptblock]::Create($weakAst.Extent.Text)); $weak }
+    $wd = Join-Path ([IO.Path]::GetTempPath()) "weak-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $wd | Out-Null
+    $wa = New-Object Security.AccessControl.DirectorySecurity
+    $wa.SetAccessRuleProtection($true, $false)
+    $wa.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-18', 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    $wa.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    $wa.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    Set-Acl -LiteralPath $wd -AclObject $wa
+    $onWeak = @(& $weakOf $wd); $onPd = @(& $weakOf $env:ProgramData)
+    Remove-Item -LiteralPath $wd -Recurse -Force
+    if ($onWeak -contains 'S-1-5-32-545' -and -not $onPd) { 'ok   install.ps1 warns about a bouncers folder others may delete files in (not about the default ProgramData ACL)' }
+    else { $fail++; "FAIL install.ps1 weak folder check: Users Modify -> '$($onWeak -join ',')', ProgramData -> '$($onPd -join ',')'" }
+} else { $fail++; 'FAIL install.ps1: $weak or $trusted not found' }
+# uninstall.ps1 decides "still registered" from the appcmd listing: run it against a stand-in appcmd.
+$regIf = $uAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq 'Test-Path $AppCmd' }
+$regSet = $uAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$registered = \[bool\]\$left' }
+if ($regIf -and $regSet) {
+    $stub = Join-Path ([IO.Path]::GetTempPath()) "appcmd-$([guid]::NewGuid()).cmd"
+    Set-Content -LiteralPath $stub -Encoding Ascii -Value @(
+        '@if "%STUB%"=="fail" exit /b 1',
+        '@if "%STUB%"=="name" echo ^<add name="CrowdSecAppSecBouncer" image="x.dll" /^>',
+        '@if "%STUB%"=="dll" echo ^<add name="Other" image="C:\Windows\System32\inetsrv\crowdsec-iis-bouncer.dll" /^>',
+        '@exit /b 0')
+    $regOf = { param($mode) $env:STUB = $mode; $Name = 'CrowdSecAppSecBouncer'; $AppCmd = $stub; $left = @()
+        . ([scriptblock]::Create($regIf.Extent.Text + "`n" + $regSet.Extent.Text)) 6>$null; $registered }
+    $got = @('name', 'dll', 'fail', 'none' | ForEach-Object { & $regOf $_ })
+    Remove-Item Env:\STUB; Remove-Item -LiteralPath $stub
+    if (($got -join ',') -eq 'True,True,True,False') { 'ok   uninstall.ps1 counts the module registered when listed by name or DLL, or when appcmd fails' }
+    else { $fail++; "FAIL uninstall.ps1 registration check (name, dll, appcmd fails, absent): $($got -join ',')" }
+} else { $fail++; 'FAIL uninstall.ps1: registration check or $registered not found' }
 # uninstall.ps1 deletes in the config folder only when it and its parent are real admin-owned folders.
 $tf = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TrustedFolder' }, $true)
 $tr = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
@@ -466,12 +517,15 @@ else {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "tf-$([guid]::NewGuid())"
     $j = "$tmp-j"
     New-Item -ItemType Directory $tmp | Out-Null
+    $mine = "$tmp-mine"  # a folder the current user owns (users can create the bouncers folder)
+    New-Item -ItemType Directory $mine | Out-Null
+    $ma = Get-Acl -LiteralPath $mine; $ma.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User); Set-Acl -LiteralPath $mine -AclObject $ma
     cmd /c "mklink /J `"$j`" `"$env:windir`"" | Out-Null
-    $got = @((Test-TrustedFolder $env:windir), (Test-TrustedFolder $j), (Test-TrustedFolder (Join-Path $tmp 'none')), (Test-TrustedFolder $PSCommandPath))
-    if ((Test-Path -LiteralPath $j) -and ($got -join ',') -eq 'True,False,False,False') { 'ok   uninstall.ps1 Test-TrustedFolder refuses links, files and missing folders' }
-    else { $fail++; "FAIL uninstall.ps1 Test-TrustedFolder (windir, junction, missing, file): $($got -join ',')" }
+    $got = @((Test-TrustedFolder $env:windir), (Test-TrustedFolder $j), (Test-TrustedFolder (Join-Path $tmp 'none')), (Test-TrustedFolder $PSCommandPath), (Test-TrustedFolder $mine))
+    if ((Test-Path -LiteralPath $j) -and ($got -join ',') -eq 'True,False,False,False,False') { 'ok   uninstall.ps1 Test-TrustedFolder refuses links, files, missing and user-owned folders' }
+    else { $fail++; "FAIL uninstall.ps1 Test-TrustedFolder (windir, junction, missing, file, user-owned): $($got -join ',')" }
     cmd /c "rmdir `"$j`"" | Out-Null
-    Remove-Item -LiteralPath $tmp
+    Remove-Item -LiteralPath $tmp, $mine
 }
 if ($uText -match '\$regs = @\(if \(\$cfgDirOk\) \{ Get-ChildItem' -and $uText -match '(?m)^    if \(\$cfgDirOk\) \{[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,2}[^\r\n]*Get-Item -LiteralPath \$ConfigPath') {
     'ok   uninstall.ps1 deletes in the config folder only after Test-TrustedFolder'
