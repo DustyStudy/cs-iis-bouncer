@@ -1098,8 +1098,9 @@ size_t SkipJsonString(std::string_view s, size_t i) {
                 if (++i == s.size()) return kCut;
                 else if (HexVal(s[i]) < 0) return kBad;
                 else v = v * 16 + HexVal(s[i]);
-            // gjson takes the escape after a high surrogate as its pair, whatever it is, and drops it; .NET keeps it.
-            if (v >= 0xD800 && v <= 0xDBFF)
+            // gjson takes the escape after any surrogate as its pair, whatever it is, and drops it; .NET keeps it.
+            if (v >= 0xDC00 && v <= 0xDFFF) return kBad;  // a low surrogate never starts a pair
+            if (v >= 0xD800 && v <= 0xDBFF) {
                 for (size_t k = 0; k < 6; ++k) {
                     if (i + 1 + k == s.size()) return kCut;
                     char t = static_cast<char>(s[i + 1 + k] | 0x20);
@@ -1107,6 +1108,8 @@ size_t SkipJsonString(std::string_view s, size_t i) {
                             : k == 3 ? t >= 'c' && t <= 'f' : HexVal(s[i + 1 + k]) >= 0;
                     if (!ok) return kBad;
                 }
+                i += 6;  // past the low half, checked here
+            }
         } else if (std::string_view("\"\\/bfnrt").find(s[i]) == std::string_view::npos) {
             return kBad;
         }
@@ -1258,7 +1261,7 @@ std::string_view GoProcInst(std::string_view s, std::string_view param) {
 bool UnsafeXml(std::string_view s, bool truncated) {
     const size_t n = s.size(), npos = std::string_view::npos;
     // UTF-8 as Go decodes it (no overlong form, surrogate or code point over U+10FFFF), XML characters only.
-    bool midChar = false;  // truncated inside a character: Go fails on it in a tag, not in text, a comment or a PI
+    bool midChar = false;  // truncated inside a character: Go fails on it anywhere but in a comment or a PI
     for (size_t i = 0; i < n;) {
         unsigned char c = static_cast<unsigned char>(s[i]);
         size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
@@ -1308,14 +1311,14 @@ bool UnsafeXml(std::string_view s, bool truncated) {
             size_t e = s.find(comment ? "-->" : "]]>", i + (comment ? 4 : 9));
             if (cdata && ++pieces > 1) return true;
             if (e == npos && cdata) return true;  // Go fails at EOF inside CDATA, unlike an unclosed tag or comment
-            if (e == npos) break;
+            if (e == npos) return false;
             i = e + 3;
             continue;
         }
         if (r.substr(0, 2) == "<!") return true;  // DOCTYPE and its entities: XmlDocument expands them, Go does not
         if (r.substr(0, 2) == "<?") {
             size_t e = s.find("?>", i + 2);
-            if (e == npos) break;
+            if (e == npos) return false;
             std::string_view pi = s.substr(i + 2, e - i - 2);
             size_t t = pi.find_first_of(" \t\r\n");
             if (pi.substr(0, t) == "xml") {  // Go checks every <?xml?>, not just the declaration
@@ -1346,7 +1349,7 @@ bool UnsafeXml(std::string_view s, bool truncated) {
         }
         i = j + 1;
     }
-    return false;
+    return midChar;
 }
 }  // namespace
 

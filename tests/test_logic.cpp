@@ -933,7 +933,8 @@ int main() {
         CHECK(json("{\"a\":1,}", true) && json("{'a", true) && json("{\"a\" x", true));
         // gjson takes the escape after a high surrogate as its pair and drops it: \u0027 vanishes for AppSec.
         CHECK(json("{\"a\":\"\\ud800\\u0027 or 1=1\"}") && json("{\"a\":\"\\ud800x\"}") && json("{\"a\":\"\\uD800\\uE000\"}"));
-        CHECK(!json("{\"a\":\"\\ud83d\\ude00\\uDBFF\\uDFFF\"}") && !json("{\"a\":\"\\udc00\"}"));
+        CHECK(!json("{\"a\":\"\\ud83d\\ude00\\uDBFF\\uDFFF\"}"));
+        CHECK(json("{\"a\":\"\\udc00\"}") && json("{\"a\":\"\\udc00\\u0027 or 1=1\"}") && json("{\"\\uDFFF\\u0071\":1}"));
         CHECK(!json("{\"a\":\"\\ud800\\u", true) && !json("{\"a\":\"\\ud800", true) && json("{\"a\":\"\\ud800\\x", true));
         // Lane 4's L4-5: the array-length entries of 62 nested arrays pass Coraza's flatten budget; 61 do not.
         auto nest = [](int d) { return "{\"a\":" + std::string(d, '[') + std::string(d, ']') + ",\"VMwareSSOToken\":\"saml2\"}"; };
@@ -979,7 +980,7 @@ int main() {
         CHECK(xml("<a><b>x</b><c>&#1;</c></a>") && xml("<a>&#xFFFE;</a>") && xml("<a x='&#x1;'/>") && xml("<a>&#0;</a>"));
         CHECK(xml("<a>&#xD800;</a>") && xml("<a>&#x110000;</a>") && xml("<a>&#99999999999999999999;</a>"));
         CHECK(!xml("<a>&#9;&#10;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</a>") && !xml("<a>&#x;&#;&#X1;</a>"));
-        CHECK(!xml("<a>x</a>\xE2\x82", true) && xml("<a>x</a>\xE2\x82"));
+        CHECK(xml("<a>x</a>\xE2\x82", true) && xml("<a>x</a>\xE2\x82"));  // Go: "invalid UTF-8", not EOF
         // A DOCTYPE's entities: XmlDocument expands &e;, Go keeps "&e;".
         CHECK(xml("<!DOCTYPE a [<!ENTITY e \"saml2\">]><a>&e;</a>") && xml("<a/><!ENTITY x 'y'>"));
         // Text split by a comment, processing instruction or CDATA: .NET joins it, Coraza sees each piece alone.
@@ -1001,7 +1002,7 @@ int main() {
         for (size_t k = 1; k < soap.size(); ++k) CHECK(xml(soap.substr(0, k), true) == (k >= c0 && k < c1));
         CHECK(xml("<a>x</a><![CDATA[y") && xml("<a><![CDATA[y]]", true));
         CHECK(xml("<a><c x=\"\xC3", true) && xml("<a><c\xE2\x82", true));
-        CHECK(!xml("<a>t\xC3", true) && !xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
+        CHECK(xml("<a>t\xC3", true) && xml("<a>saml2</a>tail\xE4\xB8", true) &&!xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
         CHECK(!xml("<a>x</a><!", true) && !xml("<a>x</a><![CD", true) && xml("<a>x</a><!x", true));
         CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
     }
