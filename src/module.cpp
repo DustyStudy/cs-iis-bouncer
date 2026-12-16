@@ -178,6 +178,13 @@ bool ReadConfigFile(std::string* out, DWORD* err) {
         *err = GetLastError();
         return false;
     }
+    // A file a non-admin planted (bouncers\ may inherit ProgramData's Users:create) could point AppSec at
+    // the planter's listener: refuse it like an unreadable file (init failure, not "not configured").
+    if (!csb::TrustedOwner(f)) {
+        *err = ERROR_INVALID_OWNER;
+        CloseHandle(f);
+        return false;
+    }
     LARGE_INTEGER size;
     SetLastError(ERROR_INVALID_DATA);  // what a too-large file or a short read reports
     bool ok = GetFileSizeEx(f, &size) && size.QuadPart < 1024 * 1024;
@@ -208,7 +215,9 @@ void Init() {
         // is unknown, so the default failure action (passthrough) applies.
         g_initFailed = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
         Log(EVENTLOG_ERROR_TYPE, kEvConfig,
-            "cannot read config file (error " + std::to_string(err) + "); " +
+            "cannot read config file (error " + std::to_string(err) + ")" +
+                (err == ERROR_INVALID_OWNER ? " - its owner is not Administrators, SYSTEM or TrustedInstaller" : "") +
+                "; " +
                 (g_initFailed ? "bouncer init failed, default appsec_failure_action (passthrough) applies"
                               : "bouncer disabled, all requests pass"));
         return;
