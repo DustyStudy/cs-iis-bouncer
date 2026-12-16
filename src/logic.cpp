@@ -371,7 +371,8 @@ std::string PercentEncodePath(const std::string& utf8) {
 }
 
 std::string HandlerPath(const std::string& cooked) {
-    static const char* const kExt[] = {".aspx", ".asmx", ".ashx", ".axd", ".svc", ".cshtml", ".vbhtml", ".rem", ".soap"};
+    static const char* const kExt[] = {".aspx", ".asmx", ".ashx", ".axd", ".svc", ".cshtml", ".vbhtml", ".rem", ".soap",
+                                         ".cshtm", ".vbhtm", ".xamlx", ".xoml", ".rules"};  // Web Pages, WF/WCF activation
     for (size_t b = 0, e; (e = cooked.find('/', b)) != std::string::npos; b = e + 1) {
         std::string seg = Lower(cooked.substr(b, e - b));
         for (const char* x : kExt) {
