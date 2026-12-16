@@ -1,0 +1,212 @@
+# How it works
+
+This page explains what the module sends to CrowdSec AppSec and why. For the short version see the
+[README](../README.md); for what it cannot do see [Limits](limits.md).
+
+- [Request flow](#request-flow)
+- [Verdicts](#verdicts)
+- [Event log](#event-log)
+- [URI normalization](#uri-normalization)
+- [Request bodies](#request-bodies)
+- [Content-Type normalization](#content-type-normalization)
+- [Charsets](#charsets)
+- [Content-Encoding](#content-encoding)
+- [Reserved `X-Crowdsec-Appsec-*` headers](#reserved-x-crowdsec-appsec--headers)
+
+## Request flow
+
+A native IIS module (C++, no .NET dependency) hooks `RQ_BEGIN_REQUEST` at priority `FIRST`, so it
+runs before URL Rewrite site and application rules, authentication and ASP.NET (URL Rewrite global
+rules run earlier; see [Limits](limits.md#request-inspection)). For each request it calls the local
+CrowdSec AppSec engine ([protocol](https://docs.crowdsec.net/docs/appsec/protocol)) with the client
+IP, raw URI, host, verb, user agent, HTTP version, the client's headers and (up to
+`max_body_bytes`) the request body.
+
+When IIS's decoded path differs from the raw one (for example `%u002E`, `\`, `..`), AppSec is asked
+a second time with the decoded path, shown as `cooked_uri`, also when the first call failed. A 403
+from either call blocks.
+
+## Verdicts
+
+| AppSec answer | Result |
+|---|---|
+| 200 | Request continues. |
+| 403, or 431 (AppSec got more than 1 MB of headers, which only a client's own headers cause) | `log_only: true`: logged, request continues. `log_only: false`: client gets 403. |
+| Any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the [circuit breaker](limits.md#failure-handling) | `appsec_failure_action` (default `passthrough`; `ban` blocks unless `log_only`). |
+
+A timeout, or any failure of a request that sends AppSec more than 16 KiB, blocks whatever
+`appsec_failure_action` says (unless `log_only`), because a client can make AppSec time out. See
+[Timeouts](limits.md#timeouts-and-body-size).
+
+Only `ban` is enforced; `captcha` and `challenge` verdicts are answered with 403.
+
+## Event log
+
+Verdicts go to their own Windows event log, **CrowdSec IIS Bouncer** (Event Viewer: Applications
+and Services Logs; 20 MB, oldest events overwritten), source `crowdsec-iis-bouncer`. A separate log
+means an attack flood cannot wrap the shared Application log.
+
+```powershell
+Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
+```
+
+| Event ID | Meaning |
+|---|---|
+| 1000 | Blocked. |
+| 1001 | Detected in `log_only` mode, not blocked. |
+| 1002 | AppSec failure or a bouncer failure (no memory, internal error, init failed, config file unreadable), logged at most once a minute; or body inspection skipped because too many body reads were in progress; or a body read timed out (408 unless `log_only`); or the body could not be put back (500, also with `log_only`). |
+| 1003 | Config problem (module disabled or init failed, with the Windows error code), or a warning at start that `appsec_url` uses a host name instead of an IP address. |
+| 1004 | Module started, with the active settings. |
+
+- Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
+- Host and URI are cut at 512 bytes (marked `...`).
+- Events 1000 and 1001 are rate-limited to bursts of 20 and 5 a second sustained (20 per 4 s); the
+  next logged one says how many were dropped (`suppressed_since_last_log=N`).
+
+## URI normalization
+
+The URI is adjusted so that AppSec's Go URL parser reads it the way IIS and ASP.NET do:
+
+- Leading slashes are collapsed to one (`//admin/x` would otherwise parse as host `admin`).
+- `%uXXXX` (lowercase `u`, as ASP.NET decodes it) is sent as the `%XX`-encoded UTF-8 bytes of that
+  character. A lone or broken surrogate falls back to `%25uXXXX`.
+- Any other `%` that does not start a valid `%XX` escape is sent as `%25` (AppSec rejects such a
+  URI otherwise).
+- `#` is sent as `%23` (Go would put the rest in the fragment, which is not inspected).
+
+Everything sent to AppSec in headers is 7-bit ASCII: bytes 0x80-0xFF in the URI, host, user agent
+and forwarded header values are sent as `%XX`. If WinHTTP still refuses to send a request's
+headers, the request is treated as a detection (event 1000/1001), not a failure.
+
+## Request bodies
+
+### Form bodies
+
+For `Content-Type: application/x-www-form-urlencoded...` AppSec gets a copy of the body with
+`%uXXXX` and stray `%` translated the same way as the URI (`#` is left alone), because ASP.NET's
+`Request.Form` decodes `%uXXXX` too. The application still gets the original bytes.
+
+### Repeated names
+
+ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `Request.Form` and
+`Request.Query` too) join the values of a repeated name with `,`, so `id=1/*&id=*/union` is
+`1/*,*/union` to the application while AppSec sees each value alone. So for each name given more
+than once in the query string or form body, AppSec also gets one more `name=v1,v2` pair at the end
+(names compared decoded, ignoring ASCII case). AppSec's `REQUEST_URI` and the URI in its alerts
+then end with that pair.
+
+System.Web's `Request.Params["id"]` joins the query string, form and cookie values of a name
+(`?id=1/*`, form `id=*/union/*`, cookie `id=*/select/*` read `1/*,*/union/*,*/select/*`). For each
+name in more than one of them, AppSec gets that joined pair too: in the form copy, or in the URI
+when there is no form body (cookie names and values `%XX`-encoded). Multipart form fields and
+server variables, which `Request.Params` also holds, are not joined, and a cookie value with
+repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
+
+### Form copy size limit
+
+A stray `%` becomes `%25`, and the joined pairs are added to the copy, so it can be up to 9x the
+inspected body plus 3x the query string and cookies. CrowdSec AppSec reads at most its
+`max_body_size` (default 10 MiB) of a body and then drops the request (`body_size_exceeded_action:
+drop`, the default), cuts the body (`partial`, which would cut off the joined pairs at its end) or
+skips body inspection (`allow`). AppSec's time also grows with the copy (a 10 MB copy took 3.8 s in
+the live test).
+
+So a form copy longer than 2x `max_body_bytes` (at most 10 MiB, or `max_body_bytes` when that is
+larger), or one the module cannot allocate, is never sent: the request is a detection (event reason
+`form copy for AppSec over its limit`). An ordinary form's copy (no stray `%`, some repeated names
+joined) stays under 2x; one whose names nearly all repeat, and also appear in a long query or
+cookie, can exceed it and is blocked.
+
+Keep AppSec's `max_body_size` at least 10 MiB, or `max_body_bytes` when larger. The default already
+is.
+
+### Multipart bodies
+
+Multipart bodies are sent to AppSec only in the canonical form browsers and common clients send;
+anything else is a detection. The exact rules and the known legitimate senders that get blocked
+are in [Limits: Multipart](limits.md#multipart-bodies).
+
+## Content-Type normalization
+
+CrowdSec's `base-config` turns on AppSec's JSON and XML body parsers only for a `Content-Type`
+starting with exactly `application/json`, `application/xml` or `text/xml` (case-sensitive). For
+anything else, rules on `json.*` body fields or XML never match.
+
+ASP.NET is more lenient:
+
+- It reads JSON from `application/json`, `text/json` and any `+json` type, and XML from
+  `application/xml`, `text/xml` and any `+xml` type, in any letter case (with spaces allowed
+  around `/`).
+- The suffix after the last `+` decides (`application/xml+json` is JSON).
+- ASP.NET Core MVC ignores whatever follows the subtype (`text/json, application/xml` is JSON).
+- Classic ASP.NET MVC reads JSON from any `Content-Type` starting with `application/json` in any
+  case (`Application/JSONx`).
+
+So the module rewrites, for AppSec only:
+
+- Such a `Content-Type` (for example `Application/JSON`, `text/json`, `application/vnd.api+json`,
+  `application/soap+xml`) is sent as `application/json` or `application/xml`, the rest of the value
+  unchanged.
+- `text/html` (WCF webHttp reads it as XML) is sent as `application/xml`.
+- A form type with spaces around `/` is sent as `application/x-www-form-urlencoded` (ASP.NET Core
+  and Web API 2 read `application / x-www-form-urlencoded` as a form; AppSec would see a raw body).
+
+The application still gets the original header, but AppSec rules that match the original media
+type (say `vnd.api+json`) no longer see it.
+
+A request with a body whose `Content-Type` classic ASP.NET and ASP.NET Core read as different
+types is a detection (event reason `Content-Type is a different body type to classic ASP.NET and
+ASP.NET Core`), since AppSec can parse it only one way. Examples: a form to classic ASP.NET (which
+prefix-matches `application/x-www-form-urlencoded`) and JSON or XML to ASP.NET Core
+(`application/x-www-form-urlencoded+json`), or JSON to classic MVC and XML to ASP.NET Core
+(`application/json+xml`).
+
+## Charsets
+
+ASP.NET would decode the body and the query string with a declared charset that AppSec cannot read.
+So these are treated as a detection without asking AppSec (event reason `charset AppSec cannot
+read`):
+
+- A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`:
+  - names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (or the aliases
+    `utf8`, `ascii`, `latin1`, `cp1252`). Any other label is blocked, such as `ibm037`, `utf-16`,
+    `utf-7`, `UTF_8`;
+  - names `charset` more than once (any text starting with `charset` followed by `=` before the next
+    `;` counts: ASMX reads `text/xml; charset_=ibm037` as IBM037);
+  - or holds a byte outside printable ASCII.
+- Any request, body or not, whose `x-up-devcap-post-charset` header names a charset outside that
+  list or is sent twice (ASP.NET prefers that header for `UP...` user agents).
+- A request whose inspected body:
+  - starts with a UTF-16 or UTF-32 byte-order mark;
+  - has a `<` next to a NUL in its first 4 bytes (XML's UTF-16/UCS-4 auto-detect; no declaration
+    needed);
+  - or has an XML declaration whose `encoding=` is outside that list, or no `?>` in its first 512
+    bytes (for example a body cut short by `max_body_bytes` or the body deadline).
+
+  .NET's `StreamReader` and `XmlReader` decode such a body even with no charset in
+  `Content-Type`. So a valid XML body declared as `Shift_JIS`, `ISO-8859-15` or any other label is
+  blocked (unless `log_only`).
+
+A UTF-8 byte-order mark is fine.
+
+## Content-Encoding
+
+A request with a body and a `Content-Encoding` other than `identity` (`gzip`, `br`, `deflate`...) is
+a detection (event reason `Content-Encoding AppSec cannot read`): AppSec would see only compressed
+bytes, while ASP.NET Core's request decompression (`UseRequestDecompression`) hands the application
+the inflated body.
+
+> [!WARNING]
+> This applies to every site, whatever the app. Once `log_only` is off, every compressed request
+> body is blocked, including clients that gzip uploads on purpose (OTLP and telemetry exporters,
+> some SDKs, bulk-indexing clients). Run with `log_only` first to see who sends them, and remove
+> the module from sites that must accept them.
+
+## Reserved `X-Crowdsec-Appsec-*` headers
+
+A request carrying any `X-Crowdsec-Appsec-*` header is a detection (event reason `client sent an
+X-Crowdsec-Appsec-* header`). The module sets those headers itself for AppSec, so a client's copy is
+never sent to AppSec but would still reach the application. AppSec still inspects the rest of the
+request (minus those headers), so its rules still alert on it.
+
+A proxy in front of IIS must not add such headers.
