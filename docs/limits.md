@@ -40,6 +40,13 @@ points; this page has all of them.
   CRS SQLi/XSS rules, virtual patches keyed to a parameter) do not fire. With site or application
   rules, rules anchored on the rewritten path (`/product.aspx`) do not match either. On sites with
   rewrite rules, add AppSec rules that also match the path as clients send it.
+- **Write path rules for how ASP.NET routes.** ASP.NET Core and MVC routes also match with a trailing
+  slash, a different case or a default action (`/home/json/` reaches the same action as `/home/json`),
+  so a rule that matches an extensionless path with `equals` or `endsWith` misses those forms: match a
+  route prefix with `contains` instead.
+- **ASP.NET Core URL-decodes cookie values** (`a=%3Cx%3E` reads as `<x>`); AppSec gets the header as
+  sent. CRS and the hub's cookie rules decode first; a custom rule keyed to a cookie needs a
+  `urldecode` transform too.
 - **WebSocket messages and HTTP/2 request trailers are never inspected.** AppSec sees the upgrade
   request (URI and headers) only; after it, frames go to the application directly. Trailers arrive after
   the body and are not sent to AppSec.
