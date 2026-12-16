@@ -300,11 +300,15 @@ int main() {
             return t;
         };
         auto setSd = [](const std::wstring& p, SECURITY_INFORMATION si, PSID owner, PACL dacl) {
-            HANDLE h = CreateFileW(p.c_str(), WRITE_OWNER | WRITE_DAC, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            bool ok = h != INVALID_HANDLE_VALUE &&
-                      SetSecurityInfo(h, SE_FILE_OBJECT, si, owner, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+            // Share everything: a scanner may still hold the file (or a new hard link to it) open.
+            HANDLE h = CreateFileW(p.c_str(), WRITE_OWNER | WRITE_DAC,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+                                   nullptr);
+            DWORD e = h == INVALID_HANDLE_VALUE ? GetLastError()
+                                                : SetSecurityInfo(h, SE_FILE_OBJECT, si, owner, nullptr, dacl, nullptr);
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-            return ok;
+            if (e != ERROR_SUCCESS) std::printf("setSd error %lu (si=0x%lx)\n", e, si);
+            return e == ERROR_SUCCESS;
         };
         wchar_t dir[MAX_PATH], tmp[MAX_PATH];
         GetTempPathW(MAX_PATH, dir);
