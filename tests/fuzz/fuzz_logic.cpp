@@ -1,5 +1,5 @@
 // libFuzzer harness for src/logic.cpp (never module.cpp). Build and run: tests\fuzz\fuzz.cmd.
-// Input: byte 0 picks the target (low 7 bits mod kTargets; bit 0x80 = UnsafeMultipart's truncated flag),
+// Input: byte 0 picks the target (low 7 bits mod kTargets; bit 0x80 = the truncated flag of UnsafeMultipart and UnsafeStructuredBody),
 // the rest is the attacker-controlled data. Nothing here catches exceptions except std::bad_alloc:
 // logic.cpp throws nothing by design, so anything else (std::out_of_range from a bad substr...) is a bug,
 // even though module.cpp would turn it into the failure action.
@@ -20,7 +20,7 @@ enum Target {
     kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
-    kRepeatedArgs, kParamsArgs, kFormCopy, kTargets
+    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kHandlerPath, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -80,6 +80,15 @@ void Run(uint8_t sel, std::string_view d) {
         UnsafeMultipart(std::string(ct), body, (sel & 0x80) != 0);
         break;
     }
+    case kUnsafeStructuredBody: {  // Content-Type NUL or LF body; bit 0x80: truncated
+        auto [ct, body] = Split(d, std::string_view("\0\n", 2));
+        UnsafeStructuredBody(std::string(ct), body, (sel & 0x80) != 0);
+        size_t n = Utf8CutLength(body);  // and the cut body module.cpp inspects
+        if (n > body.size() || body.size() - n > 3) std::abort();
+        UnsafeStructuredBody(std::string(ct), body.substr(0, n), true);
+        break;
+    }
+    case kHandlerPath: HandlerPath(s); break;
     case kPercentEncodePath: PercentEncodePath(s); break;
     case kNeedsCookedCheck: {
         auto [raw, cooked] = Split(d, std::string_view("\0", 1));
