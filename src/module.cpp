@@ -658,21 +658,25 @@ private:
             // sends the cooked path (plus the raw query), also when the first call failed (a client
             // may have made it fail on purpose). A 403 from either call blocks; otherwise a failure
             // of either call is a failure; otherwise the request is allowed.
-            // ASP.NET runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): the cooked call sends the path cut
-            // after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it (the first call
-            // keeps the full path). Rules anchored on a full cooked path that has PATH_INFO are not served.
+            // ASP.NET also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the
+            // cooked path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
             size_t q = ri.uri.find('?');
-            std::string cooked = csb::HandlerPath(CookedPath(raw));
-            if (status != 403 && !localReject && !cooked.empty() &&
-                csb::NeedsCookedCheck(ri.uri.substr(0, q), cooked)) {
+            std::string rawPath = ri.uri.substr(0, q);
+            std::string cooked = CookedPath(raw);
+            std::string handler = csb::HandlerPath(cooked);
+            bool reached = status != 0;
+            for (const std::string* alt : {&cooked, &handler}) {
+                if (status == 403 || localReject || alt->empty() || !csb::NeedsCookedCheck(rawPath, *alt)) continue;
+                if (alt == &handler && handler == cooked) continue;  // already sent
                 csb::RequestInfo rc = ri;
-                rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
+                rc.uri = csb::PercentEncodePath(*alt) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
-                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, status != 0,
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, reached,
                                                      &localReject, &timedOut);
+                reached |= cookedStatus != 0;
                 if (cookedStatus == 403 || status == 200) status = cookedStatus;
             }
             if (timedOut) *sentBytes = SIZE_MAX;
