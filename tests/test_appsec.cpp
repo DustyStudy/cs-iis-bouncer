@@ -303,8 +303,9 @@ int main() {
         };
         auto setSd = [](const std::wstring& p, SECURITY_INFORMATION si, PSID owner, PACL dacl) {
             // Share everything: a scanner may still hold the file (or a new hard link to it) open.
-            // Ask only for the right this step needs: once Administrators owns the file, WRITE_OWNER may be gone.
-            DWORD access = (si & OWNER_SECURITY_INFORMATION ? WRITE_OWNER : 0) |
+            // Ask only for the rights this step needs (once Administrators owns the file, WRITE_OWNER may be
+            // gone); SetSecurityInfo reads the current descriptor for a DACL change, hence READ_CONTROL.
+            DWORD access = READ_CONTROL | (si & OWNER_SECURITY_INFORMATION ? WRITE_OWNER : 0) |
                            (si & DACL_SECURITY_INFORMATION ? WRITE_DAC : 0);
             HANDLE h = CreateFileW(p.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                    OPEN_EXISTING, 0, nullptr);
