@@ -194,6 +194,15 @@ jobs:
           status=$(gh api "repos/${GH_REPO}/compare/${GITHUB_SHA}...main" --jq .status)
           echo "main compared with ${GITHUB_SHA}: ${status}"
           [ "$status" = identical ] || [ "$status" = ahead ] || { echo "::error::${GITHUB_REF_NAME} is not on main"; exit 1; }
+      # A release must never ship with a README that still names an older version.
+      - name: README names this release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/${GH_REPO}/contents/README.md?ref=${GITHUB_SHA}" -H 'Accept: application/vnd.github.raw' > README.md
+          grep -qF "**Status: ${GITHUB_REF_NAME}.**" README.md || { echo "::error::README.md status line does not name ${GITHUB_REF_NAME}"; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: crowdsec-iis-bouncer
