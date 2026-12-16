@@ -143,7 +143,8 @@ through, while .NET may still read the payload. So a body that AppSec would read
   Newtonsoft), comments, trailing commas, a UTF-8 byte-order mark (System.Text.Json and Newtonsoft
   skip it), or an unpaired surrogate escape such as `\ud800`;
 - JSON whose flattened `json.a.b` entries would exceed Coraza's budget (8x the body, at least
-  4096 bytes): Coraza stops walking there, so later fields go unseen;
+  4096 bytes): Coraza stops walking there, so later fields go unseen (deeply nested arrays, about 62
+  levels of `[]`, reach it first); and JSON nested more than 1000 levels;
 - **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references, or an
   unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or inside an entity
   reference (`&am`), where AppSec drops the last text node or fails the whole document;
