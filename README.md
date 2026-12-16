@@ -11,7 +11,7 @@ A free, open-source (MIT) CrowdSec AppSec remediation component for IIS. It give
 classic ASP.NET (.NET Framework) servers that have no WAF in front of them CrowdSec's
 virtual-patching rules.
 
-**Status: v0.2.1.** Security-reviewed and live-tested on Windows Server 2022 (see [Tested](#tested)). Read [Limits](#limits) before you rely on it.
+**Status: v0.3.0.** Security-reviewed and live-tested on Windows Server 2022 (see [Tested](#tested)). Read [Limits](#limits) before you rely on it.
 
 ## What it does
 
@@ -39,7 +39,7 @@ means an attack flood cannot wrap the shared Application log. Read it with
 | 1000 | blocked |
 | 1001 | detected in `log_only` mode, not blocked |
 | 1002 | AppSec failure or a bouncer failure (no memory, internal error, init failed, config file unreadable), logged at most once a minute; or body inspection skipped because too many body reads were in progress; or a body read timed out (408 unless `log_only`); or the body could not be put back (500, also with `log_only`) |
-| 1003 | config problem (module disabled or init failed, with the Windows error code) |
+| 1003 | config problem (module disabled or init failed, with the Windows error code), or a warning at start that `appsec_url` uses a host name instead of an IP address |
 | 1004 | module started, with the active settings |
 
 Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
@@ -335,8 +335,9 @@ the app pools recycle.
   flight with them) wait `appsec_timeout_ms` each (at most about 2 s). A connect cut by the deadline
   after an earlier call of the same request got an answer is a timeout. Timeouts and
   error statuses from AppSec fail only that request. Connection errors do not count while any
-  AppSec call has timed out in the last 150 s, because a flood of timed-out requests can use up
-  local ports and make connects fail; so a client cannot trip the breaker with timeouts.
+  AppSec call has timed out in the last 150 s: an engine swamped by slow requests can miss
+  connects, and a client must not trip the breaker with timeouts. (Cancelled calls reset their
+  connections, so they do not use up local ports: 0 TIME_WAIT after 12,800 cancels.)
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when
   it blocks), not a silent pass. So does a request body that cannot be read (a read error, or the
   body ending before its `Content-Length`): the URI, headers and the part that arrived are still
@@ -365,8 +366,8 @@ the app pools recycle.
   this long.
 - AppSec's time grows with the body: with the CRS (Coraza, one desktop core) about 3-5 ms per KB
   of form, JSON or text (a 64 KB form 200-300 ms, 1 MB 3-4 s, so roughly 3-5 s per MB). On the live
-  Server 2022 box (t3.large, CRS inband) a 1 MB form did not finish in 8 s (with v0.2.1 at
-  `appsec_timeout_ms: 5000` it failed closed after `appsec_us` 8,011,988). A form near `max_body_bytes`
+  Server 2022 box (t3.large, CRS inband) a 1 MB form did not finish in 5 s (v0.3.0 at
+  `appsec_timeout_ms: 5000` failed closed at `appsec_us` 5,029,563). A form near `max_body_bytes`
   above a few hundred KB needs a timeout of seconds (several per MB), or a smaller `max_body_bytes`.
   So any client can make AppSec exceed `appsec_timeout_ms` with a large enough body, and AppSec
   keeps working on it after the module gives up, so a small request queued behind such bodies times out
@@ -382,10 +383,6 @@ the app pools recycle.
   `appsec_timeout_ms` for `max_body_bytes`: send a form of `max_body_bytes` (2x for a form with repeated
   names) through a test rule that blocks, read `appsec_us` in event 1000 and set the timeout well above
   it, or lower `max_body_bytes`. Event 1002 is logged at most once a minute (with a count).
-- The module's wait for AppSec can run well past `appsec_timeout_ms` when it sends a body (the timeout
-  applies per WinHTTP phase, not to the whole call). Measured on the live box: 4.02 s at
-  `appsec_timeout_ms: 200` (1 MB form), 8.0 s at 5000 (1 MB form), and about 2.0 s for a stopped engine
-  (loopback connect retries). Plan request latency for these, not for `appsec_timeout_ms`.
 - With the default `passthrough`, anyone who can make AppSec fail in another way than a timeout (an
   error status, for example) on a request of 16 KiB or less gets through uninspected. Watch event 1002,
   or use `ban`.
@@ -440,6 +437,19 @@ On 2026-12-13, with IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
     backups, the task, the Event Log and the install folder. It kept the config and the bouncer key.
   - **`uninstall.ps1 -RemoveConfig`:** then removed the config and the bouncer key. No w3wp still
     held the DLL, and IIS kept serving throughout.
+- v0.3.0 on a fresh Windows Server 2022 instance (AWS EC2, t3.large) on 2026-12-15, with CrowdSec
+  AppSec and the CRS inband rules, using the CI build of `38c69ad` (attested, hashes checked on the
+  box). The [proof/aws-windows](proof/aws-windows) runner covers WebForms, `.ashx`, ASMX, WCF, MVC 5
+  and ASP.NET Core on 64-bit and 32-bit pools:
+  - **Parser differentials** (Content-Type spellings, charsets, repeated names, `Request.Params`
+    query+form+cookie joins, oversized form copies) are blocked, and clean requests to every app pass.
+  - **Timeouts end at the deadline:** a 1 MB form at `appsec_timeout_ms` 200 failed closed at
+    `appsec_us` 205,339 (v0.2.1: about 4 s); at 5000, at 5,029,563 (v0.2.1: 8.0 s). Six slow
+    1 MB forms at once were all blocked within 641 ms.
+  - **`log_only`** let the blocked cases it was tested with through and logged them (events 1001
+    and 1002).
+  - Event 1003 appears for `appsec_url` `http://localhost:7422/` and not for the default IP.
+  - Not measured: AppSec's 431 for oversized headers (http.sys resets the connection first).
 
 Windows Server 2012 / 2012 R2 are untested (AWS no longer offers images).
 
