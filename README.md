@@ -158,7 +158,9 @@ the app pools.
 .\scripts\uninstall.ps1
 ```
 
-Add `-RemoveConfig` to also delete the config and the CrowdSec bouncer entry.
+Add `-RemoveConfig` to also delete the config and the CrowdSec bouncer entry. Without it the config
+is kept, readable by SYSTEM and Administrators only, and its API key still works until
+`cscli bouncers delete crowdsec-iis-bouncer`.
 
 ## Configuration
 
