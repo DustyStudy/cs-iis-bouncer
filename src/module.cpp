@@ -20,7 +20,7 @@
 namespace {
 
 const wchar_t kConfigRelPath[] = L"\\CrowdSec\\bouncers\\crowdsec-iis-bouncer.yaml";
-const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v0.2.1";
+const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v0.3.0";
 const wchar_t kEventSource[] = L"crowdsec-iis-bouncer";
 
 enum EventId : DWORD { kEvBlocked = 1000, kEvDetected = 1001, kEvFailure = 1002, kEvConfig = 1003, kEvStarted = 1004 };
@@ -39,11 +39,11 @@ volatile LONG64 g_lastFailureLog = 0;
 volatile LONG g_failuresSinceLog = 0;
 volatile LONG g_consecutiveFailures = 0;
 volatile LONG64 g_skipUntil = 0;
-// Tick of the last AppSec timeout (0 = none yet). Timed-out requests abandon their keep-alive
-// connections, so a timeout flood can use up loopback ports and make connects fail: connect errors
-// then say nothing about the engine and must not trip the breaker.
+// Tick of the last AppSec timeout (0 = none yet). An engine swamped by slow requests can miss
+// connects, so connect errors then say nothing about whether it is up and must not trip the breaker
+// (cancelled calls reset their sockets: 0 TIME_WAIT after 12,800 cancels, so not port exhaustion).
 volatile LONG64 g_lastTimeout = 0;
-const LONG64 kTimeoutQuietMs = 150000;  // longer than the default 120 s TIME_WAIT
+const LONG64 kTimeoutQuietMs = 150000;  // outlasts AppSec working through abandoned bodies
 // Synchronous body reads in progress; each holds an IIS thread, so cap them process-wide and per
 // client (one client must not take every slot).
 const LONG kMaxBodyReads = 32;
