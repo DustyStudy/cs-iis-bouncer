@@ -1,0 +1,133 @@
+# Testing
+
+- [Build and unit tests](#build-and-unit-tests)
+- [Fuzzing](#fuzzing)
+- [CI](#ci)
+- [Live test results](#live-test-results)
+
+## Build and unit tests
+
+```powershell
+.\build.cmd
+```
+
+Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs:
+
+- `test_logic.exe`: config parsing, AppSec header building, verdict mapping.
+- `test_appsec.exe`: the AppSec call against local stand-ins that read slowly, answer late, drip
+  the answer, refuse or never answer. Each call must end by its deadline plus 100 ms and keep its
+  error.
+
+```powershell
+.\tests\check-scripts.ps1
+```
+
+Checks that the install scripts parse and that `install.ps1` passes appcmd its arguments intact
+(needs `python` on PATH as a stand-in for appcmd); `-Lint` adds PSScriptAnalyzer.
+
+```powershell
+.\tests\check-binary.ps1
+```
+
+Verifies the DLL hardening (CFG, ASLR, DEP, CET, EH continuation, static CRT) with dumpbin.
+
+## Fuzzing
+
+`tests\fuzz\fuzz.cmd` builds `out\fuzz\fuzz_logic.exe`, a libFuzzer + ASan harness (x64, MSVC
+`/fsanitize=fuzzer`) over every request-parsing function in `src\logic.cpp`; the first input byte
+picks the function. Run it on a copy of the seed corpus, which libFuzzer adds new inputs to:
+
+```powershell
+xcopy /e /i tests\fuzz\corpus out\fuzz\run
+out\fuzz\fuzz_logic.exe -dict=tests\fuzz\fuzz.dict -max_total_time=60 -timeout=10 out\fuzz\run
+```
+
+A crash is written as `crash-<sha1>` in the current folder; pass that file to the exe to reproduce
+it. CI fuzzes for 5 minutes on pull requests, pushes to main and `v*` tags (not a required check, and
+releases do not wait for it).
+
+## CI
+
+All actions are pinned to commit SHAs, with least-privilege tokens. Dependabot keeps the pinned
+actions current, waiting 7 days after each release.
+
+| Workflow | Enforces |
+|---|---|
+| `ci.yml` | Build + unit tests (x64, x86); 5-minute libFuzzer run (not required yet); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags. |
+| `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning. |
+| `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes. |
+| `scorecard.yml` | OpenSSF Scorecard on pushes to main, branch-protection changes, weekly and on demand; results published to scorecard.dev, not to code scanning. |
+
+Integration tests (IIS + CrowdSec) are manual: they need admin rights and a local CrowdSec AppSec
+engine. Results are below.
+
+## Live test results
+
+### v0.3.0 on Windows Server 2022 (2026-12-15)
+
+A fresh AWS EC2 instance (t3.large) with CrowdSec AppSec and the CRS inband rules, using the CI
+build of `38c69ad` (attested, hashes checked on the box). The [proof/aws-windows](../proof/aws-windows)
+runner covers WebForms, `.ashx`, ASMX, WCF, MVC 5 and ASP.NET Core on 64-bit and 32-bit pools.
+
+- **Parser differentials** (Content-Type spellings, charsets, repeated names, `Request.Params`
+  query+form+cookie joins, oversized form copies) are blocked, and clean requests to every app pass.
+- **Timeouts end at the deadline:** a 1 MB form at `appsec_timeout_ms` 200 failed closed at
+  `appsec_us` 205,339 (v0.2.1: about 4 s); at 5000, at 5,029,563 (v0.2.1: 8.0 s). Six slow 1 MB
+  forms at once were all blocked within 641 ms.
+- **`log_only`** let the blocked cases it was tested with through and logged them (events 1001 and
+  1002).
+- Event 1003 appears for `appsec_url` `http://localhost:7422/` and not for the default IP.
+- Not measured: AppSec's 431 for oversized headers (http.sys resets the connection first).
+
+### Security-review retest on Windows Server 2022
+
+A fresh instance after the security review rounds, using the CI build of PR #9 (`a1a5ece`). Over
+TLS from outside:
+
+- **Passed (200):** a plain GET, a form POST, a browser-shaped multipart upload and an empty
+  multipart form.
+- **Blocked (403):**
+  - the CVE-2019-7276 body rule, sent urlencoded, `%u`-encoded and as multipart;
+  - non-canonical multipart: a preamble, `filename*`, LF-only line endings, a part charset, a
+    non-ASCII field name and `multipart/mixed`;
+  - an `ibm037` charset, a UTF-16 BOM body, a gzip-encoded body and a client
+    `X-Crowdsec-Appsec-Ip` header.
+- **Stalled body:** the client sent 3 bytes and stopped. The URI was still inspected and blocked
+  (event 1000, `body=read-stopped-at-3-bytes`). IIS dropped the connection after 120 s without
+  sending a response.
+
+On the server:
+
+- **Re-running `install.ps1 -Enforce`** over the existing install: exit 0, with nothing changed.
+- **A failure forced inside the install transaction:** exit 1 and a clean rollback. The DLL, config,
+  module registration and scheduled task were byte-identical afterwards, and blocking kept working.
+- **`uninstall.ps1`:** removed the registration, both DLLs, the `.bak` files, the IIS config
+  backups, the task, the Event Log and the install folder. It kept the config and the bouncer key.
+- **`uninstall.ps1 -RemoveConfig`:** then removed the config and the bouncer key. No w3wp still held
+  the DLL, and IIS kept serving throughout.
+
+### First round (2026-12-13)
+
+IIS 10, ASP.NET 4.8 and CrowdSec 1.8.3:
+
+- Windows 11, 64-bit and 32-bit app pools, HTTP/1.1 and HTTP/2.
+- Windows Server 2022 (AWS EC2, [proof/aws-windows](../proof/aws-windows)), 64-bit app pool,
+  HTTP/1.1 and HTTP/2 over TLS: the same blocks as on Windows 11, including a body that arrives
+  after 10 s, path tricks (`\`, dot segments, leading `//`), `%u` in the query and non-ASCII header
+  bytes. http.sys itself rejects `%u` and control bytes in the path with 400 before any module runs.
+  `uninstall.ps1` removed the locked module registration and the DLL; the site kept serving.
+
+| Check | `log_only: false` | `log_only: true` |
+|---|---|---|
+| CrowdSec hub NemesIIS test request | 403 from the module (event 1000) | Passes the module (event 1001); ASP.NET itself then answers 400 |
+| `iisstart.htm`, `default.aspx`, cookieless `(S(...))` URL | 200 | 200 |
+| POST 1 KB / 100 KB / 100 KB chunked to an ASP.NET page | 200, page receives all 1024 / 102400 / 102400 bytes | Same |
+| Double-encoded NemesIIS variant (missed by the CrowdSec rule) | 404.11 from IIS request filtering | Same |
+
+Added latency per request, local AppSec, 200 requests each: about 2 ms on average (static file
+1.83 → 3.52 ms, ASP.NET page 2.30 → 4.58 ms).
+
+ASP.NET's cookieless-session filter removes `(X(...))` from the URL before this module sees it, so
+AppSec gets the URI without that segment. The hub NemesIIS rule still matched.
+
+Windows Server 2012 / 2012 R2 are untested (AWS no longer offers images).
