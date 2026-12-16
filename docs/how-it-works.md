@@ -23,8 +23,15 @@ IP, raw URI, host, verb, user agent, HTTP version, the client's headers and (up 
 `max_body_bytes`) the request body.
 
 When IIS's decoded path differs from the raw one (for example `%u002E`, `\`, `..`), AppSec is asked
-a second time with the decoded path, shown as `cooked_uri`, also when the first call failed. A 403
-from either call blocks.
+a second time with the decoded path, shown as `cooked_uri`, also when the first call failed.
+
+When the decoded path has more after a segment ending in a handler extension (`.aspx`, `.asmx`,
+`.ashx`, `.axd`, `.svc`, `.cshtml`, `.vbhtml`, `.cshtm`, `.vbhtm`, `.rem`, `.soap`, `.xamlx`, `.xoml`,
+`.rules`, `.php`, `.asp`; any case), the handler runs and reads the rest as PATH_INFO
+(`/upload.aspx/a` runs `/upload.aspx`). One more call then sends the path cut after that segment, so
+rules anchored on `/upload.aspx` see it. A request can therefore take up to three AppSec calls (raw,
+decoded, handler path), all within one `appsec_timeout_ms`, so PATH_INFO requests with large bodies are
+likelier to time out (which fails closed). A block (403 or 431) from any call blocks.
 
 ## Verdicts
 
@@ -102,6 +109,12 @@ when there is no form body (cookie names and values `%XX`-encoded). Multipart fo
 server variables, which `Request.Params` also holds, are not joined, and a cookie value with
 repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
 
+AppSec keeps one spelling of a form name that differs only in case, chosen at random, so
+`cmd=whoami&CMD=b` lost the payload most of the time. The form copy therefore writes each name in
+one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the plain name
+(`x[]=` and `[x]=` to `x`, `x[y]=` to `x.y`), so the query string and the form copy also carry the
+name it binds, and rules keyed to `x` see the value. Multipart field names are not rewritten.
+
 ### Form copy size limit
 
 A stray `%` becomes `%25`, and the joined pairs are added to the copy, so it can be up to 9x the
@@ -125,6 +138,34 @@ is.
 Multipart bodies are sent to AppSec only in the canonical form browsers and common clients send;
 anything else is a detection. The exact rules and the known legitimate senders that get blocked
 are in [Limits: Multipart](limits.md#multipart-bodies).
+
+### JSON and XML bodies
+
+When AppSec's JSON or XML parser fails on a body, AppSec sees no arguments in it and lets the request
+through, while .NET may still read the payload. So a body that AppSec would read as JSON or XML (after
+[Content-Type normalization](#content-type-normalization)) and could not parse is a detection
+(blocked unless `log_only`, event reason `JSON or XML body AppSec cannot parse`):
+
+- **JSON** that is not strict RFC 8259 JSON: single-quoted strings or bare names (JavaScriptSerializer,
+  Newtonsoft), comments, trailing commas, a UTF-8 byte-order mark (System.Text.Json and Newtonsoft
+  skip it), or an unpaired surrogate escape such as `\ud800`;
+- JSON whose flattened `json.a.b` entries would exceed Coraza's budget (8x the body, at least
+  4096 bytes): Coraza stops walking there, so later fields go unseen (deeply nested arrays, about 62
+  levels of `[]`, reach it first); and JSON nested more than 1000 levels;
+- **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references, or an
+  unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or inside an entity
+  reference (`&am`), where AppSec drops the last text node or fails the whole document (a body cut
+  inside a UTF-8 character is sent without that partial character, so it is not refused for that);
+- any `<!DOCTYPE` or other `<!` declaration (an internal entity is expanded by XmlDocument, kept
+  literal by AppSec);
+- an `<?xml?>` declaration with a version other than 1.0 or an encoding other than utf-8;
+- more than one text piece between two tags: text split by a comment, a processing instruction or a
+  CDATA section (WCF, XmlReader and XmlDocument join the pieces, AppSec sees each apart);
+- a non-self-closed element named `basefont`, `br`, `area`, `link`, `img`, `param`, `hr`, `input`, `col`,
+  `frame`, `isindex`, `base` or `meta` (any case, any prefix): AppSec's parser auto-closes these as
+  HTML and then fails the whole document.
+
+The legitimate senders this blocks are in [Limits](limits.md#json-and-xml-bodies).
 
 ## Content-Type normalization
 

@@ -6,6 +6,7 @@ points; this page has all of them.
 - [Scope of protection](#scope-of-protection)
 - [Request inspection](#request-inspection)
 - [Multipart bodies](#multipart-bodies)
+- [JSON and XML bodies](#json-and-xml-bodies)
 - [Timeouts and body size](#timeouts-and-body-size)
 - [Concurrency and memory](#concurrency-and-memory)
 - [Failure handling](#failure-handling)
@@ -39,6 +40,16 @@ points; this page has all of them.
   CRS SQLi/XSS rules, virtual patches keyed to a parameter) do not fire. With site or application
   rules, rules anchored on the rewritten path (`/product.aspx`) do not match either. On sites with
   rewrite rules, add AppSec rules that also match the path as clients send it.
+- **Write path rules for how ASP.NET routes.** ASP.NET Core and MVC routes also match with a trailing
+  slash, a different case or a default action (`/home/json/` reaches the same action as `/home/json`),
+  so a rule that matches an extensionless path with `equals` or `endsWith` misses those forms: match a
+  route prefix with `contains` instead.
+- **ASP.NET Core URL-decodes cookie values** (`a=%3Cx%3E` reads as `<x>`); AppSec gets the header as
+  sent. CRS and the hub's cookie rules decode first; a custom rule keyed to a cookie needs a
+  `urldecode` transform too.
+- **WebSocket messages and HTTP/2 request trailers are never inspected.** AppSec sees the upgrade
+  request (URI and headers) only; after it, frames go to the application directly. Trailers arrive after
+  the body and are not sent to AppSec.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed after
   them is not seen (logged as `body=truncated-to-max_body_bytes`).
 - AppSec parses only the first 1000 arguments of a query string, form or JSON body
@@ -131,6 +142,28 @@ If an application needs another multipart shape, set `log_only: true`, or have a
 remove the module (`CrowdSecAppSecBouncer`) for that site or path in `applicationHost.config` (a
 `<location>` with `<remove>`) and protect it another way.
 
+## JSON and XML bodies
+
+JSON and XML bodies that AppSec cannot parse are a detection (see
+[How it works](how-it-works.md#json-and-xml-bodies)). Known legitimate senders that get blocked:
+
+- JSON with a UTF-8 byte-order mark, for example written with .NET's `StreamWriter(stream, Encoding.UTF8)`;
+- XML-RPC (its `<params><param>` elements) and RSS or Atom feeds (`<link>`) posted as XML;
+- WCF and ASMX messages whose data contract has an element named `param`, `area`, `link`, `meta`,
+  `base`, `input`, `col` or `frame` (any case) with content;
+- XML declared as `ISO-8859-1` or `us-ascii`;
+- JSON whose flattening exceeds Coraza's budget, for example a chart payload with about 150 or more
+  small integers in nested arrays.
+
+When `max_body_bytes` cuts an XML body inside a tag, that tag's attributes are not inspected.
+
+jQuery-style names (`x[]`) in multipart fields are not rewritten to the name ASP.NET Core binds, so a
+rule keyed to `x` misses them there.
+
+Text split by a child element (`<q>1' union <x/>select</q>`) is still a gap: `XElement.Value` and
+`InnerText` join it, while AppSec sees two pieces. It is ordinary structured XML, so it cannot be
+blocked; rules that match a whole element's text miss it.
+
 ## Timeouts and body size
 
 - `appsec_timeout_ms` bounds the whole AppSec call, not each step: the call runs asynchronously and
@@ -206,6 +239,13 @@ remove the module (`CrowdSecAppSecBouncer`) for that site or path in `applicatio
     timeouts.
   - Cancelled calls reset their connections, so they do not use up local ports: 0 TIME_WAIT after
     12,800 cancels.
+- **Every CrowdSec restart is a window.** AppSec refuses connections for about 17-19 s while CrowdSec
+  restarts (measured with v1.8.3 and the CRS inband rules). With the default `passthrough`, requests of
+  16 KiB or less pass uninspected in that window; with `ban` they get 403. The daily `CrowdSec hub
+  upgrade` task that install.ps1 adds restarts CrowdSec only when the hub changed, at a random time
+  between 03:00 and 07:00, so the window is not predictable to the minute. If `crowdsec -t` rejects the
+  upgraded config, the task does not restart CrowdSec (it keeps the old rules and logs event 1005). Use `ban` if that window
+  matters, or restart CrowdSec yourself at a quiet time.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when it
   blocks), not a silent pass.
 - A request body that cannot be read (a read error, or the body ending before its `Content-Length`)
@@ -240,8 +280,11 @@ remove the module (`CrowdSecAppSecBouncer`) for that site or path in `applicatio
 - **Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.** On
   shared hosting, any site's code can read the key, and can also hold the file open without sharing:
   every app pool that starts meanwhile cannot read it and passes requests uninspected (event 1003
-  with error 32, then event 1002). Do not rely on the module to protect co-hosted sites from each
-  other's code.
+  with error 32, then event 1002). With the key, site code can also call AppSec itself with any
+  `X-Crowdsec-Appsec-Ip`: a few blocked requests get that IP banned (a 4 h `appsec-native` ban on
+  CrowdSec 1.8.3), by every bouncer on that LAPI, firewall bouncers included, so an admin's or a
+  monitoring host's IP can be locked out. Do not rely on the module to protect co-hosted sites from
+  each other's code.
 - The event log is readable only by SYSTEM, Administrators and Event Log Readers (install.ps1 sets
   its `CustomSD`), but every app pool (IIS_IUSRS) can write to it, so any site's code can add fake
   events or fill it.
