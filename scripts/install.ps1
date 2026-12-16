@@ -38,10 +38,10 @@ if ($osArch -ne 'AMD64') { throw "This module supports x64 (AMD64) Windows only;
 $WinDir = Split-Path ([Environment]::SystemDirectory)
 # As module.cpp ConfigPath: HKLM ProfileList, %SystemDrive% is the Windows drive.
 $ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
-if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%') -or $ProgramData.Contains("'")) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
+if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%') -or $ProgramData -match "['\u2018-\u201B]") { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
 # Program Files likewise: the SYSTEM hub task runs a script from it, and an elevated admin's HKCU\Environment can redirect the ProgramFiles variable.
 $ProgramFiles = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion').GetValue('ProgramFilesDir')
-if ($ProgramFiles -isnot [string] -or $ProgramFiles -notmatch '^[A-Za-z]:\\' -or $ProgramFiles.Contains('%') -or $ProgramFiles.Contains("'")) { throw "ProgramFilesDir in HKLM ('$ProgramFiles') is not a local path." }
+if ($ProgramFiles -isnot [string] -or $ProgramFiles -notmatch '^[A-Za-z]:\\' -or $ProgramFiles.Contains('%') -or $ProgramFiles -match "['\u2018-\u201B]") { throw "ProgramFilesDir in HKLM ('$ProgramFiles') is not a local path." }
 
 # One http(s) URL on one line: it goes into the config, where a newline would add lines (a second api_key, say).
 if ($AppsecUrl -cnotmatch '\Ahttps?://[^\s#"'']+\z') { throw "-AppsecUrl '$AppsecUrl' is not a single http(s) URL." }
@@ -131,6 +131,13 @@ function Assert-NoLink([string[]]$Paths) {
 }
 # A pre-existing folder owned by someone else may have been created by a user who still holds an open
 # handle with WRITE_DAC or DELETE on it; our ACL would not shut them out.
+# An Allow entry for someone other than Administrators, SYSTEM, TrustedInstaller or CREATOR OWNER with delete child, delete,
+# WRITE_DAC, WRITE_OWNER or GENERIC_ALL/WRITE; on files (object inherit) also write or append data.
+function Test-WeakAce($Rule) {
+    $m = 0x500D0040L
+    if ($Rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit) { $m = $m -bor 0x6 }
+    $Rule.AccessControlType -eq 'Allow' -and $Rule.IdentityReference.Value -notin ($trusted + 'S-1-3-0') -and ([int64]$Rule.FileSystemRights -band $m) -ne 0
+}
 function Assert-TrustedOwner([string]$Path, [string]$What) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -169,12 +176,12 @@ Assert-NoLink $ConfigDir
 # protected ACL, an admin owner and the link checks, which do not depend on the folder's ACL.
 if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
 else {
-    # Others who may delete or replace files there can delete our config (locked or not): the module then passes everything.
-    # Delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE; on files (object inherit) also write/append data. CREATOR OWNER aside.
-    $weak = @((Get-Acl -LiteralPath $ConfigDir).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
-        $r = [int64]$_.FileSystemRights; $m = 0x500D0040L; if ($_.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit) { $m = $m -bor 0x6 }
-        $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin ($trusted + 'S-1-3-0') -and ($r -band $m) } | ForEach-Object { $_.IdentityReference.Value })
-    if ($weak) { Write-Warning "$ConfigDir lets $($weak -join ', ') delete or change files in it, so they can delete this bouncer's config and turn it off. Remove those entries (other bouncers there need only read access)." }
+    # Others who may delete or rename files there, or the folder itself through its parent, can remove our config (locked or
+    # not): the module then passes everything.
+    $weak = @(foreach ($d in $ConfigDir, (Split-Path $ConfigDir)) {
+        (Get-Acl -LiteralPath $d).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { Test-WeakAce $_ } |
+            ForEach-Object { "$($_.IdentityReference.Value) on $d" } })
+    if ($weak) { Write-Warning "These entries let others delete or rename files in $ConfigDir, so they can remove this bouncer's config and turn it off: $($weak -join '; '). Remove them (other bouncers there need only read access)." }
 }
 Assert-NoLink $ConfigDir, $ConfigPath
 # Everything from here to the scheduled task is one transaction: record what exists now, and the catch
@@ -375,6 +382,7 @@ max_body_bytes: 65536
     $installDirExisted = Test-Path -LiteralPath $InstallDir
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     Assert-NoLink $InstallDir
+    Assert-TrustedOwner $InstallDir 'folder'  # its creator may hold a WRITE_DAC handle that Set-LockedAcl does not revoke
     Set-LockedAcl $InstallDir -Directory
     foreach ($k in $evKeys) {
         if (-not (Test-Path $k)) { continue }

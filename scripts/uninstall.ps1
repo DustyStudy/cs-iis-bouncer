@@ -61,7 +61,8 @@ if (Test-Path $AppCmd) {
         $out = $null
         try { $out = & $AppCmd list config "/section:$s" | Out-String } catch { Write-Verbose "appcmd list $s failed: $_" }
         if ($null -eq $out -or $LASTEXITCODE -ne 0) { $left += "IIS module registration: could not list $s (appcmd exit $LASTEXITCODE)" }
-        elseif ($out -match "name=`"$Name" -or $out -match 'crowdsec-iis-bouncer\.dll') { $left += "IIS module registration: $Name is still in $s" }
+        elseif ($out -match "name=`"$Name") { $left += "IIS module registration: $Name is still in $s" }
+        elseif ($out -match 'crowdsec-iis-bouncer\.dll') { $left += "IIS module registration: an entry in $s loads crowdsec-iis-bouncer.dll under another name; remove it by hand (appcmd list config /section:$s)" }
     }
     if (-not $left) { Write-Host 'Removed IIS module registration' }
 }

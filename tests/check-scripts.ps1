@@ -471,26 +471,33 @@ if ($urlIf) {
     $got = @('http://127.0.0.1:7422/', 'https://h:1/x', "http://a/`nlog_only: true", 'file:///c:/x', "http://a/'x", 'http://a/ #x' | ForEach-Object { $_ -cmatch $rx })
 } else { $got = @() }
 if (($got -join ',') -eq 'True,True,False,False,False,False') { 'ok   install.ps1 accepts only a single-line http(s) -AppsecUrl' } else { $fail++; "FAIL install.ps1 -AppsecUrl check: $($got -join ',')" }
-if (@($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match '\$Program(Data|Files)\.Contains\("''"\)' }, $true)).Count -eq 2) { 'ok   install.ps1 refuses a quote in the HKLM ProgramData/ProgramFilesDir paths' }
-else { $fail++; 'FAIL install.ps1 must refuse a single quote in ProgramData and ProgramFilesDir (the hub script single-quotes them)' }
-# A kept bouncers folder whose ACL lets others delete files there gets a warning: run the check on real ACLs.
-$weakAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$weak' }, $true)
+$qIfs = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match '^\$Program(Data|Files) -isnot \[string\]' })
+$qGot = @(foreach ($q in $qIfs) { $v = [regex]::Match($q.Clauses[0].Item1.Extent.Text, '^\$(\w+)').Groups[1].Value; foreach ($p in 'C:\Program Files', "C:\Pro'g", "C:\Pro$([char]0x2019)g", "C:\Pro$([char]0x201B)g") {
+    Set-Variable -Name $v -Value $p; [bool](& ([scriptblock]::Create($q.Clauses[0].Item1.Extent.Text))) } })
+if ($qIfs.Count -eq 2 -and ($qGot -join ',') -eq 'False,True,True,True,False,True,True,True') { 'ok   install.ps1 refuses ASCII and curly single quotes in the HKLM ProgramData/ProgramFilesDir paths' }
+else { $fail++; "FAIL install.ps1 must refuse single quotes (also U+2018-U+201B) in ProgramData and ProgramFilesDir: $($qGot -join ',')" }
+Remove-Variable ProgramData, ProgramFiles -ErrorAction SilentlyContinue
+# A kept bouncers folder (or its parent) whose ACL lets others delete or rename files gets a warning: the rule filter on
+# synthetic entries and on ProgramData's real ACL (the default the folders inherit), and its use on both folders.
+$wfn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-WeakAce' }, $true)
 $trAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
-if ($weakAst -and $trAst) {
-    $weakOf = { param($ConfigDir) . ([scriptblock]::Create($trAst.Extent.Text)); . ([scriptblock]::Create($weakAst.Extent.Text)); $weak }
-    $wd = Join-Path ([IO.Path]::GetTempPath()) "weak-$([guid]::NewGuid())"
-    New-Item -ItemType Directory $wd | Out-Null
-    $wa = New-Object Security.AccessControl.DirectorySecurity
-    $wa.SetAccessRuleProtection($true, $false)
-    $wa.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-18', 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-    $wa.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-    $wa.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
-    Set-Acl -LiteralPath $wd -AclObject $wa
-    $onWeak = @(& $weakOf $wd); $onPd = @(& $weakOf $env:ProgramData)
-    Remove-Item -LiteralPath $wd -Recurse -Force
-    if ($onWeak -contains 'S-1-5-32-545' -and -not $onPd) { 'ok   install.ps1 warns about a bouncers folder others may delete files in (not about the default ProgramData ACL)' }
-    else { $fail++; "FAIL install.ps1 weak folder check: Users Modify -> '$($onWeak -join ',')', ProgramData -> '$($onPd -join ',')'" }
-} else { $fail++; 'FAIL install.ps1: $weak or $trusted not found' }
+$weakAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$weak' }, $true)
+if ($wfn -and $trAst -and $weakAst -and $weakAst.Right.Extent.Text -match '^@\(foreach \(\$d in \$ConfigDir, \(Split-Path \$ConfigDir\)\)' -and $weakAst.Right.Extent.Text -match 'Where-Object \{ Test-WeakAce \$_ \}') {
+    . ([scriptblock]::Create($trAst.Extent.Text + "`n" + $wfn.Extent.Text))
+    $ace = { param($sid, $rights, $inh = 'None', $type = 'Allow') # Generic bits (as an inherit-only ACE can hold them) cannot go through FileSystemAccessRule's constructor: a stand-in rule.
+        [pscustomobject]@{ IdentityReference = [Security.Principal.SecurityIdentifier]$sid; AccessControlType = [Security.AccessControl.AccessControlType]$type
+            FileSystemRights = $(if ($rights -is [int]) { $rights } else { [int][Security.AccessControl.FileSystemRights]$rights }); InheritanceFlags = [Security.AccessControl.InheritanceFlags]$inh } }
+    $cases = @(
+        @((& $ace 'S-1-5-11' 'DeleteSubdirectoriesAndFiles'), $true), @((& $ace 'S-1-5-11' 'ChangePermissions'), $true), @((& $ace 'S-1-1-0' 'TakeOwnership'), $true),
+        @((& $ace 'S-1-5-11' 'Delete'), $true), @((& $ace 'S-1-5-32-545' 0x10000000), $true), @((& $ace 'S-1-5-32-545' 0x40000000), $true),
+        @((& $ace 'S-1-5-32-545' 'WriteData, AppendData' 'ObjectInherit'), $true), @((& $ace 'S-1-5-32-545' 'WriteData, AppendData' 'ContainerInherit'), $false),
+        @((& $ace 'S-1-5-32-545' 'ReadAndExecute' 'ContainerInherit, ObjectInherit'), $false), @((& $ace 'S-1-3-0' 'FullControl' 'ContainerInherit, ObjectInherit'), $false),
+        @((& $ace 'S-1-5-32-544' 'FullControl'), $false), @((& $ace 'S-1-5-18' 'FullControl'), $false), @((& $ace 'S-1-1-0' 'FullControl' 'None' 'Deny'), $false))
+    $bad = @(foreach ($c in $cases) { if ((Test-WeakAce $c[0]) -ne $c[1]) { "$($c[0].IdentityReference) $($c[0].FileSystemRights) $($c[0].InheritanceFlags) $($c[0].AccessControlType)" } })
+    $onPd = @((Get-Acl -LiteralPath $env:ProgramData).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { Test-WeakAce $_ } | ForEach-Object { $_.IdentityReference.Value })
+    if (-not $bad -and -not $onPd) { 'ok   install.ps1 warns about entries that let others delete or rename in the bouncers folder or its parent (not the ProgramData default)' }
+    else { $fail++; "FAIL install.ps1 Test-WeakAce: wrong on '$($bad -join '; ')', flags ProgramData '$($onPd -join ',')'" }
+} else { $fail++; 'FAIL install.ps1: Test-WeakAce must filter the ACLs of $ConfigDir and its parent' }
 # uninstall.ps1 decides "still registered" from the appcmd listing: run it against a stand-in appcmd.
 $regIf = $uAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq 'Test-Path $AppCmd' }
 $regSet = $uAst.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$registered = \[bool\]\$left' }
