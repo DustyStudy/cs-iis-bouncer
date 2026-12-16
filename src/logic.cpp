@@ -1296,7 +1296,10 @@ bool UnsafeXml(std::string_view s, bool truncated) {
     for (size_t i = 0; i < n;) {
         if (s[i] != '<') {
             size_t e = (std::min)(s.find('<', i), n);
-            if (s.substr(i, e - i).find_first_not_of(" \t\r\n") != npos && ++pieces > 1) return true;
+            std::string_view text = s.substr(i, e - i);
+            if (text.find_first_not_of(" \t\r\n") != npos && ++pieces > 1) return true;
+            // Ending inside an entity reference (&am), Go drops the whole last text node, not just the reference.
+            if (e == n && text.rfind('&') != npos && text.find(';', text.rfind('&')) == npos) return true;
             i = e;
             continue;
         }

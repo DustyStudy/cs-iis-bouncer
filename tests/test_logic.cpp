@@ -999,10 +999,14 @@ int main() {
         // A cut body: judged up to the cut. Go fails at the end inside CDATA, or inside a character in a tag.
         std::string soap = "<?xml version=\"1.0\"?><e><b><a>x &amp; y</a><c><![CDATA[y]]></c><!-- c --></b></e>";
         const size_t c0 = soap.find("<![CDATA[") + 9, c1 = soap.find("]]>") + 3;
-        for (size_t k = 1; k < soap.size(); ++k) CHECK(xml(soap.substr(0, k), true) == (k >= c0 && k < c1));
+        const size_t a0 = soap.find("&amp;");  // ending inside the reference: Go drops the text node
+        for (size_t k = 1; k < soap.size(); ++k)
+            CHECK(xml(soap.substr(0, k), true) == ((k >= c0 && k < c1) || (k > a0 && k < a0 + 5)));
         CHECK(xml("<a>x</a><![CDATA[y") && xml("<a><![CDATA[y]]", true));
         CHECK(xml("<a><c x=\"\xC3", true) && xml("<a><c\xE2\x82", true));
-        CHECK(xml("<a>t\xC3", true) && xml("<a>saml2</a>tail\xE4\xB8", true) &&!xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
+        CHECK(xml("<a><b>saml2 &am", true) && xml("<a><b>saml2 &", true) && xml("<a><b>saml2 &#3", true) && xml("<a>&amp; &l", true));
+        CHECK(!xml("<a><b>saml2 &amp; x", true) && !xml("<a><b>saml2 &amp;", true) && !xml("<a>&amp;</a>x", true));
+        CHECK(xml("<a>t\xC3", true) &&xml("<a>saml2</a>tail\xE4\xB8", true) &&!xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
         CHECK(!xml("<a>x</a><!", true) && !xml("<a>x</a><![CD", true) && xml("<a>x</a><!x", true));
         CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
     }
