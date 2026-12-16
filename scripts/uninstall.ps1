@@ -18,13 +18,16 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 $WinDir = Split-Path ([Environment]::SystemDirectory)
 $ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
 if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path." }
+# Program Files from HKLM too: an elevated admin's HKCU\Environment can redirect the ProgramFiles variable (and the recursive delete below).
+$ProgramFiles = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion').GetValue('ProgramFilesDir')
+if ($ProgramFiles -isnot [string] -or $ProgramFiles -notmatch '^[A-Za-z]:\\' -or $ProgramFiles.Contains('%')) { throw "ProgramFilesDir in HKLM ('$ProgramFiles') is not a local path." }
 
 $Name      = 'CrowdSecAppSecBouncer'
-$InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
+$InstallDir = Join-Path $ProgramFiles 'CrowdSec IIS Bouncer'
 $ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
-$Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
+$Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 
 # IIS Shared Configuration: appcmd edits the farm's shared applicationHost.config, so removing the registration
 # here would take the module off every node (same check as install.ps1).

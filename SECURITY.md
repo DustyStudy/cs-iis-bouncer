@@ -19,7 +19,7 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 
 | Version | Supported |
 |---|---|
-| `v0.2.x` and `main` | yes |
+| `v0.3.x` and `main` | yes |
 | anything older | no |
 
 ## Security model you should know about
@@ -28,6 +28,12 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   through uninspected whenever the CrowdSec AppSec engine is down, slow (past
   `appsec_timeout_ms`) or rejects the API key. Set `appsec_failure_action: ban` if you prefer
   failing closed (an AppSec outage then blocks every request).
+  The daily `CrowdSec hub upgrade` task that `install.ps1` creates restarts CrowdSec when the hub
+  changed, which is such an outage: about 20 s in our tests. It starts at a random time between
+  03:00 and 07:00, so the outage has no fixed hour, but an attacker who keeps sending a request
+  AppSec blocks can notice when it passes. Only `ban` closes that window. The task tests the new
+  config (`crowdsec -t`) before restarting and logs event 1005 if the test fails or CrowdSec does
+  not come back.
   With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
   WinHTTP failure) and when a request body cannot be read (read error, a body that ends before its
   `Content-Length`, or an allocation failure; the URI, headers and the part that arrived are still
