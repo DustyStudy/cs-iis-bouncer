@@ -5,6 +5,10 @@
 // once: every buffer WinHTTP may still touch belongs to the Call, which the last callback frees.
 #include "appsec_client.h"
 
+#include <aclapi.h>
+#include <sddl.h>
+#pragma comment(lib, "advapi32.lib")
+
 #include <algorithm>
 #include <cstring>
 #include <new>
@@ -168,6 +172,50 @@ unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, co
     WinHttpCloseHandle(h);  // cancels a pending operation
     Release(c);
     return ok ? status : 0;
+}
+
+namespace {
+bool TrustedSid(PSID sid, PSID ti) {
+    return sid && IsValidSid(sid) &&
+           (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
+            (ti && EqualSid(sid, ti)));
+}
+}  // namespace
+
+bool TrustedConfigFile(HANDLE f) {
+    // A link (opened with FILE_FLAG_OPEN_REPARSE_POINT) would make the checks below describe another file.
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(f, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(f, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
+                        &dacl, nullptr, &sd) != ERROR_SUCCESS)
+        return false;
+    PSID ti = nullptr;  // NT SERVICE\TrustedInstaller
+    ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti);
+    // The owner alone is not enough: a hard link to an admin-owned file anyone can write passes it. So no
+    // allow entry may give anyone else write, ACL or delete rights (a null DACL allows everything).
+    const DWORD kWrite = FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE |
+                         GENERIC_ALL;
+    bool trusted = TrustedSid(owner, ti) && dacl;
+    for (DWORD i = 0; trusted && i < dacl->AceCount; ++i) {
+        ACE_HEADER* ace = nullptr;
+        if (!GetAce(dacl, i, reinterpret_cast<void**>(&ace))) {
+            trusted = false;
+        } else if (ace->AceFlags & INHERIT_ONLY_ACE) {
+            continue;  // applies to children only
+        } else if (ace->AceType == ACCESS_ALLOWED_ACE_TYPE || ace->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
+            auto* a = reinterpret_cast<ACCESS_ALLOWED_ACE*>(ace);  // same layout for the callback type
+            if ((a->Mask & kWrite) && !TrustedSid(&a->SidStart, ti)) trusted = false;
+        } else if (ace->AceType != ACCESS_DENIED_ACE_TYPE && ace->AceType != ACCESS_DENIED_CALLBACK_ACE_TYPE &&
+                   ace->AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) {
+            trusted = false;  // an allow type we do not parse (object ACEs do not belong on a file)
+        }
+    }
+    if (ti) LocalFree(ti);
+    LocalFree(sd);
+    return trusted;
 }
 
 }  // namespace csb
