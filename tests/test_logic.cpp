@@ -155,6 +155,17 @@ int main() {
     CHECK(NeedsCookedCheck("/Telerik.Web.UI.WebResource%u002Eaxd", "/Telerik.Web.UI.WebResource.axd"));
     CHECK(NeedsCookedCheck("/api\\..\\x/handler.axd", "/x/handler.axd"));
     CHECK(NeedsCookedCheck("/a/./b", "/a/b"));
+    // HandlerPath: ASP.NET runs the first handler segment and reads the rest as PATH_INFO.
+    CHECK(HandlerPath("/upload.aspx/a") == "/upload.aspx");
+    CHECK(HandlerPath("/Telerik.Web.UI.WebResource.axd/") == "/Telerik.Web.UI.WebResource.axd");
+    CHECK(HandlerPath("/v1.0/upload.aspx/x/y") == "/v1.0/upload.aspx");
+    CHECK(HandlerPath("/a/B.AsMx/x") == "/a/B.AsMx" && HandlerPath("/s.svc/js") == "/s.svc");
+    CHECK(HandlerPath("/a.ashx/b.aspx/c") == "/a.ashx");
+    for (const char* x : {"/x.cshtml/p", "/x.vbhtml/p", "/x.rem/p", "/x.soap/p", "/x.axd/p", "/x.cshtm/p", "/x.vbhtm/p",
+                          "/x.xamlx/p", "/x.xoml/p", "/x.rules/p"})
+        CHECK(HandlerPath(x) == std::string(x).substr(0, std::string(x).size() - 2));
+    CHECK(HandlerPath("/a/b.aspx") == "/a/b.aspx" && HandlerPath("/x.aspxfoo/y") == "/x.aspxfoo/y");
+    CHECK(HandlerPath("/") == "/" && HandlerPath("") == "" && HandlerPath("/a/b/c") == "/a/b/c");
     CHECK(!NeedsCookedCheck("/a/b.aspx", "/a/b.aspx"));
     CHECK(!NeedsCookedCheck("/a%2Fb%41%c3%a9", "/a/bA\xC3\xA9"));
     CHECK(NeedsCookedCheck("/a\\b", "/a/b"));  // AppSec must also see the '/' form http.sys routes on
@@ -385,6 +396,21 @@ int main() {
         const std::string pct = "a=" + std::string(1000, '%') + "&a=";
         CHECK(FormCopy(pct, "a=", {}, 1 << 20, &out) && out.size() > 9 * pct.size() - 100);
         CHECK(!FormCopy(pct, "a=", {}, 9000, &out));
+        auto copy = [&out](const char* body) { return FormCopy(body, "", {}, 1 << 20, &out) ? out : "fail"; };
+        // Coraza's form parser keeps one value list per lower-cased name, in Go map order: names Go folds together
+        // go as their first spelling, so a later spelling cannot overwrite the value with the payload.
+        CHECK(copy("cmd=ls&CMD=x") == "cmd=ls&cmd=x&cmd=ls,x");
+        CHECK(copy("k=1&%E2%84%AA=2") == "k=1&k=2&k=1,2");                    // Kelvin sign: Go lower-cases it to k
+        CHECK(copy("i=1&%C4%B0=2") == "i=1&i=2&i=1,2");                       // U+0130: Go's i, not .NET's
+        CHECK(copy("%C3%A9=1&%C3%89=2") == "%C3%A9=1&%C3%A9=2&%C3%A9=1,2");
+        CHECK(copy("x%FF=1&X%FF=2") == "x%FF=1&x%FF=2&x%FF=1,2");             // invalid UTF-8: U+FFFD for both
+        CHECK(copy("a&A=1") == "a&a=1" && copy("id=1") == "id=1");
+        // ASP.NET Core's jQuery names: x[] and [x] bind x, x[y] binds x.y; indexes and malformed names stay.
+        CHECK(copy("jk[]=1") == "jk[]=1&jk=1" && copy("jk%5B%5D=1") == "jk%5B%5D=1&jk=1" && copy("[jk]=1") == "[jk]=1&jk=1");
+        CHECK(copy("a[b]=1") == "a[b]=1&a.b=1" && copy("a[0]=1") == "a[0]=1" && copy("a[b=1") == "a[b=1" && copy(".x=1") == ".x=1");
+        RequestInfo jq;
+        jq.uri = "/s?jk[]=1&Q=1&q=2";
+        CHECK(Has(BuildAppsecHeaders(jq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?jk[]=1&Q=1&q=2&Q=1,2&jk=1\r\n"));
     }
 
     // Round 6 (live test 19a): the copy is capped at 2x max_body_bytes (within AppSec's 10 MiB), and an AppSec
@@ -872,6 +898,127 @@ int main() {
                              std::string(1 << 20, '-');
         CHECK(bad(mp + std::string(70, '-'), dashes));
     }
+
+    // UnsafeStructuredBody: JSON or XML that CrowdSec AppSec (Coraza 3.8.1-crowdsec, CRS inband) let through
+    // while ASP.NET reads it (each "bad" case below passed AppSec with a payload its rules block in plain form).
+    {
+        auto json = [](const std::string& b, bool cut = false) { return UnsafeStructuredBody("application/json", b, cut); };
+        auto xml = [](const std::string& b, bool cut = false) { return UnsafeStructuredBody("text/xml; charset=utf-8", b, cut); };
+        // Strict JSON passes, also as any type AppSec gets as JSON.
+        CHECK(!json("{\"id\":\"1\",\"a\":[1,-2.5e+3,true,false,null,{}],\"b\":{\"c\":\"\\u00e9\\n\\\"\"}}"));
+        CHECK(!json(" [ ] \r\n") && !json("\"x\"") && !json("0") && !json("-0.0E-1") && !json("") && !json(" \n"));
+        CHECK(!UnsafeStructuredBody("Application/vnd.api+JSON", "{\"a\":1}", false));
+        CHECK(UnsafeStructuredBody("Application/vnd.api+JSON", "{a:1}", false));
+        CHECK(UnsafeStructuredBody("text/json; charset=utf-8", "{'a':1}", false));
+        CHECK(!UnsafeStructuredBody("text/plain", "{a:1}", false));  // AppSec does not parse it as JSON either
+        CHECK(!UnsafeStructuredBody("application/x-www-form-urlencoded", "a=<x", false));
+        // Newtonsoft (Web API 2, MVC Core + Newtonsoft) and JavaScriptSerializer (MVC 5) read these; gjson does not.
+        CHECK(json("{'id':'1'}"));                    // single quotes
+        CHECK(json("{id:\"1\"}"));                    // bare name
+        CHECK(json("/*x*/{\"id\":\"1\"}"));           // comments
+        CHECK(json("{\"id\":\"1\"}//c"));
+        CHECK(json("{\"id\":\"1\",}"));               // trailing comma
+        CHECK(json("[\"a\",,\"b\"]"));
+        CHECK(json("{\"id\":0x10}") && json("{\"id\":01}") && json("{\"id\":1.}") && json("{\"id\":.5}"));
+        CHECK(json("{\"id\":undefined}") && json("{\"id\":NaN}") && json("{\"id\":tru}"));
+        CHECK(json("\xEF\xBB\xBF{\"id\":\"1\"}"));    // .NET skips a UTF-8 byte-order mark, gjson does not
+        CHECK(json(std::string("{\"id\":\"1\"}\0", 11)));
+        CHECK(json("{\"id\":\"a\tb\"}") && json("{\"id\":\"\\x41\"}") && json("{\"id\":\"\\u12g4\"}"));
+        CHECK(json("{\"a\":1 \"b\":2}") && json("{\"a\" 1}") && json("{\"a\":1}}") && json("{\"a\":1}{\"b\":2}"));
+        // A cut body: any valid prefix passes, an invalid one does not.
+        std::string doc = "{\"a\":[1,22,{\"b\":\"x\\u0041\"}],\"c\":-1.5e3,\"d\":true,\"e\":null}";
+        for (size_t k = 1; k < doc.size(); ++k) {
+            CHECK(!json(doc.substr(0, k), true));
+            CHECK(json(doc.substr(0, k)) == (doc.substr(0, k).find_first_not_of(" ") != std::string::npos));
+        }
+        CHECK(json("{\"a\":1,}", true) && json("{'a", true) && json("{\"a\" x", true));
+        // gjson takes the escape after a high surrogate as its pair and drops it: \u0027 vanishes for AppSec.
+        CHECK(json("{\"a\":\"\\ud800\\u0027 or 1=1\"}") && json("{\"a\":\"\\ud800x\"}") && json("{\"a\":\"\\uD800\\uE000\"}"));
+        CHECK(!json("{\"a\":\"\\ud83d\\ude00\\uDBFF\\uDFFF\"}"));
+        CHECK(json("{\"a\":\"\\udc00\"}") && json("{\"a\":\"\\udc00\\u0027 or 1=1\"}") && json("{\"\\uDFFF\\u0071\":1}"));
+        CHECK(!json("{\"a\":\"\\ud800\\u", true) && !json("{\"a\":\"\\ud800", true) && json("{\"a\":\"\\ud800\\x", true));
+        // Lane 4's L4-5: the array-length entries of 62 nested arrays pass Coraza's flatten budget; 61 do not.
+        auto nest = [](int d) { return "{\"a\":" + std::string(d, '[') + std::string(d, ']') + ",\"VMwareSSOToken\":\"saml2\"}"; };
+        CHECK(!json(nest(61)) && json(nest(62)));
+        // Coraza stops flattening at 8x the body (json.kkk.kkk...l0=1 entries): the field after it is never read.
+        std::string deep;
+        for (int k = 0; k < 30; ++k) deep += "{\"kkkkkkkkkk\":";
+        for (int k = 0; k < 100; ++k) deep += (k ? ",\"l" : "{\"l") + std::to_string(k) + "\":1";
+        deep += "}" + std::string(30, '}');
+        CHECK(json("{\"pad\":" + deep + ",\"id\":\"x\"}"));  // 1.3 KB; passed AppSec with a SQLi in id
+        CHECK(!json("{\"pad\":{\"k\":{\"l0\":1,\"l1\":2}},\"id\":\"x\"}"));
+        std::string wide = "{";  // flat and long is fine: about 1x
+        for (int k = 0; k < 900; ++k) wide += (k ? ",\"name" : "\"name") + std::to_string(k) + "\":\"value\"";
+        CHECK(!json(wide + "}"));
+        std::string arr = "[";  // 2000 "json.N" keys at 2 bytes of body each: about 5x
+        for (int k = 0; k < 2000; ++k) arr += k ? ",1" : "1";
+        CHECK(!json(arr + "]"));
+        CHECK(json(std::string(100, '[') + std::string(100, ']')));  // 100 length entries "json.0.0...": 25x
+        CHECK(json(std::string(1001, '[') + std::string(1001, ']')));
+        CHECK(!json(std::string(30, '[') + std::string(30, ']')));
+        CHECK(json(std::string(1 << 20, '['), true) && !json("[\"" + std::string(1 << 20, 'a'), true));  // no recursion
+
+        // XML: what WCF, ASMX, XmlReader and XmlDocument read, and Go's decoder (Coraza) reads too.
+        CHECK(!xml("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- c --><s:Envelope xmlns:s=\"u\"><s:Body>"
+                   "<a x='1>2'>caf\xC3\xA9 &amp; &#233;&#x1F600;</a><b> <![CDATA[<x>]]> </b><c/><link/>"
+                   "<param a=\"b\" /></s:Body></s:Envelope><!-- end -->"));
+        CHECK(!xml("<?xml version='1.0' encoding='UTF-8' standalone='yes'?><a/>") && !xml("<a>x</a>\n"));
+        CHECK(!xml("<?xml-stylesheet href=\"a.xsl\"?><a/>") && !xml("<a><?pi x?></a>") && !xml("<a><!--c--></a>"));
+        CHECK(!UnsafeStructuredBody("application/soap+xml", "<a/>", false));
+        CHECK(UnsafeStructuredBody("application/soap+xml", "<!DOCTYPE a><a/>", false));
+        CHECK(UnsafeStructuredBody("text/html", "<a><input>x</input></a>", false));  // WCF reads text/html as XML
+        // Go fails the whole document on any encoding but utf-8 and any version but 1.0; .NET reads them.
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"us-ascii\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"utf8\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.1\"?><a>x</a>") && xml("<a>x</a><?xml version=\"2\"?>"));
+        CHECK(xml("<?xml version=\"1.0\" xencoding=\"latin1\" encoding=\"utf-8\"?><a/>"));  // Go's first match
+        CHECK(!xml("<?xml version=\"1.0\" encoding = \"latin1\"?><a/>"));  // Go: no encoding (spaces); ASCII the same
+        // Non-UTF-8 bytes and characters XML forbids fail Go; .NET reads them under a latin1 charset or as &#N;.
+        CHECK(xml("<a>x</a><b>\xE9</b>") && xml("<a>\xC0\xAF</a>") && xml("<a>\xED\xA0\x80</a>") && xml("<a>\xF4\x90\x80\x80</a>"));
+        CHECK(xml("<a>x\x01</a>") && xml("<a>\xEF\xBF\xBE</a>") && xml(std::string("<a>\0</a>", 8)));
+        CHECK(xml("<a><b>x</b><c>&#1;</c></a>") && xml("<a>&#xFFFE;</a>") && xml("<a x='&#x1;'/>") && xml("<a>&#0;</a>"));
+        CHECK(xml("<a>&#xD800;</a>") && xml("<a>&#x110000;</a>") && xml("<a>&#99999999999999999999;</a>"));
+        CHECK(!xml("<a>&#9;&#10;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</a>") && !xml("<a>&#x;&#;&#X1;</a>"));
+        CHECK(xml("<a>x</a>\xE2\x82", true) && xml("<a>x</a>\xE2\x82"));  // Go: "invalid UTF-8", not EOF
+        // A DOCTYPE's entities: XmlDocument expands &e;, Go keeps "&e;".
+        CHECK(xml("<!DOCTYPE a [<!ENTITY e \"saml2\">]><a>&e;</a>") && xml("<a/><!ENTITY x 'y'>"));
+        // Text split by a comment, processing instruction or CDATA: .NET joins it, Coraza sees each piece alone.
+        CHECK(xml("<a>1' union sel<!--x-->ect 1</a>") && xml("<a>sa<?x y?>ml2</a>") && xml("<a>sa<![CDATA[ml2]]></a>"));
+        CHECK(xml("<a>sa <![CDATA[ml2]]></a>") && xml("<a><![CDATA[sa]]>ml2</a>") && xml("<a><![CDATA[sa]]><![CDATA[ml2]]></a>"));
+        CHECK(xml("<a>sa<![CDATA[]]>ml2</a>") && xml("<a>sa<!---->ml2</a>"));
+        CHECK(!xml("<a>x<b>y</b>z</a>") && !xml("<a> <![CDATA[x]]> <!--c--> </a>") && !xml("<a><!--c-->x<!--d--></a>"));
+        // Elements Go's HTML mode auto-closes: an end tag after content fails the whole document in Go.
+        CHECK(xml("<a><input>saml2</input></a>") && xml("<a><b>x</b><link>y</link></a>") && xml("<a><BR>x</BR></a>"));
+        CHECK(xml("<a><x:param xmlns:x='u'>v</x:param></a>") && xml("<param>v</param>") && xml("<a><base></base></a>"));
+        for (const char* t : {"basefont", "br", "area", "link", "img", "param", "hr", "input", "col", "frame",
+                              "isindex", "base", "meta"})
+            CHECK(xml(std::string("<a><") + t + " k='v'>x</" + t + "></a>"));
+        CHECK(!xml("<a><params>x</params><linker>y</linker><colour/><meta/><br /></a>"));
+        CHECK(xml("<a><lin\xE2\x84\xAA>x</lin\xE2\x84\xAA></a>") && xml("<a><ba\xC5\xBF" "e>x</ba\xC5\xBF" "e></a>"));  // EqualFold
+        // A cut body: judged up to the cut. Go fails at the end inside CDATA, or inside a character in a tag.
+        std::string soap = "<?xml version=\"1.0\"?><e><b><a>x &amp; y</a><c><![CDATA[y]]></c><!-- c --></b></e>";
+        const size_t c0 = soap.find("<![CDATA[") + 9, c1 = soap.find("]]>") + 3;
+        const size_t a0 = soap.find("&amp;");  // ending inside the reference: Go drops the text node
+        for (size_t k = 1; k < soap.size(); ++k)
+            CHECK(xml(soap.substr(0, k), true) == ((k >= c0 && k < c1) || (k > a0 && k < a0 + 5)));
+        CHECK(xml("<a>x</a><![CDATA[y") && xml("<a><![CDATA[y]]", true));
+        CHECK(xml("<a><c x=\"\xC3", true) && xml("<a><c\xE2\x82", true));
+        CHECK(xml("<a><b>saml2 &am", true) && xml("<a><b>saml2 &", true) && xml("<a><b>saml2 &#3", true) && xml("<a>&amp; &l", true));
+        CHECK(!xml("<a><b>saml2 &amp; x", true) && !xml("<a><b>saml2 &amp;", true) && !xml("<a>&amp;</a>x", true));
+        CHECK(xml("<a>t\xC3", true) &&xml("<a>saml2</a>tail\xE4\xB8", true) &&!xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
+        CHECK(!xml("<a>x</a><!", true) && !xml("<a>x</a><![CD", true) && xml("<a>x</a><!x", true));
+        CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
+    }
+
+    // Utf8CutLength: only a trailing incomplete character is dropped.
+    CHECK(Utf8CutLength("") == 0 && Utf8CutLength("abc") == 3 && Utf8CutLength("a\xC3") == 1);
+    CHECK(Utf8CutLength("a\xE4\xB8") == 1 && Utf8CutLength("a\xF0\x9F\x98") == 1 && Utf8CutLength("a\xF0\x9F\x98\x80") == 5);
+    CHECK(Utf8CutLength("\xE4\xB8\xAD") == 3 && Utf8CutLength("a\xC3\xA9") == 3 && Utf8CutLength("\xC3") == 0);
+    CHECK(Utf8CutLength("a\x80") == 2 && Utf8CutLength("a\xFF") == 2 && Utf8CutLength("a\xC0") == 2);
+    CHECK(Utf8CutLength("a\xC3\xA9\x80") == 4 && Utf8CutLength("\x80\x80\x80\x80") == 4 && Utf8CutLength("a\xF5\x80") == 3);
+    CHECK(!UnsafeStructuredBody("application/xml", std::string_view("<a>t\xE4\xB8", Utf8CutLength("<a>t\xE4\xB8")), true));
 
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;

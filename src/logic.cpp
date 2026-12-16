@@ -8,6 +8,8 @@
 namespace csb {
 namespace {
 
+std::string JQueryArgs(std::string_view args);  // defined with the other argument helpers below
+
 std::string Trim(const std::string& s) {
     const char* ws = " \t\r\n";
     size_t b = s.find_first_not_of(ws);
@@ -236,7 +238,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     if (q != std::string::npos) {
         std::string_view query = std::string_view(uri).substr(q + 1);
         // Both built before uri changes. With a form copy, the full Params join (form values included) is there.
-        uri += RepeatedArgs(query) + (formCopy ? std::string() : ParamsArgs(query, {}, original));
+        uri += RepeatedArgs(query) + JQueryArgs(query) + (formCopy ? std::string() : ParamsArgs(query, {}, original));
     }
     add("X-Crowdsec-Appsec-Uri", uri);
     add("X-Crowdsec-Appsec-Host", r.host);
@@ -368,6 +370,19 @@ std::string PercentEncodePath(const std::string& utf8) {
     return out;
 }
 
+std::string HandlerPath(const std::string& cooked) {
+    static const char* const kExt[] = {".aspx", ".asmx", ".ashx", ".axd", ".svc", ".cshtml", ".vbhtml", ".rem", ".soap",
+                                         ".cshtm", ".vbhtm", ".xamlx", ".xoml", ".rules"};  // Web Pages, WF/WCF activation
+    for (size_t b = 0, e; (e = cooked.find('/', b)) != std::string::npos; b = e + 1) {
+        std::string seg = Lower(cooked.substr(b, e - b));
+        for (const char* x : kExt) {
+            size_t n = std::char_traits<char>::length(x);
+            if (seg.size() >= n && seg.compare(seg.size() - n, n, x) == 0) return cooked.substr(0, e);
+        }
+    }
+    return cooked;  // the last segment has nothing after it
+}
+
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8) {
     std::string d;
     for (size_t i = 0; i < rawPath.size(); ++i) {
@@ -402,6 +417,186 @@ bool AmbiguousBodyType(const std::string& contentType) {
 }
 
 namespace {
+// Go's unicode.ToLower, which strings.ToLower applies to each rune: lower = r + delta for every step-th rune of
+// [lo, hi], else r. Coraza lowercases argument names with it. Generated from Go's tables (go1.25, Unicode 15).
+struct LowerRange {
+    unsigned lo, hi;
+    int delta;
+    unsigned step;
+};
+const LowerRange kGoLower[] = {
+    {0xC0, 0xD6, 32, 1}, {0xD8, 0xDE, 32, 1}, {0x100, 0x12E, 1, 2}, {0x130, 0x130, -199, 1}, {0x132, 0x136, 1, 2},
+    {0x139, 0x147, 1, 2}, {0x14A, 0x176, 1, 2}, {0x178, 0x178, -121, 1}, {0x179, 0x17D, 1, 2}, {0x181, 0x181, 210, 1},
+    {0x182, 0x184, 1, 2}, {0x186, 0x186, 206, 1}, {0x187, 0x187, 1, 1}, {0x189, 0x18A, 205, 1}, {0x18B, 0x18B, 1, 1},
+    {0x18E, 0x18E, 79, 1}, {0x18F, 0x18F, 202, 1}, {0x190, 0x190, 203, 1}, {0x191, 0x191, 1, 1}, {0x193, 0x193, 205, 1},
+    {0x194, 0x194, 207, 1}, {0x196, 0x196, 211, 1}, {0x197, 0x197, 209, 1}, {0x198, 0x198, 1, 1}, {0x19C, 0x19C, 211, 1},
+    {0x19D, 0x19D, 213, 1}, {0x19F, 0x19F, 214, 1}, {0x1A0, 0x1A4, 1, 2}, {0x1A6, 0x1A6, 218, 1}, {0x1A7, 0x1A7, 1, 1},
+    {0x1A9, 0x1A9, 218, 1}, {0x1AC, 0x1AC, 1, 1}, {0x1AE, 0x1AE, 218, 1}, {0x1AF, 0x1AF, 1, 1}, {0x1B1, 0x1B2, 217, 1},
+    {0x1B3, 0x1B5, 1, 2}, {0x1B7, 0x1B7, 219, 1}, {0x1B8, 0x1B8, 1, 1}, {0x1BC, 0x1BC, 1, 1}, {0x1C4, 0x1C4, 2, 1},
+    {0x1C5, 0x1C5, 1, 1}, {0x1C7, 0x1C7, 2, 1}, {0x1C8, 0x1C8, 1, 1}, {0x1CA, 0x1CA, 2, 1}, {0x1CB, 0x1DB, 1, 2},
+    {0x1DE, 0x1EE, 1, 2}, {0x1F1, 0x1F1, 2, 1}, {0x1F2, 0x1F4, 1, 2}, {0x1F6, 0x1F6, -97, 1}, {0x1F7, 0x1F7, -56, 1},
+    {0x1F8, 0x21E, 1, 2}, {0x220, 0x220, -130, 1}, {0x222, 0x232, 1, 2}, {0x23A, 0x23A, 10795, 1}, {0x23B, 0x23B, 1, 1},
+    {0x23D, 0x23D, -163, 1}, {0x23E, 0x23E, 10792, 1}, {0x241, 0x241, 1, 1}, {0x243, 0x243, -195, 1}, {0x244, 0x244, 69, 1},
+    {0x245, 0x245, 71, 1}, {0x246, 0x24E, 1, 2}, {0x370, 0x372, 1, 2}, {0x376, 0x376, 1, 1}, {0x37F, 0x37F, 116, 1},
+    {0x386, 0x386, 38, 1}, {0x388, 0x38A, 37, 1}, {0x38C, 0x38C, 64, 1}, {0x38E, 0x38F, 63, 1}, {0x391, 0x3A1, 32, 1},
+    {0x3A3, 0x3AB, 32, 1}, {0x3CF, 0x3CF, 8, 1}, {0x3D8, 0x3EE, 1, 2}, {0x3F4, 0x3F4, -60, 1}, {0x3F7, 0x3F7, 1, 1},
+    {0x3F9, 0x3F9, -7, 1}, {0x3FA, 0x3FA, 1, 1}, {0x3FD, 0x3FF, -130, 1}, {0x400, 0x40F, 80, 1}, {0x410, 0x42F, 32, 1},
+    {0x460, 0x480, 1, 2}, {0x48A, 0x4BE, 1, 2}, {0x4C0, 0x4C0, 15, 1}, {0x4C1, 0x4CD, 1, 2}, {0x4D0, 0x52E, 1, 2},
+    {0x531, 0x556, 48, 1}, {0x10A0, 0x10C5, 7264, 1}, {0x10C7, 0x10C7, 7264, 1}, {0x10CD, 0x10CD, 7264, 1}, {0x13A0, 0x13EF, 38864, 1},
+    {0x13F0, 0x13F5, 8, 1}, {0x1C89, 0x1C89, 1, 1}, {0x1C90, 0x1CBA, -3008, 1}, {0x1CBD, 0x1CBF, -3008, 1}, {0x1E00, 0x1E94, 1, 2},
+    {0x1E9E, 0x1E9E, -7615, 1}, {0x1EA0, 0x1EFE, 1, 2}, {0x1F08, 0x1F0F, -8, 1}, {0x1F18, 0x1F1D, -8, 1}, {0x1F28, 0x1F2F, -8, 1},
+    {0x1F38, 0x1F3F, -8, 1}, {0x1F48, 0x1F4D, -8, 1}, {0x1F59, 0x1F5F, -8, 2}, {0x1F68, 0x1F6F, -8, 1}, {0x1F88, 0x1F8F, -8, 1},
+    {0x1F98, 0x1F9F, -8, 1}, {0x1FA8, 0x1FAF, -8, 1}, {0x1FB8, 0x1FB9, -8, 1}, {0x1FBA, 0x1FBB, -74, 1}, {0x1FBC, 0x1FBC, -9, 1},
+    {0x1FC8, 0x1FCB, -86, 1}, {0x1FCC, 0x1FCC, -9, 1}, {0x1FD8, 0x1FD9, -8, 1}, {0x1FDA, 0x1FDB, -100, 1}, {0x1FE8, 0x1FE9, -8, 1},
+    {0x1FEA, 0x1FEB, -112, 1}, {0x1FEC, 0x1FEC, -7, 1}, {0x1FF8, 0x1FF9, -128, 1}, {0x1FFA, 0x1FFB, -126, 1}, {0x1FFC, 0x1FFC, -9, 1},
+    {0x2126, 0x2126, -7517, 1}, {0x212A, 0x212A, -8383, 1}, {0x212B, 0x212B, -8262, 1}, {0x2132, 0x2132, 28, 1}, {0x2160, 0x216F, 16, 1},
+    {0x2183, 0x2183, 1, 1}, {0x24B6, 0x24CF, 26, 1}, {0x2C00, 0x2C2F, 48, 1}, {0x2C60, 0x2C60, 1, 1}, {0x2C62, 0x2C62, -10743, 1},
+    {0x2C63, 0x2C63, -3814, 1}, {0x2C64, 0x2C64, -10727, 1}, {0x2C67, 0x2C6B, 1, 2}, {0x2C6D, 0x2C6D, -10780, 1}, {0x2C6E, 0x2C6E, -10749, 1},
+    {0x2C6F, 0x2C6F, -10783, 1}, {0x2C70, 0x2C70, -10782, 1}, {0x2C72, 0x2C72, 1, 1}, {0x2C75, 0x2C75, 1, 1}, {0x2C7E, 0x2C7F, -10815, 1},
+    {0x2C80, 0x2CE2, 1, 2}, {0x2CEB, 0x2CED, 1, 2}, {0x2CF2, 0x2CF2, 1, 1}, {0xA640, 0xA66C, 1, 2}, {0xA680, 0xA69A, 1, 2},
+    {0xA722, 0xA72E, 1, 2}, {0xA732, 0xA76E, 1, 2}, {0xA779, 0xA77B, 1, 2}, {0xA77D, 0xA77D, -35332, 1}, {0xA77E, 0xA786, 1, 2},
+    {0xA78B, 0xA78B, 1, 1}, {0xA78D, 0xA78D, -42280, 1}, {0xA790, 0xA792, 1, 2}, {0xA796, 0xA7A8, 1, 2}, {0xA7AA, 0xA7AA, -42308, 1},
+    {0xA7AB, 0xA7AB, -42319, 1}, {0xA7AC, 0xA7AC, -42315, 1}, {0xA7AD, 0xA7AD, -42305, 1}, {0xA7AE, 0xA7AE, -42308, 1}, {0xA7B0, 0xA7B0, -42258, 1},
+    {0xA7B1, 0xA7B1, -42282, 1}, {0xA7B2, 0xA7B2, -42261, 1}, {0xA7B3, 0xA7B3, 928, 1}, {0xA7B4, 0xA7C2, 1, 2}, {0xA7C4, 0xA7C4, -48, 1},
+    {0xA7C5, 0xA7C5, -42307, 1}, {0xA7C6, 0xA7C6, -35384, 1}, {0xA7C7, 0xA7C9, 1, 2}, {0xA7CB, 0xA7CB, -42343, 1}, {0xA7CC, 0xA7DA, 1, 2},
+    {0xA7DC, 0xA7DC, -42561, 1}, {0xA7F5, 0xA7F5, 1, 1}, {0xFF21, 0xFF3A, 32, 1}, {0x10400, 0x10427, 40, 1}, {0x104B0, 0x104D3, 40, 1},
+    {0x10570, 0x1057A, 39, 1}, {0x1057C, 0x1058A, 39, 1}, {0x1058C, 0x10592, 39, 1}, {0x10594, 0x10595, 39, 1}, {0x10C80, 0x10CB2, 64, 1},
+    {0x10D50, 0x10D65, 32, 1}, {0x118A0, 0x118BF, 32, 1}, {0x16E40, 0x16E5F, 32, 1}, {0x16EA0, 0x16EB8, 27, 1}, {0x1E900, 0x1E921, 34, 1},
+};
+
+// strings.ToLower of a name's bytes, as Go does it: an invalid UTF-8 byte becomes U+FFFD.
+std::string GoLower(std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            ++i;
+            continue;
+        }
+        size_t len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        unsigned long cp = c & (0x7F >> len);
+        for (size_t k = 1; len && k < len; ++k) {
+            unsigned char t = i + k < s.size() ? static_cast<unsigned char>(s[i + k]) : 0;
+            if ((t & 0xC0) != 0x80) len = 0;
+            cp = cp << 6 | (t & 0x3F);
+        }
+        if (len && ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+                    (cp >= 0xD800 && cp <= 0xDFFF)))
+            len = 0;
+        if (!len) {
+            cp = 0xFFFD;
+            len = 1;
+        }
+        for (const LowerRange& r : kGoLower)
+            if (cp >= r.lo && cp <= r.hi && (cp - r.lo) % r.step == 0) {
+                cp = static_cast<unsigned long>(static_cast<long>(cp) + r.delta);
+                break;
+            }
+        // UTF-8 bytes of cp (the Kelvin sign and U+0130 lower to ASCII).
+        int n = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        static const unsigned char lead[] = {0, 0, 0xC0, 0xE0, 0xF0};
+        out += static_cast<char>(n == 1 ? cp : lead[n] | (cp >> (6 * (n - 1))));
+        for (int k = n - 2; k >= 0; --k) out += static_cast<char>(0x80 | ((cp >> (6 * k)) & 0x3F));
+        i += len;
+    }
+    return out;
+}
+
+// An argument name decoded as both sides decode names: '+' and %XX.
+std::string DecodeName(std::string_view raw) {
+    std::string key;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '%' && i + 2 < raw.size() && HexVal(raw[i + 1]) >= 0 && HexVal(raw[i + 2]) >= 0) {
+            c = static_cast<char>(HexVal(raw[i + 1]) * 16 + HexVal(raw[i + 2]));
+            i += 2;
+        } else if (c == '+') {
+            c = ' ';
+        }
+        key += c;
+    }
+    return key;
+}
+
+// Bytes outside [A-Za-z0-9-._~] as %XX.
+void PctEncode(std::string* out, std::string_view s) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if ((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '-' || c == '.' || c == '_' ||
+            c == '~') {
+            *out += static_cast<char>(c);
+            continue;
+        }
+        *out += '%';
+        *out += hex[c >> 4];
+        *out += hex[c & 0x0F];
+    }
+}
+
+// Coraza's form body processor stores each decoded name with Set into a map keyed by strings.ToLower(name), so
+// of names that differ only in case ("cmd" and "CMD", "k" and the Kelvin sign) one spelling's values, picked in
+// Go's random map order, replace the others'. Each pair is rewritten to the first spelling of its name.
+std::string CanonicalNames(std::string_view args) {
+    struct First {
+        std::string_view raw;
+        std::string decoded;
+    };
+    std::map<std::string, First> first;
+    std::string out;
+    out.reserve(args.size());
+    for (size_t b = 0; b <= args.size();) {
+        size_t e = std::min(args.find('&', b), args.size());
+        std::string_view pair = args.substr(b, e - b);
+        if (b) out += '&';
+        b = e + 1;
+        size_t eq = std::min(pair.find('='), pair.size());  // a pair without '=' is a name to Coraza too
+        std::string_view raw = pair.substr(0, eq);
+        std::string decoded = DecodeName(raw);
+        auto it = first.emplace(GoLower(decoded), First{raw, decoded}).first;
+        out += it->second.decoded == decoded ? raw : it->second.raw;
+        out += pair.substr(eq);
+    }
+    return out;
+}
+
+// ASP.NET Core MVC's jQuery value providers (form and query, on by default) read "x[]" as x and "x[f]" as x.f
+// ("[]" dropped, "[f]" with f not starting with a digit as ".f", "[0]" kept); a leading "." is the top level
+// (so "[jk]" binds jk). "&name=v" with that name for each pair it changes, so rules keyed on the name see it.
+std::string JQueryArgs(std::string_view args) {
+    std::string out;
+    for (size_t b = 0; b <= args.size();) {
+        size_t e = std::min(args.find('&', b), args.size());
+        std::string_view pair = args.substr(b, e - b);
+        b = e + 1;
+        size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) continue;
+        std::string key = DecodeName(pair.substr(0, eq)), mvc;
+        size_t pos = 0, open = key.find('[');
+        if (open == std::string::npos) continue;
+        bool bad = false;
+        for (; open != std::string::npos; open = key.find('[', pos)) {
+            mvc += key.substr(pos, open - pos);
+            size_t close = key.find(']', open);
+            if (close == std::string::npos) {
+                bad = true;  // ASP.NET Core refuses the request
+                break;
+            }
+            if (close > open + 1 && key[open + 1] >= '0' && key[open + 1] <= '9') mvc += key.substr(open, close - open + 1);
+            else if (close > open + 1) mvc += "." + key.substr(open + 1, close - open - 1);
+            pos = close + 1;
+        }
+        if (bad) continue;
+        mvc += key.substr(pos);
+        if (!mvc.empty() && mvc[0] == '.') mvc.erase(0, 1);
+        if (mvc.empty() || mvc == key) continue;
+        out += '&';
+        PctEncode(&out, mvc);
+        out += pair.substr(eq);
+    }
+    return out;
+}
+
 // "&name=v1,v2" for each name given more than once in all parts (spanning: in more than one part).
 std::string JoinRepeated(std::initializer_list<std::string_view> parts, bool spanning) {
     struct Arg {
@@ -409,7 +604,8 @@ std::string JoinRepeated(std::initializer_list<std::string_view> parts, bool spa
         std::vector<std::string_view> values;
         unsigned parts = 0;  // a bit per part the name is in
     };
-    // shortcut: names match ignoring ASCII case only (.NET ignores Unicode case too); widen if a rule needs it.
+    // Names match as Go's strings.ToLower makes them equal: .NET's OrdinalIgnoreCase for nearly all letters.
+    // shortcut: a few letters .NET folds and Go does not (and back) are not joined; widen if a rule needs it.
     std::map<std::string, Arg> byName;
     unsigned bit = 1;
     for (std::string_view args : parts) {
@@ -419,18 +615,7 @@ std::string JoinRepeated(std::initializer_list<std::string_view> parts, bool spa
             b = e + 1;
             size_t eq = pair.find('=');
             if (eq == std::string_view::npos) continue;  // System.Web: a null name, Coraza: a name; left as is
-            std::string key;
-            for (size_t i = 0; i < eq; ++i) {  // decoded as both sides decode names: '+' and %XX
-                char c = pair[i];
-                if (c == '%' && i + 2 < eq && HexVal(pair[i + 1]) >= 0 && HexVal(pair[i + 2]) >= 0) {
-                    c = static_cast<char>(HexVal(pair[i + 1]) * 16 + HexVal(pair[i + 2]));
-                    i += 2;
-                } else if (c == '+') {
-                    c = ' ';
-                }
-                key += c;
-            }
-            Arg& a = byName[Lower(key)];
+            Arg& a = byName[GoLower(DecodeName(pair.substr(0, eq)))];
             if (a.values.empty()) a.name = pair.substr(0, eq);
             a.values.push_back(pair.substr(eq + 1));
             a.parts |= bit;
@@ -496,11 +681,14 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out) {
     std::string form = EscapeStrayPercent(body, false);
     if (form.size() > limit) return false;  // checked after each step: each can add up to 3x
-    std::string extra = RepeatedArgs(form);
+    std::string extra = RepeatedArgs(form) + JQueryArgs(form);
     if (extra.size() > limit - form.size()) return false;
     extra += ParamsArgs(EscapeStrayPercent(query), form, headers);
     if (extra.size() > limit - form.size()) return false;
-    *out = std::move(form) + extra;
+    // One spelling per name: a name's first spelling (in the body) replaces its others, which can be longer.
+    std::string copy = CanonicalNames(form + extra);
+    if (copy.size() > limit) return false;
+    *out = std::move(copy);
     return true;
 }
 
@@ -892,6 +1080,299 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
         if (next < ls + 2 || body.substr(next - 2, 2) != "\r\n") return true;
         pos = next;
     }
+}
+
+namespace {
+constexpr size_t kBad = std::string_view::npos, kCut = kBad - 1;  // a token that is invalid, or ends with the input
+
+// Past the JSON string at s[i] ('"'): no control byte, only RFC 8259 escapes.
+size_t SkipJsonString(std::string_view s, size_t i) {
+    for (++i; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '"') return i + 1;
+        if (c < 0x20) return kBad;
+        if (c != '\\') continue;
+        if (++i == s.size()) return kCut;
+        if (s[i] == 'u') {
+            int v = 0;
+            for (int k = 0; k < 4; ++k)
+                if (++i == s.size()) return kCut;
+                else if (HexVal(s[i]) < 0) return kBad;
+                else v = v * 16 + HexVal(s[i]);
+            // gjson takes the escape after any surrogate as its pair, whatever it is, and drops it; .NET keeps it.
+            if (v >= 0xDC00 && v <= 0xDFFF) return kBad;  // a low surrogate never starts a pair
+            if (v >= 0xD800 && v <= 0xDBFF) {
+                for (size_t k = 0; k < 6; ++k) {
+                    if (i + 1 + k == s.size()) return kCut;
+                    char t = static_cast<char>(s[i + 1 + k] | 0x20);
+                    bool ok = k == 0 ? s[i + 1] == '\\' : k == 1 ? s[i + 2] == 'u' : k == 2 ? t == 'd'
+                            : k == 3 ? t >= 'c' && t <= 'f' : HexVal(s[i + 1 + k]) >= 0;
+                    if (!ok) return kBad;
+                }
+                i += 6;  // past the low half, checked here
+            }
+        } else if (std::string_view("\"\\/bfnrt").find(s[i]) == std::string_view::npos) {
+            return kBad;
+        }
+    }
+    return kCut;
+}
+
+// Past the JSON number or literal at s[i]; the caller checks what follows.
+size_t SkipJsonScalar(std::string_view s, size_t i) {
+    const size_t n = s.size();
+    for (std::string_view lit : {"true", "false", "null"}) {
+        size_t k = 0;
+        while (k < lit.size() && i + k < n && s[i + k] == lit[k]) ++k;
+        if (k == lit.size()) return i + k;
+        if (k) return i + k == n ? kCut : kBad;  // the first letters differ, so this was the literal
+    }
+    auto digits = [&s, n](size_t j) {
+        while (j < n && s[j] >= '0' && s[j] <= '9') ++j;
+        return j;
+    };
+    size_t j = i + (s[i] == '-');
+    if (j == n) return kCut;
+    if (s[j] == '0') ++j;
+    else if (s[j] >= '1' && s[j] <= '9') j = digits(j);
+    else return kBad;
+    if (j < n && s[j] == '.') {
+        size_t d = digits(++j);
+        if (d == j) return d == n ? kCut : kBad;
+        j = d;
+    }
+    if (j < n && (s[j] == 'e' || s[j] == 'E')) {
+        if (++j < n && (s[j] == '+' || s[j] == '-')) ++j;
+        size_t d = digits(j);
+        if (d == j) return d == n ? kCut : kBad;
+        j = d;
+    }
+    return j;
+}
+
+// Coraza (gjson) reads only strict JSON: on anything else it reports an error and fills no or few ARGS, and the
+// request goes on. It also flattens the body into "json.a.0.b" = value entries and stops at 8x the body's length
+// (at least 4096 bytes); that size is counted here from the raw lengths, which only overstates it.
+bool UnsafeJson(std::string_view s, bool truncated) {
+    const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
+    struct Level {
+        bool object;
+        size_t path, count;  // the container's flattened key length, its members so far
+    };
+    std::vector<Level> stack;
+    size_t i = 0, total = 0, path = 4;  // "json"
+    auto ws = [&] {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+    };
+    auto digitCount = [](size_t v) {
+        size_t d = 1;
+        while (v >= 10) v /= 10, ++d;
+        return d;
+    };
+    ws();
+    if (i == n) return false;  // nothing that could hide a field
+    for (;;) {
+        // A value at the key of length path.
+        ws();
+        if (i == n) return !truncated;
+        char c = s[i];
+        bool opened = false;  // a non-empty container: its first member comes next
+        if (c == '{' || c == '[') {
+            if (stack.size() >= 1000) return true;  // Coraza's depth limit is 1024
+            stack.push_back({c == '{', path, 0});
+            ++i;
+            ws();
+            if (i == n) return !truncated;
+            opened = s[i] != (c == '{' ? '}' : ']');
+            if (!opened) {  // empty: no entry
+                ++i;
+                stack.pop_back();
+            }
+        } else {
+            size_t e = c == '"' ? SkipJsonString(s, i) : SkipJsonScalar(s, i);
+            if (e == kBad) return true;
+            if (e == kCut) return !truncated;
+            size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
+            total += (stack.empty() ? 11 : path) + len;  // a scalar root is "json.0" plus a length entry "json"=1
+            i = e;
+        }
+        // After a value: ',' or the container's end, which is itself a value of the level above.
+        while (!opened) {
+            if (total > budget) return true;
+            ws();
+            if (stack.empty()) return i != n;
+            if (i == n) return !truncated;
+            Level& top = stack.back();
+            ++top.count;
+            if (s[i] == ',') {
+                ++i;
+                break;
+            }
+            if (s[i] != (top.object ? '}' : ']')) return true;
+            ++i;
+            if (!top.object) total += top.path + digitCount(top.count);  // the array's length entry
+            stack.pop_back();
+        }
+        // The next member: an array's index or an object's "key":.
+        Level& top = stack.back();
+        if (!top.object) {
+            path = top.path + 1 + digitCount(top.count);
+            continue;
+        }
+        ws();
+        if (i == n) return !truncated;
+        if (s[i] != '"') return true;
+        size_t e = SkipJsonString(s, i);
+        if (e == kBad) return true;
+        if (e == kCut) return !truncated;
+        path = top.path + 1 + (e - i - 2);
+        i = e;
+        ws();
+        if (i == n) return !truncated;
+        if (s[i++] != ':') return true;
+    }
+}
+
+// XML 1.0's Char production, which Go's decoder enforces on text and attributes (raw or as &#N;) even when not Strict.
+bool XmlChar(unsigned long c) {
+    return c == 0x9 || c == 0xA || c == 0xD || (c >= 0x20 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) ||
+           (c >= 0x10000 && c <= 0x10FFFF);
+}
+
+// Go's procInst: the value of the first `param=` followed by a quote, else "".
+std::string_view GoProcInst(std::string_view s, std::string_view param) {
+    for (size_t i = 0;;) {
+        size_t k = s.find(param, i);
+        if (k == std::string_view::npos || k + param.size() + 1 >= s.size()) return {};
+        if (s[k + param.size()] != '=') {
+            i = k + 1;
+            continue;
+        }
+        char q = s[k + param.size() + 1];
+        i = k + param.size() + 2;
+        if (q != '"' && q != '\'') continue;
+        size_t e = s.find(q, i);
+        return e == std::string_view::npos ? std::string_view() : s.substr(i, e - i);
+    }
+}
+
+// Coraza reads XML with Go's encoding/xml (Strict off, HTML auto-close and entities) and, on any error, fills no
+// XML field at all; it also keeps each text or CDATA piece as its own value, where .NET's readers join the text of
+// an element across comments, processing instructions and CDATA.
+bool UnsafeXml(std::string_view s, bool truncated) {
+    const size_t n = s.size(), npos = std::string_view::npos;
+    // UTF-8 as Go decodes it (no overlong form, surrogate or code point over U+10FFFF), XML characters only.
+    bool midChar = false;  // truncated inside a character: Go fails on it anywhere but in a comment or a PI
+    for (size_t i = 0; i < n;) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        if (!len) return true;
+        if (i + len > n) {  // cut inside a character
+            if (!truncated) return true;
+            midChar = true;
+            break;
+        }
+        unsigned long cp = len == 1 ? c : c & (0x7F >> len);
+        for (size_t k = 1; k < len; ++k) {
+            unsigned char t = static_cast<unsigned char>(s[i + k]);
+            if ((t & 0xC0) != 0x80) return true;
+            cp = cp << 6 | (t & 0x3F);
+        }
+        if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || !XmlChar(cp)) return true;
+        i += len;
+    }
+    for (size_t a = s.find("&#"); a != npos; a = s.find("&#", a + 2)) {
+        size_t j = a + 2;
+        bool hex = j < n && s[j] == 'x';
+        j += hex;
+        unsigned long v = 0;
+        size_t d = j;
+        for (; j < n && (hex ? HexVal(s[j]) >= 0 : s[j] >= '0' && s[j] <= '9'); ++j)
+            v = (std::min)(v * (hex ? 16 : 10) + HexVal(s[j]), 0x110000ul);
+        if (j > d && j < n && s[j] == ';' && !XmlChar(v)) return true;  // Go fails; .NET's readers take it
+    }
+    static const char* const kAutoClose[] = {"basefont", "br",  "area",    "link", "img",  "param", "hr",
+                                             "input",    "col", "frame",   "isindex", "base", "meta"};
+    int pieces = 0;  // text pieces (non-blank text, CDATA) since the last tag: .NET joins them, Coraza does not
+    for (size_t i = 0; i < n;) {
+        if (s[i] != '<') {
+            size_t e = (std::min)(s.find('<', i), n);
+            std::string_view text = s.substr(i, e - i);
+            if (text.find_first_not_of(" \t\r\n") != npos && ++pieces > 1) return true;
+            // Ending inside an entity reference (&am), Go drops the whole last text node, not just the reference.
+            if (e == n && text.rfind('&') != npos && text.find(';', text.rfind('&')) == npos) return true;
+            i = e;
+            continue;
+        }
+        std::string_view r = s.substr(i);
+        auto starts = [&r, truncated](std::string_view p) {
+            if (r.substr(0, p.size()) == p) return 1;
+            return truncated && r.size() < p.size() && p.substr(0, r.size()) == r ? -1 : 0;  // cut inside p
+        };
+        int comment = starts("<!--"), cdata = starts("<![CDATA[");
+        if (comment < 0 || cdata < 0) break;
+        if (comment || cdata) {
+            size_t e = s.find(comment ? "-->" : "]]>", i + (comment ? 4 : 9));
+            if (cdata && ++pieces > 1) return true;
+            if (e == npos && cdata) return true;  // Go fails at EOF inside CDATA, unlike an unclosed tag or comment
+            if (e == npos) return false;
+            i = e + 3;
+            continue;
+        }
+        if (r.substr(0, 2) == "<!") return true;  // DOCTYPE and its entities: XmlDocument expands them, Go does not
+        if (r.substr(0, 2) == "<?") {
+            size_t e = s.find("?>", i + 2);
+            if (e == npos) return false;
+            std::string_view pi = s.substr(i + 2, e - i - 2);
+            size_t t = pi.find_first_of(" \t\r\n");
+            if (pi.substr(0, t) == "xml") {  // Go checks every <?xml?>, not just the declaration
+                std::string_view ver = GoProcInst(pi, "version"), enc = GoProcInst(pi, "encoding");
+                if ((!ver.empty() && ver != "1.0") || (!enc.empty() && Lower(std::string(enc)) != "utf-8")) return true;
+            }
+            i = e + 2;
+            continue;
+        }
+        // A tag, up to '>' outside quotes.
+        pieces = 0;
+        size_t j = i + 1;
+        for (char q = 0; j < n && (q || s[j] != '>'); ++j)
+            if (q ? s[j] == q : s[j] == '"' || s[j] == '\'') q = q ? 0 : s[j];
+        if (j == n) return midChar;
+        if (s[i + 1] != '/' && s[j - 1] != '/') {
+            // Go's HTML mode closes these as soon as they open: an end tag after content then fails the document.
+            std::string_view name = s.substr(i + 1, j - i - 1);
+            name = name.substr(0, name.find_first_of(" \t\r\n/"));
+            name = name.substr(name.find(':') + 1);  // the local name (npos + 1 == 0)
+            // Go compares with strings.EqualFold, where the Kelvin sign is 'k' and U+017F (long s) is 's'.
+            std::string folded = Lower(std::string(name));
+            for (auto [from, to] : {std::pair<const char*, char>{"\xE2\x84\xAA", 'k'}, {"\xC5\xBF", 's'}})
+                for (size_t at = 0; (at = folded.find(from, at)) != std::string::npos; ++at)
+                    folded.replace(at, std::char_traits<char>::length(from), 1, to);
+            for (const char* a : kAutoClose)
+                if (folded == a) return true;
+        }
+        i = j + 1;
+    }
+    return midChar;
+}
+}  // namespace
+
+size_t Utf8CutLength(std::string_view s) {
+    for (size_t k = 1; k <= 3 && k <= s.size(); ++k) {
+        unsigned char c = static_cast<unsigned char>(s[s.size() - k]);
+        if ((c & 0xC0) == 0x80) continue;  // continuation byte: look further back for its lead
+        size_t need = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        return need > k ? s.size() - k : s.size();
+    }
+    return s.size();
+}
+
+bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated) {
+    if (body.empty()) return false;
+    std::string sent = Trim(AppsecContentType(Trim(contentType)));
+    if (StartsWithI(sent, "application/json")) return UnsafeJson(body, truncated);
+    if (StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml")) return UnsafeXml(body, truncated);
+    return false;
 }
 
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
