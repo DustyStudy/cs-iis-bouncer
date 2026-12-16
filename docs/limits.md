@@ -6,6 +6,7 @@ points; this page has all of them.
 - [Scope of protection](#scope-of-protection)
 - [Request inspection](#request-inspection)
 - [Multipart bodies](#multipart-bodies)
+- [JSON and XML bodies](#json-and-xml-bodies)
 - [Timeouts and body size](#timeouts-and-body-size)
 - [Concurrency and memory](#concurrency-and-memory)
 - [Failure handling](#failure-handling)
@@ -133,6 +134,19 @@ All of the following must hold:
 If an application needs another multipart shape, set `log_only: true`, or have an administrator
 remove the module (`CrowdSecAppSecBouncer`) for that site or path in `applicationHost.config` (a
 `<location>` with `<remove>`) and protect it another way.
+
+## JSON and XML bodies
+
+JSON and XML bodies that AppSec cannot parse are a detection (see
+[How it works](how-it-works.md#json-and-xml-bodies)). Known legitimate senders that get blocked:
+
+- JSON with a UTF-8 byte-order mark, for example written with .NET's `StreamWriter(stream, Encoding.UTF8)`;
+- XML-RPC (its `<param>` elements) and RSS or Atom feeds (`<link>`) posted as XML;
+- XML declared as `ISO-8859-1` or `us-ascii`.
+
+Text split by a child element (`<q>1' union <x/>select</q>`) is still a gap: `XElement.Value` and
+`InnerText` join it, while AppSec sees two pieces. It is ordinary structured XML, so it cannot be
+blocked; rules that match a whole element's text miss it.
 
 ## Timeouts and body size
 

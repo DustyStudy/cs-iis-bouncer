@@ -126,6 +126,30 @@ Multipart bodies are sent to AppSec only in the canonical form browsers and comm
 anything else is a detection. The exact rules and the known legitimate senders that get blocked
 are in [Limits: Multipart](limits.md#multipart-bodies).
 
+### JSON and XML bodies
+
+When AppSec's JSON or XML parser fails on a body, AppSec sees no arguments in it and lets the request
+through, while .NET may still read the payload. So a body that AppSec would read as JSON or XML (after
+[Content-Type normalization](#content-type-normalization)) and could not parse is a detection
+(blocked unless `log_only`, event reason `JSON or XML body AppSec cannot parse`):
+
+- **JSON** that is not strict RFC 8259 JSON: single-quoted strings or bare names (JavaScriptSerializer,
+  Newtonsoft), comments, trailing commas, or a UTF-8 byte-order mark (System.Text.Json and Newtonsoft
+  skip it);
+- JSON nested deeper than 1000, or whose flattened `json.a.b` entries would exceed 8x the body size
+  (Coraza stops walking there, so later fields go unseen);
+- **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references;
+- any `<!DOCTYPE` or other `<!` declaration (an internal entity is expanded by XmlDocument, kept
+  literal by AppSec);
+- an `<?xml?>` declaration with a version other than 1.0 or an encoding other than utf-8;
+- more than one text piece between two tags: text split by a comment, a processing instruction or a
+  CDATA section (WCF, XmlReader and XmlDocument join the pieces, AppSec sees each apart);
+- a non-self-closed element named `basefont`, `br`, `area`, `link`, `img`, `param`, `hr`, `input`, `col`,
+  `frame`, `isindex`, `base` or `meta` (any case, any prefix): AppSec's parser auto-closes these as
+  HTML and then fails the whole document.
+
+The legitimate senders this blocks are in [Limits](limits.md#json-and-xml-bodies).
+
 ## Content-Type normalization
 
 CrowdSec's `base-config` turns on AppSec's JSON and XML body parsers only for a `Content-Type`
