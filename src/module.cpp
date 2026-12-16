@@ -603,6 +603,11 @@ private:
             hasBody && csb::UnsafeMultipart(ct, bodyLen ? std::string_view(static_cast<const char*>(body), bodyLen)
                                                         : std::string_view(),
                                             bodyCut);
+        // A JSON or XML body AppSec's parser fails on, stops in or splits differently from ASP.NET's would hide its
+        // fields from AppSec's rules: judged on the raw body (the form copy is for forms only).
+        bool badStructure =
+            hasBody && bodyLen &&
+            csb::UnsafeStructuredBody(ct, std::string_view(static_cast<const char*>(body), bodyLen), bodyCut);
         // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
         bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
         // A form or JSON to classic ASP.NET, JSON or XML to ASP.NET Core: AppSec can read it only one way.
@@ -610,7 +615,7 @@ private:
         // Client X-Crowdsec-Appsec-* headers never reach AppSec (they would spoof its inputs) but do reach the app.
         // Not part of the gate below: AppSec still inspects (and alerts on) the rest of the request.
         bool badHeader = csb::SpoofedAppsecHeader(headers);
-        bool localReject = badCharset || badMultipart || badEncoding || badType;
+        bool localReject = badCharset || badMultipart || badStructure || badEncoding || badType;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated and repeated names' values joined as Request.Form and Request.Params join
         // them (the application keeps the original bytes).
@@ -653,8 +658,11 @@ private:
             // sends the cooked path (plus the raw query), also when the first call failed (a client
             // may have made it fail on purpose). A 403 from either call blocks; otherwise a failure
             // of either call is a failure; otherwise the request is allowed.
+            // ASP.NET runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): the cooked call sends the path cut
+            // after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it (the first call
+            // keeps the full path). Rules anchored on a full cooked path that has PATH_INFO are not served.
             size_t q = ri.uri.find('?');
-            std::string cooked = CookedPath(raw);
+            std::string cooked = csb::HandlerPath(CookedPath(raw));
             if (status != 403 && !localReject && !cooked.empty() &&
                 csb::NeedsCookedCheck(ri.uri.substr(0, q), cooked)) {
                 csb::RequestInfo rc = ri;
@@ -701,7 +709,8 @@ private:
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
                              : badType ? ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core content_type=" + Cap(ct)
-                             : badCopy ? ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"
+                             : badStructure ? ": JSON or XML body AppSec cannot parse content_type=" + Cap(ct)
+                             : badCopy ?": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"
                                          " body_bytes=" + std::to_string(bodyLen)
                              : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
                              : localReject ? std::string(": appsec request rejected locally (invalid header)")
