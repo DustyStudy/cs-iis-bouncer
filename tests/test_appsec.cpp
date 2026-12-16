@@ -197,6 +197,9 @@ int main() {
     {
         Server sv;
         Start(&sv, Mode::Fast);
+        // Unchecked warm-up: a fresh process's first connect on a CI runner has stalled 0.4-2 s (scan/monitor
+        // agents), which no deadline check should measure.
+        Call("warm-up", L"127.0.0.1", sv.port, 0, 10000);
         Result r = Call("fast GET", L"127.0.0.1", sv.port, 0, 2000);  // a success test, not a bound test
         CHECK(r.status == 200 && r.err == 0 && InBounds(r, 2000));
         r = Call("fast 1 MB POST", L"127.0.0.1", sv.port, 1 << 20, 2000);
