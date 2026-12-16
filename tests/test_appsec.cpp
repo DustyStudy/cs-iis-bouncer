@@ -32,7 +32,9 @@ static int g_fails = 0;
 #endif
 
 // Overshoot allowed past the deadline: GetTickCount64 granularity (about 16 ms) plus cancelling.
-const double kSlackMs = 100;
+// Covers scheduler stalls on loaded or instrumented (CodeQL) runners; still far below WinHTTP's own
+// fallbacks (2 s SYN retries, 30 s+ default timeouts), which is what the bound catches.
+const double kSlackMs = 250;
 
 enum class Mode {
     Fast,          // reads the request, answers 200 at once
@@ -195,8 +197,8 @@ int main() {
     {
         Server sv;
         Start(&sv, Mode::Fast);
-        Result r = Call("fast GET", L"127.0.0.1", sv.port, 0, t);
-        CHECK(r.status == 200 && r.err == 0 && InBounds(r, t));
+        Result r = Call("fast GET", L"127.0.0.1", sv.port, 0, 2000);  // a success test, not a bound test
+        CHECK(r.status == 200 && r.err == 0 && InBounds(r, 2000));
         r = Call("fast 1 MB POST", L"127.0.0.1", sv.port, 1 << 20, 2000);
         CHECK(r.status == 200 && r.err == 0);
         // A deadline already gone (the second, cooked-path call after a slow first one) sends nothing.
