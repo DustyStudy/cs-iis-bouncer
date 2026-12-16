@@ -31,6 +31,7 @@ $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 # System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
+$Fsutil     = Join-Path $WinDir 'System32\fsutil.exe'
 
 # IIS Shared Configuration: appcmd edits the farm's shared applicationHost.config, so removing the registration
 # here would take the module off every node (same check as install.ps1).
@@ -190,6 +191,11 @@ if ($RemoveConfig -and $registered) {
     $i = if ($cfgDirOk -and -not $registered) { Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue }
     if ($i -and -not $i.PSIsContainer -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         try {
+            # As install.ps1: a user-owned file or a hard link (to another bouncer's config, say) is not ours to re-ACL.
+            $owner = (Get-Acl -LiteralPath $ConfigPath).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -notin 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') { throw "owner $owner is not Administrators, SYSTEM or TrustedInstaller" }
+            $links = @(& $Fsutil hardlink list $ConfigPath | Where-Object { $_ })
+            if ($LASTEXITCODE -ne 0 -or $links.Count -ne 1) { throw "it has $($links.Count) hard links (or fsutil failed)" }
             $acl = New-Object Security.AccessControl.FileSecurity
             $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
             $acl.SetAccessRuleProtection($true, $false)

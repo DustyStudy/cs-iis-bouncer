@@ -289,16 +289,23 @@ if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq
 else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
 # A user may create a task of that name first; -Force would keep their rights on it. Refused before the transaction.
 $own = $iText.IndexOf("if (`$oldTask -and `$oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18') { throw ")
-if ($iText.Contains("`$oldTask = Get-ScheduledTask -TaskName `$TaskName -TaskPath '\' ") -and $own -ge 0 -and $own -lt $iText.IndexOf('$installed = $false')) { 'ok   install.ps1 refuses an existing hub task that does not run as SYSTEM' }
-else { $fail++; 'FAIL install.ps1 must refuse an existing non-SYSTEM task named like the hub task before installing' }
+if ($iText.Contains("`$oldTask = Get-ScheduledTask -TaskName `$TaskName -TaskPath '\' ") -and $own -ge 0 -and $own -lt $iText.IndexOf('$installed = $false') -and
+    @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' -and $_.Extent.Text -match '-Force:\(\[bool\]\$oldTask\) \| Out-Null$|-Force:\(\[bool\]\$oldTask\)$' }).Count -eq 1 -and
+    @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' }).Count -eq 1) { 'ok   install.ps1 refuses an existing hub task that does not run as SYSTEM' }
+else { $fail++; 'FAIL install.ps1 must refuse an existing non-SYSTEM hub task and use -Force only over the SYSTEM task it checked' }
+# A failed reinstall must not leave a kept (admin-only) config readable by IIS_IUSRS again.
+if ($iText -match 'if \(\$configExisted\) \{ \$prevAcl = Get-Acl -LiteralPath \$ConfigPath \}' -and $iText -match 'Set-Acl -LiteralPath \$ConfigPath -AclObject \$prevAcl') { 'ok   install.ps1 rollback restores a kept config''s ACL' }
+else { $fail++; 'FAIL install.ps1 rollback must restore the ACL of a kept config' }
 # While the module is registered a deleted config lets a user plant one: the messages must not say to delete it.
 if ($iText -notmatch 'or delete it, and rerun') { 'ok   install.ps1 does not tell the admin to delete a kept config' }
 else { $fail++; 'FAIL install.ps1 tells the admin to delete the kept config while the module is registered' }
 # uninstall.ps1 without -RemoveConfig: once the module is gone, the kept key is no longer readable by IIS_IUSRS.
 $uText = Get-Content -Raw (Join-Path $root 'scripts\uninstall.ps1')
 $keep = $uText.IndexOf('Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"')
-$blk = if ($keep -ge 0) { $uText.Substring($keep, [Math]::Min(1500, $uText.Length - $keep)) } else { '' }
-if ($blk -match 'if \(\$cfgDirOk -and -not \$registered\)' -and $blk -match "foreach \(\`$sid in 'S-1-5-18', 'S-1-5-32-544'\)" -and $blk -match 'SetAccessRuleProtection\(\$true, \$false\)' -and $blk -match 'Set-Acl -LiteralPath \$ConfigPath' -and $blk -notmatch 'S-1-5-32-568') { 'ok   uninstall.ps1 drops IIS_IUSRS from a kept config once the module is gone' }
+$blk = if ($keep -ge 0) { $uText.Substring($keep, [Math]::Min(3000, $uText.Length - $keep)) } else { '' }
+if ($blk -match 'if \(\$cfgDirOk -and -not \$registered\)' -and $blk -match "foreach \(\`$sid in 'S-1-5-18', 'S-1-5-32-544'\)" -and $blk -match 'SetAccessRuleProtection\(\$true, \$false\)' -and $blk -match 'Set-Acl -LiteralPath \$ConfigPath' -and $blk -notmatch 'S-1-5-32-568' -and
+    $blk -match '\$owner -notin ''S-1-5-32-544'', ''S-1-5-18''' -and $blk -match '& \$Fsutil hardlink list \$ConfigPath' -and
+    $blk.IndexOf('& $Fsutil hardlink list') -lt $blk.IndexOf('Set-Acl -LiteralPath')) { 'ok   uninstall.ps1 drops IIS_IUSRS from a kept config once the module is gone' }
 else { $fail++; 'FAIL uninstall.ps1 must make a kept config admin-only once the module is unregistered' }
 
 # 5. Order checks: every iisreset is followed by a $LASTEXITCODE check, and install.ps1 deletes its backups
@@ -309,8 +316,9 @@ foreach ($s in 'install.ps1', 'uninstall.ps1') {
     if (-not $resets) { $fail++; "FAIL iisreset: no calls found in $s" }
     # System tools by full path only: run as SYSTEM, a bare name is looked up in the current folder and the machine PATH.
     $bare = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -match '^(iisreset|cmd|reg|fsutil|appcmd|cscli|crowdsec|powershell|pwsh|icacls|takeown|sc|net|schtasks|wevtutil)(\.exe)?$' }, $true) | ForEach-Object { $_.Extent.Text })
-    $defs = @(foreach ($v in 'IisReset', 'CmdExe') { $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq "`$$v" -and $n.Right.Extent.Text -match "^Join-Path \`$WinDir 'System32\\\w+\.exe'$" }, $true) })
-    if (-not $bare -and $defs.Count -eq 2) { "ok   $s runs system tools by full path" } else { $fail++; "FAIL $s runs a system tool by bare name or lacks the System32 paths: $($bare -join ' ;; ')" }
+    $want = if ($s -eq 'install.ps1') { 'IisReset', 'CmdExe', 'RegExe', 'Fsutil' } else { 'IisReset', 'CmdExe', 'Fsutil' }
+    $defs = @(foreach ($v in $want) { $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq "`$$v" -and $n.Right.Extent.Text -match "^Join-Path \`$WinDir 'System32\\\w+\.exe'$" }, $true) })
+    if (-not $bare -and $defs.Count -eq $want.Count) { "ok   $s runs system tools by full path" } else { $fail++; "FAIL $s runs a system tool by bare name or lacks the System32 paths: $($bare -join ' ;; ')" }
     foreach ($r in $resets) {
         $stmt = $r.Parent  # the pipeline 'iisreset ... | Out-Null'
         $list = @($stmt.Parent.Statements)

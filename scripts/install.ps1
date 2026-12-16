@@ -208,6 +208,7 @@ if ($ApiKeyFile) {
 }
 $configExisted = Test-Path -LiteralPath $ConfigPath
 $prevConfig = $null
+$prevAcl = $null
 if ($configExisted) {
     Assert-TrustedOwner $ConfigPath 'config'
     $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
@@ -329,6 +330,7 @@ max_body_bytes: 65536
     # Always (re)apply owner and ACL, also on a pre-existing file. A handle opened on a kept config before
     # this already had access to the same key; the -Enforce edit below adds nothing it could not read.
     Assert-NoLink $ConfigDir, $ConfigPath
+    if ($configExisted) { $prevAcl = Get-Acl -LiteralPath $ConfigPath }  # for the rollback
     Set-LockedAcl $ConfigPath
     Assert-NoLink $ConfigDir, $ConfigPath
     if ($Enforce -and -not $text) {
@@ -460,7 +462,8 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
     $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
     # Each run starts at another random time, so an outage does not come at a fixed hour (it can still be noticed once it starts).
     $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    # -Force only over the SYSTEM task checked at the start: a task a user creates since then makes this fail (rollback).
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force:([bool]$oldTask) | Out-Null
     Write-Host "Scheduled task '$TaskName' runs daily at a random time between 03:00 and 07:00"
     $installed = $true
 } catch {
@@ -531,6 +534,10 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
                     elseif ($i) { [IO.File]::Delete($ConfigPath) }
                 }
             } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
+        }
+        if ($prevAcl -and $configRestored) {
+            try { Assert-NoLink $ConfigPath; Set-Acl -LiteralPath $ConfigPath -AclObject $prevAcl }
+            catch { $failed += "$ConfigPath ACL (restore it: it may now be readable by IIS_IUSRS)"; Write-Warning "Could not restore the ACL of $ConfigPath. $_" }
         }
         if ($bouncerAdded -and $configRestored) {  # its key was only in the config, which is gone again
             $out = & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
