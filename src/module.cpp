@@ -173,14 +173,15 @@ bool ReadConfigFile(std::string* out, DWORD* err) {
         *err = ERROR_BAD_PATHNAME;  // not "file not found": an init failure, not "not configured"
         return false;
     }
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         *err = GetLastError();
         return false;
     }
-    // A file a non-admin planted (bouncers\ may inherit ProgramData's Users:create) could point AppSec at
-    // the planter's listener: refuse it like an unreadable file (init failure, not "not configured").
-    if (!csb::TrustedOwner(f)) {
+    // A file or link a non-admin planted (bouncers\ may inherit ProgramData's Users:create) could point AppSec
+    // at the planter's listener: refuse it like an unreadable file (init failure, not "not configured").
+    if (!csb::TrustedConfigFile(f)) {
         *err = ERROR_INVALID_OWNER;
         CloseHandle(f);
         return false;
@@ -216,7 +217,7 @@ void Init() {
         g_initFailed = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
         Log(EVENTLOG_ERROR_TYPE, kEvConfig,
             "cannot read config file (error " + std::to_string(err) + ")" +
-                (err == ERROR_INVALID_OWNER ? " - its owner is not Administrators, SYSTEM or TrustedInstaller" : "") +
+                (err == ERROR_INVALID_OWNER ? " - a link, or owned or writable by someone other than Administrators, SYSTEM or TrustedInstaller" : "") +
                 "; " +
                 (g_initFailed ? "bouncer init failed, default appsec_failure_action (passthrough) applies"
                               : "bouncer disabled, all requests pass"));

@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <aclapi.h>
+#include <sddl.h>
 
 #include <atomic>
 #include <cstdio>
@@ -288,46 +289,70 @@ int main() {
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
     }
 
-    // Config owner (L3-8): a file owned by a plain user is refused; TrustedInstaller's kernel32.dll is trusted.
+    // Config file (L3-8): refused when owned by a plain user, when admin-owned but writable by others (also via
+    // a hard link), and when a symlink; trusted when admin-owned with install.ps1's ACL, and kernel32.dll.
     {
-        wchar_t dir[MAX_PATH], file[MAX_PATH];
+        auto trusted = [](const std::wstring& p) {
+            HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            bool t = h != INVALID_HANDLE_VALUE && csb::TrustedConfigFile(h);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            return t;
+        };
+        auto setSd = [](const std::wstring& p, SECURITY_INFORMATION si, PSID owner, PACL dacl) {
+            HANDLE h = CreateFileW(p.c_str(), WRITE_OWNER | WRITE_DAC, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            bool ok = h != INVALID_HANDLE_VALUE &&
+                      SetSecurityInfo(h, SE_FILE_OBJECT, si, owner, nullptr, dacl, nullptr) == ERROR_SUCCESS;
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            return ok;
+        };
+        wchar_t dir[MAX_PATH], tmp[MAX_PATH];
         GetTempPathW(MAX_PATH, dir);
-        GetTempFileNameW(dir, L"csb", 0, file);
+        GetTempFileNameW(dir, L"csb", 0, tmp);
+        std::wstring file = tmp, link = file + L".lnk", sym = file + L".sym";
         HANDLE tok = nullptr;
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok);
         alignas(TOKEN_USER) BYTE buf[256];
         DWORD n = 0;
         GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &n);
         CloseHandle(tok);
-        HANDLE w = CreateFileW(file, WRITE_OWNER, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        CHECK(SetSecurityInfo(w, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
-                              reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, nullptr, nullptr, nullptr) == ERROR_SUCCESS);
-        CloseHandle(w);
-        HANDLE f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        CHECK(f != INVALID_HANDLE_VALUE && !csb::TrustedOwner(f));
-        CloseHandle(f);
-        // Elevated (CI): an Administrators-owned file is trusted. Not elevated: setting that owner fails; skip.
+        CHECK(setSd(file, OWNER_SECURITY_INFORMATION, reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, nullptr));
+        CHECK(!trusted(file));
+        // Elevated (CI) only: a filtered token cannot make Administrators the owner.
         BYTE admins[SECURITY_MAX_SID_SIZE];
         DWORD size = sizeof(admins);
         CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size);
-        w = CreateFileW(file, WRITE_OWNER, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        bool asAdmin = SetSecurityInfo(w, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, admins, nullptr, nullptr,
-                                       nullptr) == ERROR_SUCCESS;
-        CloseHandle(w);
-        if (asAdmin) {
-            f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            CHECK(csb::TrustedOwner(f));
-            CloseHandle(f);
+        bool elevated = setSd(file, OWNER_SECURITY_INFORMATION, admins, nullptr);
+        if (elevated) {
+            CHECK(!trusted(file));  // still has the temp folder's inherited ACL: this user can write it
+            CHECK(CreateHardLinkW(link.c_str(), file.c_str(), nullptr));
+            CHECK(!trusted(link));
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            PACL dacl = nullptr;
+            BOOL present = FALSE, defaulted = FALSE;
+            CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;IS)",
+                                                                       SDDL_REVISION_1, &sd, nullptr) &&
+                  GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted));
+            CHECK(setSd(file, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, dacl));
+            LocalFree(sd);
+            CHECK(trusted(file));
+            DeleteFileW(link.c_str());
         }
-        DeleteFileW(file);
-        wchar_t k32[MAX_PATH];
-        GetSystemDirectoryW(k32, MAX_PATH);
-        f = CreateFileW((std::wstring(k32) + L"\\kernel32.dll").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                        OPEN_EXISTING, 0, nullptr);
-        CHECK(f != INVALID_HANDLE_VALUE && csb::TrustedOwner(f));
-        CloseHandle(f);
-        std::printf("config owner: user-owned refused, kernel32.dll trusted%s\n",
-                    asAdmin ? ", Administrators-owned trusted" : " (not elevated: Administrators case skipped)");
+        wchar_t sys[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        std::wstring k32 = std::wstring(sys) + L"\\kernel32.dll";
+        CHECK(trusted(k32));
+        // A symlink needs the privilege (elevated) or Developer Mode; skipped without either.
+        bool symlink = CreateSymbolicLinkW(sym.c_str(), k32.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+        if (symlink) {
+            CHECK(!trusted(sym));
+            DeleteFileW(sym.c_str());
+        }
+        DeleteFileW(file.c_str());
+        std::printf("config file: user-owned refused, kernel32.dll trusted%s%s\n",
+                    elevated ? ", admin-owned writable/hard link refused, locked ACL trusted"
+                             : " (not elevated: admin-owned cases skipped)",
+                    symlink ? ", symlink refused" : " (no symlink privilege: skipped)");
     }
 
     WSACleanup();
