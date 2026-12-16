@@ -240,25 +240,32 @@ $ni = $iText.IndexOf('New-Item -ItemType Directory -Force $ConfigDir')
 $po = $iText.LastIndexOf("Assert-TrustedOwner (Split-Path `$ConfigDir) 'folder'")
 if ($ni -ge 0 -and $po -gt $ni -and $iText.LastIndexOf('Assert-NoLink (Split-Path $ConfigDir)') -gt $ni) { 'ok   install.ps1 checks the config folder''s parent again after creating it' }
 else { $fail++; 'FAIL install.ps1 must check the owner and links of the config folder''s parent after New-Item' }
-# Both scripts find ProgramData and Windows as the module and IIS do, not from a changeable environment.
-$savedPd = $env:ProgramData
+# Both scripts find ProgramData, Program Files and Windows as the module and IIS do, not from a changeable environment
+# (an elevated admin's HKCU\Environment overrides ProgramFiles: the SYSTEM hub task would run a script from where it points).
+$savedPd = $env:ProgramData; $savedPf = $env:ProgramFiles
 foreach ($s in 'install.ps1', 'uninstall.ps1') {
     $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
-    $defs = @($sAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$WinDir', '$ProgramData' })
-    $env:ProgramData = 'Z:\elsewhere'
-    $WinDir = $ProgramData = $null
-    try { foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) } } finally { $env:ProgramData = $savedPd }
+    $defs = @($sAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -in '$WinDir', '$ProgramData', '$ProgramFiles' })
+    $env:ProgramData = $env:ProgramFiles = 'Z:\elsewhere'
+    $WinDir = $ProgramData = $ProgramFiles = $null
+    try { foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) } } finally { $env:ProgramData = $savedPd; $env:ProgramFiles = $savedPf }
     $sText = $sAst.Extent.Text
-    if ($defs.Count -eq 2 -and $ProgramData -match '^[A-Za-z]:\\' -and $ProgramData -ne 'Z:\elsewhere' -and $WinDir -eq (Split-Path ([Environment]::SystemDirectory)) -and
-        $sText -notmatch '\$env:ProgramData' -and $sText -notmatch 'Join-Path \$env:windir' -and $sText -match "\`$ConfigDir  = Join-Path \`$ProgramData ") { "ok   $s takes ProgramData ($ProgramData) from HKLM, not the environment" }
-    else { $fail++; "FAIL $s must build its paths from HKLM ProfileList ProgramData and the system Windows folder (got '$ProgramData', '$WinDir', $($defs.Count) defs)" }
+    if ($defs.Count -eq 3 -and $ProgramData -match '^[A-Za-z]:\\' -and $ProgramData -ne 'Z:\elsewhere' -and $ProgramFiles -match '^[A-Za-z]:\\' -and $ProgramFiles -ne 'Z:\elsewhere' -and
+        $WinDir -eq (Split-Path ([Environment]::SystemDirectory)) -and $sText -notmatch '\$env:Program(Data|Files)' -and $sText -notmatch 'Join-Path \$env:windir' -and
+        $sText -match "\`$ConfigDir  = Join-Path \`$ProgramData " -and $sText -match "\`$InstallDir = Join-Path \`$ProgramFiles " -and $sText -match "\`$Cscli      = Join-Path \`$ProgramFiles ") { "ok   $s takes ProgramData ($ProgramData) and Program Files ($ProgramFiles) from HKLM, not the environment" }
+    else { $fail++; "FAIL $s must build its paths from HKLM ProgramData, ProgramFilesDir and the system Windows folder (got '$ProgramData', '$ProgramFiles', '$WinDir', $($defs.Count) defs)" }
     # `Join-Path $WinDir"x"` parses as one argument, so Join-Path prompts for ChildPath: every call needs Path and ChildPath.
     $badJoins = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Join-Path' }, $true) |
         Where-Object { @($_.CommandElements | Select-Object -Skip 1 | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }).Count -ne 2 } |
         ForEach-Object { $_.Extent.Text })
     if (-not $badJoins) { "ok   $s passes Path and ChildPath to every Join-Path" } else { $fail++; "FAIL $s has Join-Path calls without exactly 2 arguments: $($badJoins -join ' ;; ')" }
 }
-Remove-Variable WinDir, ProgramData -ErrorAction SilentlyContinue
+Remove-Variable WinDir, ProgramData, ProgramFiles -ErrorAction SilentlyContinue
+# Each CrowdSec restart by the hub task leaves AppSec unreachable for ~20 s (passthrough: requests pass uninspected). A fixed
+# 03:00 start would make that window predictable; the task also runs powershell.exe by full path, not through PATH.
+if ($iText -match 'New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay \(New-TimeSpan -Hours [1-9]\)' -and
+    $iText -match "New-ScheduledTaskAction -Execute \(Join-Path \`$WinDir 'System32\\WindowsPowerShell\\v1\.0\\powershell\.exe'\)") { 'ok   install.ps1 hub task starts at a random time and runs powershell.exe by full path' }
+else { $fail++; 'FAIL install.ps1 hub task needs -RandomDelay on its daily trigger and the full powershell.exe path' }
 if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
 else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
 

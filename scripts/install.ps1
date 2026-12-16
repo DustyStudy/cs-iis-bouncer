@@ -36,13 +36,16 @@ $WinDir = Split-Path ([Environment]::SystemDirectory)
 # As module.cpp ConfigPath: HKLM ProfileList, %SystemDrive% is the Windows drive.
 $ProgramData = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList').GetValue('ProgramData', '', 'DoNotExpandEnvironmentNames') -ireplace '^%SystemDrive%', $WinDir.Substring(0, 2)
 if ($ProgramData -isnot [string] -or $ProgramData -notmatch '^[A-Za-z]:\\' -or $ProgramData.Contains('%')) { throw "ProgramData in HKLM ProfileList ('$ProgramData') is not a local path; the module could not find its config." }
+# Program Files likewise: the SYSTEM hub task runs a script from it, and an elevated admin's HKCU\Environment can redirect the ProgramFiles variable.
+$ProgramFiles = (Get-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion').GetValue('ProgramFilesDir')
+if ($ProgramFiles -isnot [string] -or $ProgramFiles -notmatch '^[A-Za-z]:\\' -or $ProgramFiles.Contains('%')) { throw "ProgramFilesDir in HKLM ('$ProgramFiles') is not a local path." }
 
 $Name      = 'CrowdSecAppSecBouncer'
-$InstallDir = Join-Path $env:ProgramFiles 'CrowdSec IIS Bouncer'
+$InstallDir = Join-Path $ProgramFiles 'CrowdSec IIS Bouncer'
 $ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
-$Cscli      = Join-Path $env:ProgramFiles 'CrowdSec\cscli.exe'
+$Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 $TaskName   = 'CrowdSec hub upgrade'
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
@@ -425,8 +428,9 @@ max_body_bytes: 65536
 `$after = & '$Cscli' hub list -o raw | Out-String
 if (`$before -ne `$after) { Restart-Service crowdsec }
 "@ | Set-Content -Encoding UTF8 $hubScript
-    $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
-    $trigger = New-ScheduledTaskTrigger -Daily -At 3am
+    $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
+    # A restart leaves AppSec unreachable for ~20 s (passthrough lets requests through): a random start keeps that window unpredictable.
+    $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
     Write-Host "Scheduled task '$TaskName' runs daily at 03:00"
     $installed = $true
