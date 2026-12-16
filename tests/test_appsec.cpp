@@ -301,13 +301,16 @@ int main() {
         };
         auto setSd = [](const std::wstring& p, SECURITY_INFORMATION si, PSID owner, PACL dacl) {
             // Share everything: a scanner may still hold the file (or a new hard link to it) open.
-            HANDLE h = CreateFileW(p.c_str(), WRITE_OWNER | WRITE_DAC,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
-                                   nullptr);
+            // Ask only for the right this step needs: once Administrators owns the file, WRITE_OWNER may be gone.
+            DWORD access = (si & OWNER_SECURITY_INFORMATION ? WRITE_OWNER : 0) |
+                           (si & DACL_SECURITY_INFORMATION ? WRITE_DAC : 0);
+            HANDLE h = CreateFileW(p.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, 0, nullptr);
             DWORD e = h == INVALID_HANDLE_VALUE ? GetLastError()
                                                 : SetSecurityInfo(h, SE_FILE_OBJECT, si, owner, nullptr, dacl, nullptr);
+            if (e != ERROR_SUCCESS)
+                std::printf("setSd %s error %lu (si=0x%lx)\n", h == INVALID_HANDLE_VALUE ? "open" : "set", e, si);
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-            if (e != ERROR_SUCCESS) std::printf("setSd error %lu (si=0x%lx)\n", e, si);
             return e == ERROR_SUCCESS;
         };
         wchar_t dir[MAX_PATH], tmp[MAX_PATH];
