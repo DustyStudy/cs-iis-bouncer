@@ -102,6 +102,12 @@ when there is no form body (cookie names and values `%XX`-encoded). Multipart fo
 server variables, which `Request.Params` also holds, are not joined, and a cookie value with
 repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
 
+AppSec keeps one spelling of a form name that differs only in case, chosen at random, so
+`cmd=whoami&CMD=b` lost the payload most of the time. The form copy therefore writes each name in
+one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the plain name
+(`x[]=` and `[x]=` to `x`, `x[y]=` to `x.y`), so the query string and the form copy also carry the
+name it binds, and rules keyed to `x` see the value. Multipart field names are not rewritten.
+
 ### Form copy size limit
 
 A stray `%` becomes `%25`, and the joined pairs are added to the copy, so it can be up to 9x the
@@ -134,11 +140,13 @@ through, while .NET may still read the payload. So a body that AppSec would read
 (blocked unless `log_only`, event reason `JSON or XML body AppSec cannot parse`):
 
 - **JSON** that is not strict RFC 8259 JSON: single-quoted strings or bare names (JavaScriptSerializer,
-  Newtonsoft), comments, trailing commas, or a UTF-8 byte-order mark (System.Text.Json and Newtonsoft
-  skip it);
-- JSON nested deeper than 1000, or whose flattened `json.a.b` entries would exceed 8x the body size
-  (Coraza stops walking there, so later fields go unseen);
-- **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references;
+  Newtonsoft), comments, trailing commas, a UTF-8 byte-order mark (System.Text.Json and Newtonsoft
+  skip it), or an unpaired surrogate escape such as `\ud800`;
+- JSON whose flattened `json.a.b` entries would exceed Coraza's budget (8x the body, at least
+  4096 bytes): Coraza stops walking there, so later fields go unseen;
+- **XML** that is not UTF-8, or holds characters XML 1.0 forbids, raw or as `&#N;` references, or an
+  unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or in the middle of a
+  character inside a tag;
 - any `<!DOCTYPE` or other `<!` declaration (an internal entity is expanded by XmlDocument, kept
   literal by AppSec);
 - an `<?xml?>` declaration with a version other than 1.0 or an encoding other than utf-8;

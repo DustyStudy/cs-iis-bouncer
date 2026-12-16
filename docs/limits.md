@@ -151,7 +151,12 @@ JSON and XML bodies that AppSec cannot parse are a detection (see
 - XML-RPC (its `<params><param>` elements) and RSS or Atom feeds (`<link>`) posted as XML;
 - WCF and ASMX messages whose data contract has an element named `param`, `area`, `link`, `meta`,
   `base`, `input`, `col` or `frame` (any case) with content;
-- XML declared as `ISO-8859-1` or `us-ascii`.
+- XML declared as `ISO-8859-1` or `us-ascii`;
+- JSON whose flattening exceeds Coraza's budget, for example a chart payload with about 150 or more
+  small integers in nested arrays.
+
+jQuery-style names (`x[]`) in multipart fields are not rewritten to the name ASP.NET Core binds, so a
+rule keyed to `x` misses them there.
 
 Text split by a child element (`<q>1' union <x/>select</q>`) is still a gap: `XElement.Value` and
 `InnerText` join it, while AppSec sees two pieces. It is ordinary structured XML, so it cannot be
