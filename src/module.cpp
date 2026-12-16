@@ -590,19 +590,24 @@ private:
         LONG64 now = static_cast<LONG64>(GetTickCount64());
         unsigned status = 0;
         std::string ct = Known(raw, HttpHeaderContentType);
+        // What AppSec inspects of the body: a body cut short (max_body_bytes, read stop) without a trailing partial
+        // UTF-8 character, on which Go's XML reader would fail; the application still gets every byte.
+        std::string_view seen(static_cast<const char*>(body), bodyLen);
+        if (bodyCut) seen = seen.substr(0, csb::Utf8CutLength(seen));
         // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
         // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
         // bytes and would see nothing, so a charset it cannot read is a detection.
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
         bool badCharset = (hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
-                          (bodyLen && csb::UnsafeBodyEncoding(
-                                          std::string_view(static_cast<const char*>(body), bodyLen)));
+                          (!seen.empty() && csb::UnsafeBodyEncoding(seen));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
         // files; a multipart body not in the canonical form browsers send is a detection.
         bool badMultipart =
-            hasBody && csb::UnsafeMultipart(ct, bodyLen ? std::string_view(static_cast<const char*>(body), bodyLen)
-                                                        : std::string_view(),
-                                            bodyCut);
+            hasBody && csb::UnsafeMultipart(ct, seen, bodyCut);
+        // A JSON or XML body AppSec's parser fails on, stops in or splits differently from ASP.NET's would hide its
+        // fields from AppSec's rules: judged on the raw body (the form copy is for forms only).
+        bool badStructure =
+            hasBody && !seen.empty() && csb::UnsafeStructuredBody(ct, seen, bodyCut);
         // AppSec does not inflate a compressed body; ASP.NET Core's UseRequestDecompression does.
         bool badEncoding = hasBody && csb::UnsafeContentEncoding(headers);
         // A form or JSON to classic ASP.NET, JSON or XML to ASP.NET Core: AppSec can read it only one way.
@@ -610,7 +615,7 @@ private:
         // Client X-Crowdsec-Appsec-* headers never reach AppSec (they would spoof its inputs) but do reach the app.
         // Not part of the gate below: AppSec still inspects (and alerts on) the rest of the request.
         bool badHeader = csb::SpoofedAppsecHeader(headers);
-        bool localReject = badCharset || badMultipart || badEncoding || badType;
+        bool localReject = badCharset || badMultipart || badStructure || badEncoding || badType;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated and repeated names' values joined as Request.Form and Request.Params join
         // them (the application keeps the original bytes).
@@ -619,14 +624,14 @@ private:
         // cuts the joined pairs off its end ("partial") or skips the body ("allow"); and building it can run a
         // 32-bit pool out of memory: a copy over FormCopyLimit, or one that cannot be built, is a detection.
         const void* inspect = body;
-        DWORD inspectLen = bodyLen;
+        DWORD inspectLen = static_cast<DWORD>(seen.size());
         std::string form;
         bool badCopy = false;
-        if (bodyLen && !localReject && csb::IsFormUrlencoded(ct)) {
+        if (!seen.empty() && !localReject && csb::IsFormUrlencoded(ct)) {
             size_t q = ri.uri.find('?');
             std::string_view query = q == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(q + 1);
             try {
-                badCopy = !csb::FormCopy(std::string_view(static_cast<const char*>(body), bodyLen), query, headers,
+                badCopy = !csb::FormCopy(seen, query, headers,
                                          csb::FormCopyLimit(g_cfg.max_body_bytes), &form);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
@@ -651,21 +656,30 @@ private:
             // IIS routes on the cooked path, so "/x%u002Eaxd" or "/a\..\x.axd" would slip past rules
             // anchored on "/x.axd" if AppSec saw only the raw one. When the two differ, a second call
             // sends the cooked path (plus the raw query), also when the first call failed (a client
-            // may have made it fail on purpose). A 403 from either call blocks; otherwise a failure
+            // may have made it fail on purpose). A block (403, 431) from any call blocks; otherwise a failure
             // of either call is a failure; otherwise the request is allowed.
+            // ASP.NET also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the
+            // cooked path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
             size_t q = ri.uri.find('?');
+            std::string rawPath = ri.uri.substr(0, q);
             std::string cooked = CookedPath(raw);
-            if (status != 403 && !localReject && !cooked.empty() &&
-                csb::NeedsCookedCheck(ri.uri.substr(0, q), cooked)) {
+            std::string handler = csb::HandlerPath(cooked);
+            bool reached = status != 0;
+            for (const std::string* alt : {&cooked, &handler}) {
+                if (csb::MapStatus(status) == csb::Verdict::Block || localReject || alt->empty() ||
+                    !csb::NeedsCookedCheck(rawPath, *alt))
+                    continue;
+                if (alt == &handler && handler == cooked) continue;  // already sent
                 csb::RequestInfo rc = ri;
-                rc.uri = csb::PercentEncodePath(cooked) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
+                rc.uri = csb::PercentEncodePath(*alt) + (q == std::string::npos ? std::string() : ri.uri.substr(q));
                 cookedUri = rc.uri;
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, !form.empty());
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
-                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, status != 0,
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, reached,
                                                      &localReject, &timedOut);
-                if (cookedStatus == 403 || status == 200) status = cookedStatus;
+                reached |= cookedStatus != 0;
+                if (csb::MapStatus(cookedStatus) == csb::Verdict::Block || status == 200) status = cookedStatus;
             }
             if (timedOut) *sentBytes = SIZE_MAX;
         }
@@ -701,7 +715,8 @@ private:
                              : badEncoding ? ": Content-Encoding AppSec cannot read content_encoding=" +
                                                  Cap(Known(raw, HttpHeaderContentEncoding))
                              : badType ? ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core content_type=" + Cap(ct)
-                             : badCopy ? ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"
+                             : badStructure ? ": JSON or XML body AppSec cannot parse content_type=" + Cap(ct)
+                             : badCopy ?": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"
                                          " body_bytes=" + std::to_string(bodyLen)
                              : badHeader ? std::string(": client sent an X-Crowdsec-Appsec-* header")
                              : localReject ? std::string(": appsec request rejected locally (invalid header)")
