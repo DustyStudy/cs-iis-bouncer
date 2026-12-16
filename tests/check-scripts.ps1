@@ -287,13 +287,30 @@ if ($iText -notmatch 'Copy-Item[^\r\n]*\$t\.src' -and $iText -match '\$t\.bytes 
 else { $fail++; 'FAIL install.ps1 must install the DLL bytes Assert-PeDll checked, not copy the source again' }
 if ($iText -match '\$AppsecUrl -cne \$cfgUrl' -and $iText -match '\$fileKey -ceq \$cfgKey\[-1\]') { 'ok   install.ps1 refuses a different -ApiKeyFile/-AppsecUrl on a kept config' }
 else { $fail++; 'FAIL install.ps1 must refuse a different -ApiKeyFile/-AppsecUrl when the config exists' }
+# A user may create a task of that name first; -Force would keep their rights on it. Refused before the transaction.
+$own = $iText.IndexOf("if (`$oldTask -and `$oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18') { throw ")
+if ($iText.Contains("`$oldTask = Get-ScheduledTask -TaskName `$TaskName -TaskPath '\' ") -and $own -ge 0 -and $own -lt $iText.IndexOf('$installed = $false')) { 'ok   install.ps1 refuses an existing hub task that does not run as SYSTEM' }
+else { $fail++; 'FAIL install.ps1 must refuse an existing non-SYSTEM task named like the hub task before installing' }
+# While the module is registered a deleted config lets a user plant one: the messages must not say to delete it.
+if ($iText -notmatch 'or delete it, and rerun') { 'ok   install.ps1 does not tell the admin to delete a kept config' }
+else { $fail++; 'FAIL install.ps1 tells the admin to delete the kept config while the module is registered' }
+# uninstall.ps1 without -RemoveConfig: once the module is gone, the kept key is no longer readable by IIS_IUSRS.
+$uText = Get-Content -Raw (Join-Path $root 'scripts\uninstall.ps1')
+$keep = $uText.IndexOf('Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"')
+$blk = if ($keep -ge 0) { $uText.Substring($keep, [Math]::Min(1500, $uText.Length - $keep)) } else { '' }
+if ($blk -match 'if \(\$cfgDirOk -and -not \$registered\)' -and $blk -match "foreach \(\`$sid in 'S-1-5-18', 'S-1-5-32-544'\)" -and $blk -match 'SetAccessRuleProtection\(\$true, \$false\)' -and $blk -match 'Set-Acl -LiteralPath \$ConfigPath' -and $blk -notmatch 'S-1-5-32-568') { 'ok   uninstall.ps1 drops IIS_IUSRS from a kept config once the module is gone' }
+else { $fail++; 'FAIL uninstall.ps1 must make a kept config admin-only once the module is unregistered' }
 
 # 5. Order checks: every iisreset is followed by a $LASTEXITCODE check, and install.ps1 deletes its backups
 #    (the commit) only after the scheduled task is registered, outside the transaction's try block.
 foreach ($s in 'install.ps1', 'uninstall.ps1') {
     $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
-    $resets = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'iisreset' }, $true))
+    $resets = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$IisReset ' }, $true))
     if (-not $resets) { $fail++; "FAIL iisreset: no calls found in $s" }
+    # System tools by full path only: run as SYSTEM, a bare name is looked up in the current folder and the machine PATH.
+    $bare = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -match '^(iisreset|cmd|reg|fsutil|appcmd|cscli|crowdsec|powershell|pwsh|icacls|takeown|sc|net|schtasks|wevtutil)(\.exe)?$' }, $true) | ForEach-Object { $_.Extent.Text })
+    $defs = @(foreach ($v in 'IisReset', 'CmdExe') { $sAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq "`$$v" -and $n.Right.Extent.Text -match "^Join-Path \`$WinDir 'System32\\\w+\.exe'$" }, $true) })
+    if (-not $bare -and $defs.Count -eq 2) { "ok   $s runs system tools by full path" } else { $fail++; "FAIL $s runs a system tool by bare name or lacks the System32 paths: $($bare -join ' ;; ')" }
     foreach ($r in $resets) {
         $stmt = $r.Parent  # the pipeline 'iisreset ... | Out-Null'
         $list = @($stmt.Parent.Statements)

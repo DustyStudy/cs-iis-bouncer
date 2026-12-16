@@ -28,6 +28,9 @@ $ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
+# System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
+$IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
+$CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
 
 # IIS Shared Configuration: appcmd edits the farm's shared applicationHost.config, so removing the registration
 # here would take the module off every node (same check as install.ps1).
@@ -127,7 +130,7 @@ $iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorActio
     Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
 if ($wasUp -and (Test-Path $AppCmd) -and ($delDlls | Where-Object { Test-Path $_ })) {
     $iisStopped = $true  # also when /stop fails: it may have stopped some services
-    iisreset /stop | Out-Null
+    & $IisReset /stop | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE); files still in use are listed at the end." }
 }
 try {
@@ -166,9 +169,9 @@ if ($RemoveConfig -and $registered) {
     if (Test-Path $Cscli) {
         # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
         # already gone, so the list afterwards decides.
-        $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
+        $out = & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
         if ($LASTEXITCODE -ne 0) { Write-Verbose "cscli bouncers delete exited $LASTEXITCODE`: $out" }
-        $json = cmd /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String
+        $json = & $CmdExe /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String
         $names = $null  # stays $null when the list cannot be read
         if ($LASTEXITCODE -eq 0) {
             try { $names = @($json | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object { $_.name }) }
@@ -183,6 +186,20 @@ if ($RemoveConfig -and $registered) {
     }
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"
+    # The module is gone, so the app pools need not read the API key any more: SYSTEM and Administrators only.
+    $i = if ($cfgDirOk -and -not $registered) { Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue }
+    if ($i -and -not $i.PSIsContainer -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        try {
+            $acl = New-Object Security.AccessControl.FileSecurity
+            $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid, 'FullControl', 'Allow')))
+            }
+            Set-Acl -LiteralPath $ConfigPath -AclObject $acl
+            Write-Host "$ConfigPath is now readable by SYSTEM and Administrators only; its API key works until 'cscli bouncers delete crowdsec-iis-bouncer'"
+        } catch { $left += "$ConfigPath is still readable by IIS_IUSRS (ACL not changed: $_)" }
+    }
 }
 if ($left) {
     Write-Warning "Uninstall incomplete. Still present:`n  $($left -join "`n  ")"

@@ -48,11 +48,20 @@ $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 $Crowdsec   = Join-Path $ProgramFiles 'CrowdSec\crowdsec.exe'
 $CrowdsecConfig = Join-Path $ProgramData 'CrowdSec\config\config.yaml'
+# System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
+$IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
+$RegExe     = Join-Path $WinDir 'System32\reg.exe'
+$Fsutil     = Join-Path $WinDir 'System32\fsutil.exe'
+$CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
 $TaskName   = 'CrowdSec hub upgrade'
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
 if (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig)) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
+# A standard user can create a task with this name in the root folder; Register-ScheduledTask -Force would update it
+# and keep that user's rights on it (run it at a chosen time, disable it). Only ours runs as SYSTEM, which a user cannot set.
+$oldTask = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+if ($oldTask -and $oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18') { throw "A scheduled task '$TaskName' exists and does not run as SYSTEM ($($oldTask.Principal.UserId)): not ours. Check who made it, delete it and rerun." }
 # IIS Shared Configuration: appcmd and Microsoft.Web.Administration would register the module in the farm's shared
 # applicationHost.config, but the DLLs are copied to this server only; every other node's app pools would fail (503).
 function Test-SharedConfig([string]$Path) {
@@ -107,7 +116,7 @@ function Assert-NoLink([string[]]$Paths) {
         if (-not $i) { continue }
         if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$p is a reparse point (link or junction); remove it and rerun." }
         if (-not $i.PSIsContainer) {
-            $links = @(fsutil hardlink list $p | Where-Object { $_ })
+            $links = @(& $Fsutil hardlink list $p | Where-Object { $_ })
             if ($LASTEXITCODE -ne 0 -or $links.Count -ne 1) { throw "$p has $($links.Count) hard links (or fsutil failed); delete it and rerun." }
         }
     }
@@ -214,7 +223,7 @@ if ($configExisted) {
     $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
     $cfgKey = @(Get-ConfigValue $prevText 'api_key')
     # The module uses the last api_key line; none (misspelled, bad quoting, a UTF-16 file) or a blank one makes it pass everything.
-    if (-not $cfgKey) { throw "$ConfigPath (kept) has no api_key line the module can read (it reads UTF-8 only). Fix it, or delete it, and rerun." }
+    if (-not $cfgKey) { throw "$ConfigPath (kept) has no api_key line the module can read (it reads UTF-8 only). Fix it in place and rerun (do not delete it: until a config exists again, a user may plant one the app pools load)." }
     Assert-ApiKey $cfgKey[-1] "The last api_key line of $ConfigPath (kept)"
     $key = $cfgKey[-1]  # tested against AppSec at the end
     # A kept config keeps its key and URL: ignoring a different explicit one would leave a stale key that fails open.
@@ -222,7 +231,7 @@ if ($configExisted) {
     $ignored = @()
     if ($PSBoundParameters.ContainsKey('AppsecUrl') -and $AppsecUrl -cne $cfgUrl) { $ignored += 'AppsecUrl' }
     if ($fileKey -and -not ($cfgKey -and $fileKey -ceq $cfgKey[-1])) { $ignored += 'ApiKeyFile' }
-    if ($ignored) { throw "$ConfigPath exists and is kept, but holds a different value than -$($ignored -join ' and -'). Edit api_key/appsec_url in it, or delete it, and rerun." }
+    if ($ignored) { throw "$ConfigPath exists and is kept, but holds a different value than -$($ignored -join ' and -'). Edit api_key/appsec_url in it and rerun." }
     $AppsecUrl = $cfgUrl  # the reachability check at the end tests the URL the module will use
 }
 # The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
@@ -347,7 +356,7 @@ max_body_bytes: 65536
     foreach ($k in $evKeys) {
         if (-not (Test-Path $k)) { continue }
         $f = Join-Path $ConfigDir "eventlog-backup-$([guid]::NewGuid()).reg"
-        reg.exe export ($k -replace '^HKLM:', 'HKLM') $f /y | Out-Null
+        & $RegExe export ($k -replace '^HKLM:', 'HKLM') $f /y | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "reg export $k failed ($LASTEXITCODE)" }
         $evSaved[$k] = $f
     }
@@ -386,7 +395,7 @@ max_body_bytes: 65536
         Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
     if ($wasUp -and ($Targets | Where-Object { Test-Path -LiteralPath $_.dst })) {
         $iisStopped = $true  # also when /stop fails: it may have stopped some services
-        iisreset /stop | Out-Null
+        & $IisReset /stop | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
     }
     $dllsTouched = $true
@@ -470,7 +479,7 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
         } elseif ($dllsTouched) {
             if (-not $iisStopped -and $wasUp) {  # fresh install: a recycled w3wp may have loaded the new DLL
                 $iisStopped = $true
-                iisreset /stop | Out-Null
+                & $IisReset /stop | Out-Null
                 if ($LASTEXITCODE -ne 0) { Write-Warning "iisreset /stop failed ($LASTEXITCODE)" }
             }
             foreach ($t in $Targets) {
@@ -503,7 +512,8 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
                     if (Test-Path $k) { Remove-Item -Recurse -Force $k }
                     if ($evSaved[$k]) {
                         # cmd /c: reg import reports success on stderr, which 5.1 + Stop would turn into an error.
-                        cmd /c "reg import `"$($evSaved[$k])`" 2>nul" | Out-Null
+                        # reg.exe unquoted (the Windows folder has no spaces): cmd /c strips the outer quotes of a line with more than two.
+                        & $CmdExe /c "$RegExe import `"$($evSaved[$k])`" 2>nul" | Out-Null
                         if ($LASTEXITCODE -ne 0) { throw "reg import $($evSaved[$k]) failed ($LASTEXITCODE)" }
                         Remove-Item -LiteralPath $evSaved[$k] -Force
                     }
@@ -523,7 +533,7 @@ if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did 
             } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
         }
         if ($bouncerAdded -and $configRestored) {  # its key was only in the config, which is gone again
-            $out = cmd /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
+            $out = & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
             if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
         }
     }
