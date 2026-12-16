@@ -122,6 +122,18 @@ bool SpoofedAppsecHeader(const Headers& headers);
 // close. body is the inspected part of the body; truncated means it is only a prefix (no close needed).
 bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated);
 
+// True when AppSec parses the body as JSON or XML (the Content-Type it gets, see BuildAppsecHeaders, starts with
+// application/json, application/xml or text/xml) and its parser would fail, stop early or split a value ASP.NET
+// reads whole, so no JSON or XML rule sees what the application reads.
+// JSON: anything but strict RFC 8259 (Newtonsoft and JavaScriptSerializer also read single quotes, bare names,
+// comments, trailing commas; .NET skips a byte-order mark), nesting over 1000, or a flattened form (Coraza's
+// json.a.b=v entries) over 8x the body, where Coraza stops reading.
+// XML: not UTF-8, or a character XML 1.0 forbids (also as &#N;); a <!DOCTYPE or other <! declaration; an <?xml?>
+// whose version is not 1.0 or encoding not utf-8; more than one text piece (text or CDATA, split by a comment,
+// processing instruction or CDATA) between two tags; an element Go's HTML mode auto-closes (param, input, link,
+// base...) that is not self-closed. body is the inspected part; truncated means it is only a prefix.
+bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated);
+
 // Percent-encodes every byte of a UTF-8 path except unreserved characters and '/'.
 std::string PercentEncodePath(const std::string& utf8);
 

@@ -1,0 +1,2 @@
+text/xml; charset=utf-8
+<?xml version="1.0" encoding="utf-8"?><s:E xmlns:s="u"><a x='1>2'>t &amp; &#233;</a><b> <![CDATA[<x>]]> </b><!--c--><param/></s:E>

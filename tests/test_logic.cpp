@@ -873,6 +873,102 @@ int main() {
         CHECK(bad(mp + std::string(70, '-'), dashes));
     }
 
+    // UnsafeStructuredBody: JSON or XML that CrowdSec AppSec (Coraza 3.8.1-crowdsec, CRS inband) let through
+    // while ASP.NET reads it (each "bad" case below passed AppSec with a payload its rules block in plain form).
+    {
+        auto json = [](const std::string& b, bool cut = false) { return UnsafeStructuredBody("application/json", b, cut); };
+        auto xml = [](const std::string& b, bool cut = false) { return UnsafeStructuredBody("text/xml; charset=utf-8", b, cut); };
+        // Strict JSON passes, also as any type AppSec gets as JSON.
+        CHECK(!json("{\"id\":\"1\",\"a\":[1,-2.5e+3,true,false,null,{}],\"b\":{\"c\":\"\\u00e9\\n\\\"\"}}"));
+        CHECK(!json(" [ ] \r\n") && !json("\"x\"") && !json("0") && !json("-0.0E-1") && !json("") && !json(" \n"));
+        CHECK(!UnsafeStructuredBody("Application/vnd.api+JSON", "{\"a\":1}", false));
+        CHECK(UnsafeStructuredBody("Application/vnd.api+JSON", "{a:1}", false));
+        CHECK(UnsafeStructuredBody("text/json; charset=utf-8", "{'a':1}", false));
+        CHECK(!UnsafeStructuredBody("text/plain", "{a:1}", false));  // AppSec does not parse it as JSON either
+        CHECK(!UnsafeStructuredBody("application/x-www-form-urlencoded", "a=<x", false));
+        // Newtonsoft (Web API 2, MVC Core + Newtonsoft) and JavaScriptSerializer (MVC 5) read these; gjson does not.
+        CHECK(json("{'id':'1'}"));                    // single quotes
+        CHECK(json("{id:\"1\"}"));                    // bare name
+        CHECK(json("/*x*/{\"id\":\"1\"}"));           // comments
+        CHECK(json("{\"id\":\"1\"}//c"));
+        CHECK(json("{\"id\":\"1\",}"));               // trailing comma
+        CHECK(json("[\"a\",,\"b\"]"));
+        CHECK(json("{\"id\":0x10}") && json("{\"id\":01}") && json("{\"id\":1.}") && json("{\"id\":.5}"));
+        CHECK(json("{\"id\":undefined}") && json("{\"id\":NaN}") && json("{\"id\":tru}"));
+        CHECK(json("\xEF\xBB\xBF{\"id\":\"1\"}"));    // .NET skips a UTF-8 byte-order mark, gjson does not
+        CHECK(json(std::string("{\"id\":\"1\"}\0", 11)));
+        CHECK(json("{\"id\":\"a\tb\"}") && json("{\"id\":\"\\x41\"}") && json("{\"id\":\"\\u12g4\"}"));
+        CHECK(json("{\"a\":1 \"b\":2}") && json("{\"a\" 1}") && json("{\"a\":1}}") && json("{\"a\":1}{\"b\":2}"));
+        // A cut body: any valid prefix passes, an invalid one does not.
+        std::string doc = "{\"a\":[1,22,{\"b\":\"x\\u0041\"}],\"c\":-1.5e3,\"d\":true,\"e\":null}";
+        for (size_t k = 1; k < doc.size(); ++k) {
+            CHECK(!json(doc.substr(0, k), true));
+            CHECK(json(doc.substr(0, k)) == (doc.substr(0, k).find_first_not_of(" ") != std::string::npos));
+        }
+        CHECK(json("{\"a\":1,}", true) && json("{'a", true) && json("{\"a\" x", true));
+        // Coraza stops flattening at 8x the body (json.kkk.kkk...l0=1 entries): the field after it is never read.
+        std::string deep;
+        for (int k = 0; k < 30; ++k) deep += "{\"kkkkkkkkkk\":";
+        for (int k = 0; k < 100; ++k) deep += (k ? ",\"l" : "{\"l") + std::to_string(k) + "\":1";
+        deep += "}" + std::string(30, '}');
+        CHECK(json("{\"pad\":" + deep + ",\"id\":\"x\"}"));  // 1.3 KB; passed AppSec with a SQLi in id
+        CHECK(!json("{\"pad\":{\"k\":{\"l0\":1,\"l1\":2}},\"id\":\"x\"}"));
+        std::string wide = "{";  // flat and long is fine: about 1x
+        for (int k = 0; k < 900; ++k) wide += (k ? ",\"name" : "\"name") + std::to_string(k) + "\":\"value\"";
+        CHECK(!json(wide + "}"));
+        std::string arr = "[";  // 2000 "json.N" keys at 2 bytes of body each: about 5x
+        for (int k = 0; k < 2000; ++k) arr += k ? ",1" : "1";
+        CHECK(!json(arr + "]"));
+        CHECK(json(std::string(100, '[') + std::string(100, ']')));  // 100 length entries "json.0.0...": 25x
+        CHECK(json(std::string(1001, '[') + std::string(1001, ']')));
+        CHECK(!json(std::string(30, '[') + std::string(30, ']')));
+        CHECK(json(std::string(1 << 20, '['), true) && !json("[\"" + std::string(1 << 20, 'a'), true));  // no recursion
+
+        // XML: what WCF, ASMX, XmlReader and XmlDocument read, and Go's decoder (Coraza) reads too.
+        CHECK(!xml("<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- c --><s:Envelope xmlns:s=\"u\"><s:Body>"
+                   "<a x='1>2'>caf\xC3\xA9 &amp; &#233;&#x1F600;</a><b> <![CDATA[<x>]]> </b><c/><link/>"
+                   "<param a=\"b\" /></s:Body></s:Envelope><!-- end -->"));
+        CHECK(!xml("<?xml version='1.0' encoding='UTF-8' standalone='yes'?><a/>") && !xml("<a>x</a>\n"));
+        CHECK(!xml("<?xml-stylesheet href=\"a.xsl\"?><a/>") && !xml("<a><?pi x?></a>") && !xml("<a><!--c--></a>"));
+        CHECK(!UnsafeStructuredBody("application/soap+xml", "<a/>", false));
+        CHECK(UnsafeStructuredBody("application/soap+xml", "<!DOCTYPE a><a/>", false));
+        CHECK(UnsafeStructuredBody("text/html", "<a><input>x</input></a>", false));  // WCF reads text/html as XML
+        // Go fails the whole document on any encoding but utf-8 and any version but 1.0; .NET reads them.
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"us-ascii\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"windows-1252\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.0\" encoding=\"utf8\"?><a>x</a>"));
+        CHECK(xml("<?xml version=\"1.1\"?><a>x</a>") && xml("<a>x</a><?xml version=\"2\"?>"));
+        CHECK(xml("<?xml version=\"1.0\" xencoding=\"latin1\" encoding=\"utf-8\"?><a/>"));  // Go's first match
+        CHECK(!xml("<?xml version=\"1.0\" encoding = \"latin1\"?><a/>"));  // Go: no encoding (spaces); ASCII the same
+        // Non-UTF-8 bytes and characters XML forbids fail Go; .NET reads them under a latin1 charset or as &#N;.
+        CHECK(xml("<a>x</a><b>\xE9</b>") && xml("<a>\xC0\xAF</a>") && xml("<a>\xED\xA0\x80</a>") && xml("<a>\xF4\x90\x80\x80</a>"));
+        CHECK(xml("<a>x\x01</a>") && xml("<a>\xEF\xBF\xBE</a>") && xml(std::string("<a>\0</a>", 8)));
+        CHECK(xml("<a><b>x</b><c>&#1;</c></a>") && xml("<a>&#xFFFE;</a>") && xml("<a x='&#x1;'/>") && xml("<a>&#0;</a>"));
+        CHECK(xml("<a>&#xD800;</a>") && xml("<a>&#x110000;</a>") && xml("<a>&#99999999999999999999;</a>"));
+        CHECK(!xml("<a>&#9;&#10;&#x20;&#xD7FF;&#xE000;&#xFFFD;&#x10000;&#x10FFFF;</a>") && !xml("<a>&#x;&#;&#X1;</a>"));
+        CHECK(!xml("<a>x</a>\xE2\x82", true) && xml("<a>x</a>\xE2\x82"));
+        // A DOCTYPE's entities: XmlDocument expands &e;, Go keeps "&e;".
+        CHECK(xml("<!DOCTYPE a [<!ENTITY e \"saml2\">]><a>&e;</a>") && xml("<a/><!ENTITY x 'y'>"));
+        // Text split by a comment, processing instruction or CDATA: .NET joins it, Coraza sees each piece alone.
+        CHECK(xml("<a>1' union sel<!--x-->ect 1</a>") && xml("<a>sa<?x y?>ml2</a>") && xml("<a>sa<![CDATA[ml2]]></a>"));
+        CHECK(xml("<a>sa <![CDATA[ml2]]></a>") && xml("<a><![CDATA[sa]]>ml2</a>") && xml("<a><![CDATA[sa]]><![CDATA[ml2]]></a>"));
+        CHECK(xml("<a>sa<![CDATA[]]>ml2</a>") && xml("<a>sa<!---->ml2</a>"));
+        CHECK(!xml("<a>x<b>y</b>z</a>") && !xml("<a> <![CDATA[x]]> <!--c--> </a>") && !xml("<a><!--c-->x<!--d--></a>"));
+        // Elements Go's HTML mode auto-closes: an end tag after content fails the whole document in Go.
+        CHECK(xml("<a><input>saml2</input></a>") && xml("<a><b>x</b><link>y</link></a>") && xml("<a><BR>x</BR></a>"));
+        CHECK(xml("<a><x:param xmlns:x='u'>v</x:param></a>") && xml("<param>v</param>") && xml("<a><base></base></a>"));
+        for (const char* t : {"basefont", "br", "area", "link", "img", "param", "hr", "input", "col", "frame",
+                              "isindex", "base", "meta"})
+            CHECK(xml(std::string("<a><") + t + " k='v'>x</" + t + "></a>"));
+        CHECK(!xml("<a><params>x</params><linker>y</linker><colour/><meta/><br /></a>"));
+        // A cut body: judged up to the cut.
+        std::string soap = "<?xml version=\"1.0\"?><e><b><a>x &amp; y</a><c><![CDATA[y]]></c><!-- c --></b></e>";
+        for (size_t k = 1; k < soap.size(); ++k) CHECK(!xml(soap.substr(0, k), true));
+        CHECK(!xml("<a>x</a><!", true) && !xml("<a>x</a><![CD", true) && xml("<a>x</a><!x", true));
+        CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
+    }
+
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;
 }
