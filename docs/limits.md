@@ -243,7 +243,8 @@ blocked; rules that match a whole element's text miss it.
   restarts (measured with v1.8.3 and the CRS inband rules). With the default `passthrough`, requests of
   16 KiB or less pass uninspected in that window; with `ban` they get 403. The daily `CrowdSec hub
   upgrade` task that install.ps1 adds restarts CrowdSec only when the hub changed, at a random time
-  between 03:00 and 07:00, so the window is not predictable to the minute. Use `ban` if that window
+  between 03:00 and 07:00, so the window is not predictable to the minute. If `crowdsec -t` rejects the
+  upgraded config, the task does not restart CrowdSec (it keeps the old rules and logs event 1005). Use `ban` if that window
   matters, or restart CrowdSec yourself at a quiet time.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when it
   blocks), not a silent pass.
