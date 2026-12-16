@@ -39,6 +39,9 @@ points; this page has all of them.
   CRS SQLi/XSS rules, virtual patches keyed to a parameter) do not fire. With site or application
   rules, rules anchored on the rewritten path (`/product.aspx`) do not match either. On sites with
   rewrite rules, add AppSec rules that also match the path as clients send it.
+- **WebSocket messages and HTTP/2 request trailers are never inspected.** AppSec sees the upgrade
+  request (URI and headers) only; after it, frames go to the application directly. Trailers arrive after
+  the body and are not sent to AppSec.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed after
   them is not seen (logged as `body=truncated-to-max_body_bytes`).
 - AppSec parses only the first 1000 arguments of a query string, form or JSON body
@@ -206,6 +209,12 @@ remove the module (`CrowdSecAppSecBouncer`) for that site or path in `applicatio
     timeouts.
   - Cancelled calls reset their connections, so they do not use up local ports: 0 TIME_WAIT after
     12,800 cancels.
+- **Every CrowdSec restart is a window.** AppSec refuses connections for about 17-19 s while CrowdSec
+  restarts (measured with v1.8.3 and the CRS inband rules). With the default `passthrough`, requests of
+  16 KiB or less pass uninspected in that window; with `ban` they get 403. The daily `CrowdSec hub
+  upgrade` task that install.ps1 adds restarts CrowdSec only when the hub changed, at a random time
+  between 03:00 and 07:00, so the window is not predictable to the minute. Use `ban` if that window
+  matters, or restart CrowdSec yourself at a quiet time.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when it
   blocks), not a silent pass.
 - A request body that cannot be read (a read error, or the body ending before its `Content-Length`)
