@@ -264,6 +264,12 @@ blocked; rules that match a whole element's text miss it.
   1 MiB (1048576 bytes) or larger: error 13), its policy is unknown too: the default `passthrough`
   applies to every request, logged as event 1003 (with the error code) and event 1002 at most once a
   minute.
+- The module reads the config only if it is not a link (symlink or other reparse point), is owned by
+  Administrators, SYSTEM or TrustedInstaller, and its ACL gives write, append, change-permissions,
+  take-ownership or delete to no one else. Otherwise it logs event 1003 ("a link, or owned or
+  writable by someone other than Administrators, SYSTEM or TrustedInstaller") and every request gets
+  `appsec_failure_action` (`passthrough` by default). install.ps1 sets an ACL that passes; if you edit
+  the ACL by hand, keep the file writable by admins only.
 - The module finds ProgramData in HKLM (ProfileList), not in the worker's `%ProgramData%`, which an
   app pool identity can change for its own profile. If that lookup fails, init fails (event 1003),
   the config is not read, and the default `passthrough` applies to every request, logged as event
@@ -290,8 +296,14 @@ blocked; rules that match a whole element's text miss it.
   events or fill it.
 - Config file permissions: install.ps1 gives the file owner Administrators and an ACL with only
   SYSTEM, Administrators (full) and IIS_IUSRS (read). The `bouncers` folder gets the same only when
-  install.ps1 creates it; a folder that already exists (usually created by CrowdSec) keeps its own
-  ACL, and so do the `eventlog-backup-*.reg` files written there. install.ps1 refuses to run if the
+  install.ps1 creates it; a folder that already exists keeps its own ACL, so other bouncers that read
+  through it keep working. Then install.ps1 warns if that folder or `C:\ProgramData\CrowdSec` lets
+  anyone else delete or rename files there: they could delete the config, and without a config the
+  module is off. The CrowdSec and firewall bouncer installers set no ACL on `C:\ProgramData\CrowdSec`
+  (it inherits the ProgramData default) and do not create `bouncers` (their bouncers use
+  `config\bouncers`), so that warning usually means someone changed the ACL. The
+  `eventlog-backup-*.reg` exports go to the locked install folder
+  (`C:\Program Files\CrowdSec IIS Bouncer`). install.ps1 refuses to run if the
   folder or file is a link (checked again after locking the folder and before writing), if the file
   has more than one hard link, or if `C:\ProgramData\CrowdSec`, the `bouncers` folder or an existing
   config is owned by anyone other than Administrators, SYSTEM or TrustedInstaller.
