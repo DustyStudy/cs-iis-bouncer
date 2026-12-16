@@ -5,6 +5,10 @@
 // once: every buffer WinHTTP may still touch belongs to the Call, which the last callback frees.
 #include "appsec_client.h"
 
+#include <aclapi.h>
+#include <sddl.h>
+#pragma comment(lib, "advapi32.lib")
+
 #include <algorithm>
 #include <cstring>
 #include <new>
@@ -168,6 +172,24 @@ unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, co
     WinHttpCloseHandle(h);  // cancels a pending operation
     Release(c);
     return ok ? status : 0;
+}
+
+bool TrustedOwner(HANDLE f) {
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(f, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &sd) !=
+        ERROR_SUCCESS)
+        return false;
+    bool trusted = owner && IsValidSid(owner) &&
+                   (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) || IsWellKnownSid(owner, WinLocalSystemSid));
+    PSID ti = nullptr;
+    if (!trusted && owner &&
+        ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &ti)) {
+        trusted = EqualSid(owner, ti) != FALSE;  // NT SERVICE\TrustedInstaller
+        LocalFree(ti);
+    }
+    LocalFree(sd);
+    return trusted;
 }
 
 }  // namespace csb

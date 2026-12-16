@@ -6,6 +6,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <aclapi.h>
 
 #include <atomic>
 #include <cstdio>
@@ -285,6 +286,48 @@ int main() {
         // Unreachable host (TEST-NET-1, RFC 5737): no answer, or an immediate unreachable error.
         r = Call("unreachable host 192.0.2.1", L"192.0.2.1", 7422, 0, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+    }
+
+    // Config owner (L3-8): a file owned by a plain user is refused; TrustedInstaller's kernel32.dll is trusted.
+    {
+        wchar_t dir[MAX_PATH], file[MAX_PATH];
+        GetTempPathW(MAX_PATH, dir);
+        GetTempFileNameW(dir, L"csb", 0, file);
+        HANDLE tok = nullptr;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok);
+        alignas(TOKEN_USER) BYTE buf[256];
+        DWORD n = 0;
+        GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &n);
+        CloseHandle(tok);
+        HANDLE w = CreateFileW(file, WRITE_OWNER, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(SetSecurityInfo(w, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                              reinterpret_cast<TOKEN_USER*>(buf)->User.Sid, nullptr, nullptr, nullptr) == ERROR_SUCCESS);
+        CloseHandle(w);
+        HANDLE f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(f != INVALID_HANDLE_VALUE && !csb::TrustedOwner(f));
+        CloseHandle(f);
+        // Elevated (CI): an Administrators-owned file is trusted. Not elevated: setting that owner fails; skip.
+        BYTE admins[SECURITY_MAX_SID_SIZE];
+        DWORD size = sizeof(admins);
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size);
+        w = CreateFileW(file, WRITE_OWNER, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        bool asAdmin = SetSecurityInfo(w, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, admins, nullptr, nullptr,
+                                       nullptr) == ERROR_SUCCESS;
+        CloseHandle(w);
+        if (asAdmin) {
+            f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            CHECK(csb::TrustedOwner(f));
+            CloseHandle(f);
+        }
+        DeleteFileW(file);
+        wchar_t k32[MAX_PATH];
+        GetSystemDirectoryW(k32, MAX_PATH);
+        f = CreateFileW((std::wstring(k32) + L"\\kernel32.dll").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                        OPEN_EXISTING, 0, nullptr);
+        CHECK(f != INVALID_HANDLE_VALUE && csb::TrustedOwner(f));
+        CloseHandle(f);
+        std::printf("config owner: user-owned refused, kernel32.dll trusted%s\n",
+                    asAdmin ? ", Administrators-owned trusted" : " (not elevated: Administrators case skipped)");
     }
 
     WSACleanup();
