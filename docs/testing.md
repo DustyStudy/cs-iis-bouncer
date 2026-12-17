@@ -64,6 +64,19 @@ by hand on the AWS proof stack. Results of the manual runs are below.
 
 ## Live test results
 
+### v0.4.0 on Windows Server 2022 and 2025 runners (2026-12-17)
+
+[`live-test.yml`](../.github/workflows/live-test.yml) on GitHub-hosted `windows-2022` and `windows-2025`
+([PR 38 run](https://github.com/DustyStudy/cs-iis-bouncer/actions/runs/50136765405)):
+
+- Kit: Server 2022 PASS=56, Server 2025 PASS=57, plus 1 SKIP (test 9, HTTP/2 trailers) and 5 OBSERVE each.
+  The only FAILs were tests 27/CSK on 2022 and CSK on 2025: the CrowdSec service hangs on stop and is killed (CrowdSec-side; reported as a warning).
+- Install hardening: hub task as SYSTEM with a System32-only PATH, locked ACLs on config, install folder and hub script, Event Log CustomSD.
+- Config trust: a Users-writable config and a symlinked config are both refused (event 1003, error 1307).
+- Module lock: `<remove>` and `<clear/>` in a folder web.config do not drop the module.
+- Uninstall with and without `-RemoveConfig` leaves no files, task, Event Log key or globalModules entry.
+- Not covered on runners: HTTP/2, the 431 for oversized headers (OBSERVE), and lane-4 probes 1-3.
+
 ### v0.3.0 on Windows Server 2022 (2026-12-15)
 
 A fresh AWS EC2 instance (t3.large) with CrowdSec AppSec and the CRS inband rules, using the CI

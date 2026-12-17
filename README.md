@@ -11,7 +11,8 @@ A free, open-source [CrowdSec AppSec](https://docs.crowdsec.net/docs/appsec/intr
 component for IIS. It gives IIS and classic ASP.NET (.NET Framework) servers that have no WAF in
 front of them CrowdSec's virtual-patching rules.
 
-**Status: v0.3.0.** Security-reviewed and live-tested on Windows Server 2022
+**Status: v0.4.0.** Security-reviewed and live-tested on Windows Server 2022 and 2025: every PR
+that changes the module, scripts or test kit runs the live IIS + CrowdSec test on both
 ([results](docs/testing.md#live-test-results)). Read the [Limits](#limits) before you rely on it.
 
 ## Contents
