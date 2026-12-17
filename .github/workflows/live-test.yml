@@ -181,8 +181,8 @@ jobs:
           @('```', $out, '```') | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           if (-not $sum -or $sum -notmatch 'PASS=') { throw "run-tests.ps1: $sum" }
           $nFail = if ($sum -match 'FAIL=(\d+)') { [int]$Matches[1] } else { 0 }
-          # Test id (first column) of every FAIL row in the table.
-          $failIds = @($out | Where-Object { $_ -match '^\s*(\S+)\s.*\sFAIL\s' } | ForEach-Object { ($_.Trim() -split '\s+')[0] })
+          # Test id (first column) of every FAIL row in the table (the table arrives as one multi-line string).
+          $failIds = @($out -split '\r?\n' | Where-Object { $_ -match '^\s*(\S+)\s.*\sFAIL\s' } | ForEach-Object { ($_.Trim() -split '\s+')[0] })
           # shortcut: tests 27/CSK fail when the CrowdSec service hangs in StopPending (CrowdSec-side, no bouncer sockets
           # held; seen on AWS Dec 15-16), so they only warn here. This hides that hang: make them fail again once CrowdSec fixes it upstream.
           $known = @($failIds | Where-Object { $_ -in '27', 'CSK' })
@@ -216,7 +216,8 @@ jobs:
           $acl = Get-Acl -LiteralPath $cfg
           $cases = [ordered]@{
             'writable by Users' = { $a = Get-Acl -LiteralPath $cfg; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'Write', 'Allow'))); Set-Acl -LiteralPath $cfg -AclObject $a }
-            'a symbolic link' = { Move-Item -LiteralPath $cfg "$cfg.real"; New-Item -ItemType SymbolicLink -Path $cfg -Target "$cfg.real" | Out-Null }
+            # The link itself gets IIS_IUSRS read (icacls /L): without it w3wp gets access denied before the trust check runs.
+            'a symbolic link' = { Move-Item -LiteralPath $cfg "$cfg.real"; New-Item -ItemType SymbolicLink -Path $cfg -Target "$cfg.real" | Out-Null; & icacls.exe $cfg /grant '*S-1-5-32-568:(RX)' /L | Out-Null }
           }
           foreach ($c in $cases.Keys) {
             & $cases[$c]
@@ -242,9 +243,11 @@ jobs:
             Remove-Item -Recurse -Force $d
           }
 
-          # Two Referer headers: the module's WinHTTP call refuses them, which must block, not pass.
+          # Two Referer headers must not pass: on these runners http.sys answers 400 before IIS; 403 would be the module.
           $code = Get-Code '/x.aspx' @('Referer: http://a.example/', 'Referer: http://b.example/')
-          Test-That ($code -eq '403') "two Referer headers over HTTP/1.1 get 403 (got $code)"
+          Test-That ($code -in '400', '403') "two Referer headers over HTTP/1.1 are refused (got $code)"
+          $httperr = Get-ChildItem "$env:windir\System32\LogFiles\HTTPERR" -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+          if ($httperr) { "HTTPERR tail: $((Get-Content $httperr.FullName -Tail 1))" }
 
           if ($bad) { throw "$($bad.Count) check(s) failed" }
 
