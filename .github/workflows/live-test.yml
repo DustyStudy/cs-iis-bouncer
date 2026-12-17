@@ -152,17 +152,13 @@ jobs:
           $sd = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\CrowdSec IIS Bouncer').CustomSD
           Test-That ($sd -eq 'O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x1;;;S-1-5-32-573)(A;;0x2;;;S-1-5-32-568)(A;;0x2;;;SU)') "Event Log CustomSD ($sd)"
 
-          # Re-run install.ps1 -Enforce: exit 0, and the Event Log key exports it makes stay in the locked install folder.
+          # Re-run install.ps1 -Enforce over the install: exit 0. It exports the existing Event Log keys (the rollback's
+          # registry backups) into the locked install folder and deletes them on commit: none may be left anywhere.
           $global:LASTEXITCODE = 0
           & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\out -Enforce
           Test-That ($LASTEXITCODE -eq 0) "install.ps1 -Enforce re-run exits 0 ($LASTEXITCODE)"
-          $regs = @(Get-ChildItem -LiteralPath $install -Filter 'eventlog-backup-*.reg' -File)
-          Test-That ($regs.Count -gt 0) "re-run wrote Event Log key exports to $install ($($regs.Count))"
-          foreach ($r in $regs) {
-            $prob = @(Get-AclProblem $r.FullName -ReadOnly @())
-            Test-That (-not $prob) "SYSTEM/Administrators only on $($r.Name) $($prob -join '; ')"
-          }
-          Test-That (-not (Get-ChildItem -LiteralPath $cfgDir -Filter '*.reg' -File)) "no .reg exports in $cfgDir"
+          $regs = @(Get-ChildItem -LiteralPath $install, $cfgDir -Filter '*.reg' -File)
+          Test-That (-not $regs) "no Event Log key exports left after the re-run ($($regs.FullName -join ', '))"
 
           # Run the hub task once as SYSTEM: its System32-only PATH must not break cscli or the restart check.
           Start-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\'
