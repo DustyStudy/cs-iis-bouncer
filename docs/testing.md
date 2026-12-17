@@ -55,11 +55,12 @@ actions current, waiting 7 days after each release.
 |---|---|
 | `ci.yml` | Build + unit tests (x64, x86); 5-minute libFuzzer run (not required yet); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags. |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning. |
+| `live-test.yml` | Live test on `windows-2022` and `windows-2025` runners: IIS + ASP.NET, CrowdSec 1.8.3 with AppSec, `install.ps1 -Enforce`, the [proof/aws-windows](../proof/aws-windows) test apps and `run-tests.ps1` (any FAIL fails the job; tests 27/CSK, a CrowdSec-side service-stop hang, only warn), install-path hardening (SYSTEM hub task, System32-only PATH, locked ACLs, Event Log access), config trust (a writable or linked config is refused), module lock against a folder `web.config`, then `uninstall.ps1` with and without `-RemoveConfig` leaving nothing behind. On manual dispatch, on pull requests that change code, scripts or the test kit, and on `v*` tags (releases do not wait for it). |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on workflow changes. |
 | `scorecard.yml` | OpenSSF Scorecard on pushes to main, branch-protection changes, weekly and on demand; results published to scorecard.dev, not to code scanning. |
 
-Integration tests (IIS + CrowdSec) are manual: they need admin rights and a local CrowdSec AppSec
-engine. Results are below.
+Integration tests (IIS + CrowdSec) run in `live-test.yml` on GitHub's Windows Server runners, and
+by hand on the AWS proof stack. Results of the manual runs are below.
 
 ## Live test results
 

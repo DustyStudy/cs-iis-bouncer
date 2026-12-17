@@ -5,10 +5,15 @@
 .DESCRIPTION
   Run by user_data as SYSTEM. Idempotent: safe to rerun over SSM. Logs to C:\cs-proof\setup.log
   and stops at the first error. Writes C:\cs-proof\done.txt when everything finished.
+.PARAMETER FileDir
+  Off AWS (the live-test workflow): a folder laid out like the artifact bucket (testapps.zip, run-tests.ps1,
+  bouncer\<arch>\crowdsec-iis-bouncer.dll, scripts\install.ps1), used instead of -Bucket/-Region. The
+  certificate then names localhost and 127.0.0.1 instead of the instance's public name and IP.
 #>
 param(
-    [Parameter(Mandatory)][string]$Bucket,
-    [Parameter(Mandatory)][string]$Region,
+    [string]$Bucket,
+    [string]$Region,
+    [string]$FileDir,
     [string]$CrowdSecVersion = '1.8.3',
     # GitHub's asset digest for crowdsec_1.8.3.msi (the release publishes no checksums file).
     [string]$CrowdSecMsiSha256 = 'decc7a065720934de3c27ae795b52cfe055ba37a637892d8f07a799284c5e374',
@@ -18,6 +23,7 @@ param(
     [string]$HostingBundleSha512 = '8b485eb2eee014129b8f622774329b7cccde1ebfce862a7f8a5fd48b3ba37c787e8a19c656915d914dd0522e828ad55d1c175a7756a545a6c4af832107baecee'
 )
 $ErrorActionPreference = 'Stop'
+if (-not $FileDir -and -not ($Bucket -and $Region)) { throw 'Give -Bucket and -Region (AWS) or -FileDir.' }
 $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest is very slow with the progress bar on
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -33,6 +39,12 @@ function Invoke-Exe([string]$Exe, [string[]]$Arguments) {
     try { & $Exe @Arguments 2>&1 | ForEach-Object { "$_" } | Out-Host }
     finally { $ErrorActionPreference = $eap }
     if ($LASTEXITCODE -ne 0) { throw "$Exe $($Arguments -join ' ') exited $LASTEXITCODE" }
+}
+
+# One artifact by its S3 key, from the bucket or from -FileDir.
+function Get-ProofFile([string]$Key, [string]$File) {
+    if ($FileDir) { Copy-Item -LiteralPath (Join-Path $FileDir $Key) $File -Force }
+    else { Read-S3Object -BucketName $Bucket -Region $Region -Key $Key -File $File | Out-Null }
 }
 
 function Test-Port([string]$HostName, [int]$Port) {
@@ -65,11 +77,14 @@ try {
 
     # 2. Self-signed cert for the public DNS name and IP, HTTPS binding on 443 (HTTP/2 over TLS is on by default).
     Write-Step 'Self-signed certificate and HTTPS binding'
-    $token = Invoke-RestMethod -Method Put -Uri 'http://169.254.169.254/latest/api/token' `
-        -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '300' }
-    $md = { param($p) Invoke-RestMethod -Uri "http://169.254.169.254/latest/meta-data/$p" -Headers @{ 'X-aws-ec2-metadata-token' = $token } }
-    $ip = & $md 'public-ipv4'
-    $dns = & $md 'public-hostname'
+    if ($FileDir) { $ip = '127.0.0.1'; $dns = 'localhost' }
+    else {
+        $token = Invoke-RestMethod -Method Put -Uri 'http://169.254.169.254/latest/api/token' `
+            -Headers @{ 'X-aws-ec2-metadata-token-ttl-seconds' = '300' }
+        $md = { param($p) Invoke-RestMethod -Uri "http://169.254.169.254/latest/meta-data/$p" -Headers @{ 'X-aws-ec2-metadata-token' = $token } }
+        $ip = & $md 'public-ipv4'
+        $dns = & $md 'public-hostname'
+    }
     Write-Host "public ip $ip, dns $dns"
     $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.FriendlyName -eq 'cs-iis-proof' } | Select-Object -First 1
     if (-not $cert) {
@@ -110,8 +125,8 @@ try {
     # depend on hub content) come in testapps.zip (build-apps.ps1). custom/cs-proof also sets AppSec's body-size action.
     Write-Step 'Fetch testapps.zip and run-tests.ps1; install the custom AppSec rules'
     $apps = Join-Path $Work 'testapps'
-    Read-S3Object -BucketName $Bucket -Region $Region -Key 'testapps.zip' -File "$Work\testapps.zip" | Out-Null
-    Read-S3Object -BucketName $Bucket -Region $Region -Key 'run-tests.ps1' -File "$Work\run-tests.ps1" | Out-Null
+    Get-ProofFile 'testapps.zip' "$Work\testapps.zip"
+    Get-ProofFile 'run-tests.ps1' "$Work\run-tests.ps1"
     if (Test-Path $apps) { Remove-Item -Recurse -Force $apps }
     Expand-Archive "$Work\testapps.zip" -DestinationPath $apps
     $csCfg = Join-Path $env:ProgramData 'CrowdSec\config'
@@ -144,15 +159,14 @@ labels:
     Write-Host 'AppSec is listening'
 
     # 4. Bouncer DLLs laid out like the CI artifact (out\x64, out\x86), then the repo's install.ps1 in enforce mode.
-    Write-Step 'Fetch bouncer DLLs and install.ps1 from S3'
+    Write-Step 'Fetch bouncer DLLs and install.ps1'
     $out = Join-Path $Work 'out'
     New-Item -ItemType Directory -Force (Join-Path $out 'x64'), (Join-Path $out 'x86'), (Join-Path $Work 'scripts') | Out-Null
     foreach ($arch in 'x64', 'x86') {
-        Read-S3Object -BucketName $Bucket -Region $Region -Key "bouncer/$arch/crowdsec-iis-bouncer.dll" `
-            -File (Join-Path $out "$arch\crowdsec-iis-bouncer.dll") | Out-Null
+        Get-ProofFile "bouncer/$arch/crowdsec-iis-bouncer.dll" (Join-Path $out "$arch\crowdsec-iis-bouncer.dll")
     }
     $install = Join-Path $Work 'scripts\install.ps1'
-    Read-S3Object -BucketName $Bucket -Region $Region -Key 'scripts/install.ps1' -File $install | Out-Null
+    Get-ProofFile 'scripts/install.ps1' $install
     Get-ChildItem $out -Recurse -File | ForEach-Object { Write-Host "$((Get-FileHash $_.FullName).Hash.ToLower())  $($_.FullName)" }
     Write-Step 'Run install.ps1 -Enforce'
     # install.ps1 ends failures with `exit 1`, which does not throw through `&`; check the exit code.
@@ -186,6 +200,8 @@ labels:
     $smoke = [ordered]@{ '/x.aspx' = 'x ok'; '/x86/params.ashx' = 'bits=32'; '/params.ashx' = 'bits=64'; '/core/' = 'core ok'
         '/mvc5/' = 'mvc5 ok'; '/Svc.asmx?WSDL' = 'AsmxSvc'; '/Svc.svc' = '' }
     foreach ($u in $smoke.Keys) {
+        # Warm-up: a cold pool's first AppSec call can exceed appsec_timeout_ms and fail closed (403); the check below is strict.
+        [void](& curl.exe -s -o NUL --max-time 120 "http://localhost$u")
         $code = & curl.exe -s -o "$Work\smoke.txt" -w '%{http_code}' --max-time 120 "http://localhost$u"
         $body = Get-Content -Raw "$Work\smoke.txt" -ErrorAction SilentlyContinue
         # Svc.svc has a POST-only operation: GET gets 405 (or 307 to the service page), which still proves WCF activation hosted it.
