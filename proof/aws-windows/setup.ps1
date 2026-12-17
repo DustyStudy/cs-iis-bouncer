@@ -200,6 +200,8 @@ labels:
     $smoke = [ordered]@{ '/x.aspx' = 'x ok'; '/x86/params.ashx' = 'bits=32'; '/params.ashx' = 'bits=64'; '/core/' = 'core ok'
         '/mvc5/' = 'mvc5 ok'; '/Svc.asmx?WSDL' = 'AsmxSvc'; '/Svc.svc' = '' }
     foreach ($u in $smoke.Keys) {
+        # Warm-up: a cold pool's first AppSec call can exceed appsec_timeout_ms and fail closed (403); the check below is strict.
+        [void](& curl.exe -s -o NUL --max-time 120 "http://localhost$u")
         $code = & curl.exe -s -o "$Work\smoke.txt" -w '%{http_code}' --max-time 120 "http://localhost$u"
         $body = Get-Content -Raw "$Work\smoke.txt" -ErrorAction SilentlyContinue
         # Svc.svc has a POST-only operation: GET gets 405 (or 307 to the service page), which still proves WCF activation hosted it.
