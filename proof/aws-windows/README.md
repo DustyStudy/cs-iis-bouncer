@@ -34,6 +34,11 @@ body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSe
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
 full detail to `C:\cs-proof\results.txt`. Test 9 (HTTP/2 request trailers) is not automated.
 
+Off AWS, `setup.ps1 -FileDir <folder>` takes the same files from a local folder laid out like the
+bucket (`testapps.zip`, `run-tests.ps1`, `bouncer\<arch>\crowdsec-iis-bouncer.dll`,
+`scripts\install.ps1`) and names the certificate `localhost`. The `live-test` workflow
+(`.github/workflows/live-test.yml`) runs it this way on GitHub's Windows Server runners.
+
 ## Inputs
 
 1. The latest successful CI build of a push to `main`, checked against its build provenance

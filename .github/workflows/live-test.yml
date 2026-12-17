@@ -16,7 +16,6 @@ on:
       - '.github/workflows/live-test.yml'
   push:
     tags: ['v*']
-    branches: ['ci/live-test-runners']  # temporary: proves the workflow before it is on main
 
 permissions: {}
 
