@@ -1,0 +1,308 @@
+name: live-test
+
+# Live test on real Windows Server runners: IIS + ASP.NET, CrowdSec with AppSec, the bouncer in enforce mode, the
+# proof/aws-windows test apps and run-tests.ps1, install-path hardening checks, then a full uninstall.
+on:
+  workflow_dispatch:
+  # Only changes that can alter what runs on the box; doc-only PRs skip ~45 Windows minutes per leg.
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'scripts/**'
+      - 'build.cmd'
+      - 'proof/aws-windows/**.ps1'
+      - 'proof/aws-windows/testapps/**'
+      - 'proof/aws-windows/appsec/**'
+      - '.github/workflows/live-test.yml'
+  push:
+    tags: ['v*']
+    branches: ['ci/live-test-runners']  # temporary: proves the workflow before it is on main
+
+permissions: {}
+
+concurrency:
+  group: live-test-${{ github.event.pull_request.number || format('{0}@{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build DLLs (x64, x86)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Release /MT DLLs and run unit tests
+        shell: pwsh
+        run: ./build.cmd
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-test-dlls
+          path: |
+            out/x64/crowdsec-iis-bouncer.dll
+            out/x86/crowdsec-iis-bouncer.dll
+          if-no-files-found: error
+          retention-days: 3
+
+  live:
+    name: Live test (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      FILES: ${{ github.workspace }}\proof-files
+      LOGS: ${{ github.workspace }}\live-logs
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: live-test-dlls
+          path: artifact
+      # build-apps.ps1 publishes the ASP.NET Core test app (net10.0).
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the test apps (testapps.zip)
+        shell: pwsh
+        run: ./proof/aws-windows/build-apps.ps1
+
+      # setup.ps1 -FileDir takes the files laid out like the AWS proof's artifact bucket.
+      - name: Stage the proof files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:FILES\bouncer\x64", "$env:FILES\bouncer\x86", "$env:FILES\scripts", $env:LOGS | Out-Null
+          Copy-Item proof/aws-windows/testapps.zip, proof/aws-windows/run-tests.ps1 $env:FILES
+          Copy-Item scripts/install.ps1 "$env:FILES\scripts"
+          foreach ($a in 'x64', 'x86') { Copy-Item "artifact/$a/crowdsec-iis-bouncer.dll" "$env:FILES\bouncer\$a" }
+          Get-ChildItem $env:FILES -Recurse -File | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.FullName }
+
+      # IIS + ASP.NET 4.x + WCF, Hosting Bundle (SHA512-checked), CrowdSec 1.8.3 MSI (SHA256-checked) with AppSec,
+      # install.ps1 -Enforce, the test apps and their smoke test. Windows PowerShell: WebAdministration and
+      # Install-WindowsFeature, as on the AWS box.
+      - name: Setup (IIS, CrowdSec + AppSec, bouncer -Enforce, test apps)
+        id: setup
+        timeout-minutes: 40
+        shell: powershell
+        run: |
+          & ./proof/aws-windows/setup.ps1 -FileDir $env:FILES
+          if ($LASTEXITCODE) { throw "setup.ps1 exited $LASTEXITCODE" }
+
+      - name: Install-path hardening checks
+        timeout-minutes: 15
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = @()
+          function Test-That($Ok, [string]$What) { if ($Ok) { "ok   $What" } else { "FAIL $What"; $script:bad += $What } }
+          $trusted = 'S-1-5-18', 'S-1-5-32-544'
+          # Write data/append, EA, attributes, delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE, GENERIC_ALL.
+          $writeMask = [int64]0x500D0156
+          # Owner and entries that break the admin-only ACL. ReadOnly: SIDs allowed without write rights.
+          function Get-AclProblem([string]$Path, [string[]]$ReadOnly = @('S-1-5-32-568')) {
+            $acl = Get-Acl -LiteralPath $Path
+            $o = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($o -notin $trusted) { "owner $o" }
+            foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+              $sid = $r.IdentityReference.Value
+              if ($r.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
+              if ($sid -notin $ReadOnly) { "$sid has $($r.FileSystemRights)" }
+              elseif ([int64]$r.FileSystemRights -band $writeMask) { "$sid can write ($($r.FileSystemRights))" }
+            }
+          }
+          $install = "$env:ProgramFiles\CrowdSec IIS Bouncer"
+          $hub = Join-Path $install 'hub-upgrade.ps1'
+          $cfgDir = "$env:ProgramData\CrowdSec\bouncers"
+          $cfg = Join-Path $cfgDir 'crowdsec-iis-bouncer.yaml'
+
+          # Scheduled task: SYSTEM, System32 powershell.exe by full path, random 4 h window.
+          $t = Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\'
+          Test-That ($t.Principal.UserId -in 'SYSTEM', 'NT AUTHORITY\SYSTEM') "hub task runs as SYSTEM ($($t.Principal.UserId))"
+          Test-That ($t.Actions[0].Execute -eq "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe") "hub task runs System32 powershell.exe by full path ($($t.Actions[0].Execute))"
+          Test-That ($t.Triggers[0].RandomDelay -eq 'PT4H') "hub task RandomDelay PT4H ($($t.Triggers[0].RandomDelay))"
+          # The hub script sets a System32-only PATH before anything else runs.
+          $first = Get-Content -LiteralPath $hub | Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' } | Select-Object -First 1
+          Test-That ($first -like '$env:Path = `[Environment`]::SystemDirectory + *') "hub script sets a System32-only PATH first ($first)"
+
+          # Locked ACLs: config, install folder, hub script; config folder writable by admins only.
+          foreach ($p in $cfg, $install, $hub) {
+            $prob = @(Get-AclProblem $p)
+            Test-That (-not $prob -and (Get-Acl -LiteralPath $p).AreAccessRulesProtected) "admin-only protected ACL on $p $($prob -join '; ')"
+          }
+          $prob = @(Get-AclProblem $cfgDir)
+          Test-That (-not $prob) "no non-admin write on $cfgDir $($prob -join '; ')"
+
+          # Event Log: own log, read limited to admins and Event Log Readers.
+          $sd = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\CrowdSec IIS Bouncer').CustomSD
+          Test-That ($sd -eq 'O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x1;;;S-1-5-32-573)(A;;0x2;;;S-1-5-32-568)(A;;0x2;;;SU)') "Event Log CustomSD ($sd)"
+
+          # Re-run install.ps1 -Enforce: exit 0, and the Event Log key exports it makes stay in the locked install folder.
+          $global:LASTEXITCODE = 0
+          & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\out -Enforce
+          Test-That ($LASTEXITCODE -eq 0) "install.ps1 -Enforce re-run exits 0 ($LASTEXITCODE)"
+          $regs = @(Get-ChildItem -LiteralPath $install -Filter 'eventlog-backup-*.reg' -File)
+          Test-That ($regs.Count -gt 0) "re-run wrote Event Log key exports to $install ($($regs.Count))"
+          foreach ($r in $regs) {
+            $prob = @(Get-AclProblem $r.FullName -ReadOnly @())
+            Test-That (-not $prob) "SYSTEM/Administrators only on $($r.Name) $($prob -join '; ')"
+          }
+          Test-That (-not (Get-ChildItem -LiteralPath $cfgDir -Filter '*.reg' -File)) "no .reg exports in $cfgDir"
+
+          # Run the hub task once as SYSTEM: its System32-only PATH must not break cscli or the restart check.
+          Start-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\'
+          $deadline = (Get-Date).AddMinutes(5)
+          do { Start-Sleep 5; $s = Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\' } while ($s.State -eq 'Running' -and (Get-Date) -lt $deadline)
+          if ($s.State -eq 'Running') { Stop-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\' }
+          $res = (Get-ScheduledTaskInfo -TaskName 'CrowdSec hub upgrade' -TaskPath '\').LastTaskResult
+          Test-That ($s.State -ne 'Running' -and $res -eq 0) "hub task ran as SYSTEM and exited 0 (state $($s.State), result $res)"
+          if ((Get-Service crowdsec).Status -ne 'Running') { Start-Service crowdsec }
+
+          if ($bad) { throw "$($bad.Count) hardening check(s) failed" }
+
+      - name: run-tests.ps1 (fail on any FAIL)
+        timeout-minutes: 60
+        shell: powershell
+        run: |
+          $out = @(& C:\cs-proof\run-tests.ps1 2>&1 | ForEach-Object { "$_" })
+          $out
+          $sum = $out | Where-Object { $_ -match '^\w+=\d+( \w+=\d+)*\s+\(full detail' } | Select-Object -Last 1
+          @('```', $out, '```') | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if (-not $sum -or $sum -match 'FAIL=' -or $sum -notmatch 'PASS=') { throw "run-tests.ps1: $sum" }
+
+      # Lane 3/4 live checks the kit does not cover: config trust, web.config cannot drop the module, duplicate Referer.
+      - name: Config trust and module lock checks
+        timeout-minutes: 15
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = @()
+          function Test-That($Ok, [string]$What) { if ($Ok) { "ok   $What" } else { "FAIL $What"; $script:bad += $What } }
+          $xss = '?q=%3Cscript%3Ealert(1)%3C/script%3E'
+          $cfg = "$env:ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml"
+          $appcmd = "$env:windir\system32\inetsrv\appcmd.exe"
+          function Get-Code([string]$Path, [string[]]$Hdr = @()) {
+            $a = @('-s', '-o', 'NUL', '-w', '%{http_code}', '--max-time', '60')
+            foreach ($h in $Hdr) { $a += '-H', $h }
+            & curl.exe @a "http://localhost$Path"
+          }
+          function Get-Mark { $e = Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 1; $e.RecordId }
+          function Get-Text([long]$Mark) { (Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 50 | Where-Object { $_.RecordId -gt $Mark } | ForEach-Object { "$($_.Id) $($_.Message)" }) -join ' | ' }
+          function Invoke-Recycle { & $appcmd recycle apppool /apppool.name:DefaultAppPool | Out-Null; Start-Sleep 2 }
+
+          Test-That ((Get-Code "/x.aspx$xss") -eq '403') 'baseline: XSS query blocked'
+
+          # Config trust: a config non-admins can write, or a link, is refused (event 1003, init failure).
+          $acl = Get-Acl -LiteralPath $cfg
+          $cases = [ordered]@{
+            'writable by Users' = { $a = Get-Acl -LiteralPath $cfg; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'Write', 'Allow'))); Set-Acl -LiteralPath $cfg -AclObject $a }
+            'a symbolic link' = { Move-Item -LiteralPath $cfg "$cfg.real"; New-Item -ItemType SymbolicLink -Path $cfg -Target "$cfg.real" | Out-Null }
+          }
+          foreach ($c in $cases.Keys) {
+            & $cases[$c]
+            $m = Get-Mark; Invoke-Recycle
+            [void](Get-Code '/x.aspx'); Start-Sleep 1
+            $ev = Get-Text $m
+            Test-That ($ev -like '*1003 cannot read config file*a link, or owned or writable*') "config $c is refused with event 1003 ($ev)"
+            if (Test-Path -LiteralPath "$cfg.real") { Remove-Item -LiteralPath $cfg; Move-Item -LiteralPath "$cfg.real" $cfg }
+            Set-Acl -LiteralPath $cfg -AclObject $acl
+            Invoke-Recycle
+            Test-That ((Get-Code "/x.aspx$xss") -eq '403') "config restored after '$c': XSS blocked again"
+          }
+
+          # The module is locked: a folder's web.config <remove> or <clear/> must not let a request through uninspected.
+          foreach ($c in @{ n = 'remove'; x = '<remove name="CrowdSecAppSecBouncer" />' }, @{ n = 'clear'; x = '<clear />' }) {
+            $d = "C:\inetpub\wwwroot\lock-$($c.n)"
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Set-Content -Encoding ASCII "$d\a.htm" 'hi'
+            Test-That ((Get-Code "/lock-$($c.n)/a.htm$xss") -eq '403') "control: XSS to /lock-$($c.n)/a.htm blocked"
+            Set-Content -Encoding ASCII "$d\web.config" "<?xml version=`"1.0`"?><configuration><system.webServer><modules>$($c.x)</modules></system.webServer></configuration>"
+            $code = Get-Code "/lock-$($c.n)/a.htm$xss"
+            Test-That ($code -ne '200') "web.config modules $($c.n): XSS not served (got $code)"
+            Remove-Item -Recurse -Force $d
+          }
+
+          # Two Referer headers: the module's WinHTTP call refuses them, which must block, not pass.
+          $code = Get-Code '/x.aspx' @('Referer: http://a.example/', 'Referer: http://b.example/')
+          Test-That ($code -eq '403') "two Referer headers over HTTP/1.1 get 403 (got $code)"
+
+          if ($bad) { throw "$($bad.Count) check(s) failed" }
+
+      - name: Collect logs
+        if: always()
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force $env:LOGS | Out-Null
+          foreach ($l in 'CrowdSec IIS Bouncer', 'Application', 'System') {
+            & wevtutil.exe epl $l (Join-Path $env:LOGS "$($l -replace ' ', '-').evtx") 2>&1 | Out-Host
+          }
+          Copy-Item C:\cs-proof\setup.log, C:\cs-proof\results.txt, C:\cs-proof\*.log $env:LOGS -ErrorAction SilentlyContinue
+          Copy-Item "$env:ProgramData\CrowdSec\log\*.log" $env:LOGS -ErrorAction SilentlyContinue
+          Get-ChildItem $env:LOGS | Format-Table Name, Length -AutoSize
+
+      # Also after a failed test: the uninstall must still leave nothing behind.
+      - name: Uninstall (keep config, then -RemoveConfig) and check nothing is left
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bad = @()
+          function Test-That($Ok, [string]$What) { if ($Ok) { "ok   $What" } else { "FAIL $What"; $script:bad += $What } }
+          $cfg = "$env:ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml"
+          $install = "$env:ProgramFiles\CrowdSec IIS Bouncer"
+          $xss = '/x.aspx?q=%3Cscript%3Ealert(1)%3C/script%3E'
+
+          $global:LASTEXITCODE = 0
+          & ./scripts/uninstall.ps1
+          Test-That ($LASTEXITCODE -eq 0) "uninstall.ps1 exits 0 ($LASTEXITCODE)"
+          # Kept config: SYSTEM + Administrators only (IIS_IUSRS read removed), owner Administrators or SYSTEM.
+          $acl = Get-Acl -LiteralPath $cfg
+          $others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544' } | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights)" })
+          $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+          Test-That (-not $others -and $owner -in 'S-1-5-18', 'S-1-5-32-544') "kept config is admin-only (owner $owner; others: $($others -join '; '))"
+
+          $global:LASTEXITCODE = 0
+          & ./scripts/uninstall.ps1 -RemoveConfig
+          Test-That ($LASTEXITCODE -eq 0) "uninstall.ps1 -RemoveConfig exits 0 ($LASTEXITCODE)"
+
+          $left = @(
+            "$env:windir\System32\inetsrv\crowdsec-iis-bouncer.dll", "$env:windir\SysWOW64\inetsrv\crowdsec-iis-bouncer.dll",
+            "$env:windir\System32\inetsrv\crowdsec-iis-bouncer.dll.bak", "$env:windir\SysWOW64\inetsrv\crowdsec-iis-bouncer.dll.bak",
+            $install, $cfg, 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\CrowdSec IIS Bouncer'
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+          $left += @(Get-ChildItem "$env:windir\System32\inetsrv\backup" -Directory -Filter 'crowdsec-iis-bouncer-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += 'scheduled task' }
+          $mods = (& "$env:windir\system32\inetsrv\appcmd.exe" list config -section:system.webServer/globalModules) -join ' '
+          if ($mods -match 'CrowdSecAppSecBouncer') { $left += 'IIS globalModules entry' }
+          $keys = (& "$env:ProgramFiles\CrowdSec\cscli.exe" bouncers list -o raw) -join ' '
+          if ($keys -match 'crowdsec-iis-bouncer') { $left += 'cscli bouncer registration' }
+          Test-That (-not $left) "nothing left after -RemoveConfig: $($left -join '; ')"
+          $plain = & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 http://localhost/x.aspx
+          $x = & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 "http://localhost$xss"
+          Test-That ($plain -eq '200' -and $x -eq '200') "IIS still serves, without the module (plain $plain, XSS $x)"
+
+          if ($bad) { throw "$($bad.Count) uninstall check(s) failed" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: live-test-${{ matrix.os }}
+          path: live-logs/
+          if-no-files-found: warn
+          retention-days: 14
