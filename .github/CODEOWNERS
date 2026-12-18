@@ -1,5 +1,19 @@
 # Every change needs the owner's review; workflows and install scripts most of all.
+# Solo repo: code-owner review is not required by the ruleset (the owner cannot approve their own PR),
+# so this file documents the risky paths. Require it once a second maintainer exists.
 *                   @DustyStudy
 /.github/           @DustyStudy
 /scripts/           @DustyStudy
 /src/               @DustyStudy
+
+# The checks that define "done" and the agent settings that run them.
+/.claude/           @DustyStudy
+/scripts/check.sh   @DustyStudy
+/REVIEW.md          @DustyStudy
+
+# Build, test and fuzz harnesses: a weaker check lets a bypass pass CI.
+/build.cmd          @DustyStudy
+/tests/             @DustyStudy
+
+# Runs with AWS credentials (live-test proof stack).
+/proof/             @DustyStudy

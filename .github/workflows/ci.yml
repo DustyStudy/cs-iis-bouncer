@@ -235,7 +235,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          mkdir rel && cp -r artifact rel/out
+          mkdir rel && cp -R artifact rel/out
           # Prove the documented user check works before publishing.
           (cd rel && sha256sum -c --strict out/SHA256SUMS)
           (cd rel && zip -r "../crowdsec-iis-bouncer-${GITHUB_REF_NAME}.zip" out)

@@ -229,6 +229,14 @@ The most important ones; [docs/limits.md](docs/limits.md) has all of them.
 Builds the x64 and x86 DLLs into `out\` and runs the unit tests. Script checks, binary hardening
 checks, fuzzing, CI and live test results are in [docs/testing.md](docs/testing.md).
 
+`bash scripts/check.sh` runs the fast portable checks (actionlint and shellcheck); it needs both on
+`PATH`. In Claude Code cloud sessions a Stop hook (`.claude/settings.json`) runs it before Claude ends
+a turn. The build and every Windows check stay in CI. [REVIEW.md](REVIEW.md) says what code review
+treats as Important here.
+
+**Unreleased:** `scripts/check.sh`, the Claude Code Stop hook and deny rules, `REVIEW.md`, and more
+paths in CODEOWNERS.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
