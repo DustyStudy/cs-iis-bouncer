@@ -16,8 +16,9 @@ Report these as Important, each with file and line evidence and the request or i
   PATH_INFO requests (#30, #31).
 - **Fail-open:** an AppSec failure (error status, unreachable, timeout, circuit breaker, body read
   error, init or config error) that lets a request through where the documented policy blocks it:
-  `appsec_failure_action: ban`, any timeout, or any failure on a request over 16 KiB
-  (`FailureBlocks`, `src/logic.h`). Also a new path where a missing or bad config disables the module
+  `appsec_failure_action: ban`, any timeout, or any failure when more than 16 KiB (header block plus
+  body or form copy) is sent to AppSec (`FailureBlocks`, `src/logic.h`). In `log_only` nothing blocks
+  by design; passthrough of small requests under `passthrough` is intended. Also a new path where a missing or bad config disables the module
   silently. Past fixes: fail-closed init and body read errors (#9), fail closed on timeouts and
   large-request failures (#22), one deadline for the whole AppSec call (#23).
 - **Memory safety** in `src/`: out-of-bounds reads or writes, use-after-free, integer overflow in a
