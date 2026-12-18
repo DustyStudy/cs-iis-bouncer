@@ -2,10 +2,10 @@ name: workflow-lint
 
 on:
   pull_request:
-    paths: ['.github/**']
+    paths: ['.github/**', '.claude/**', 'scripts/check.sh']
   push:
     branches: [main]
-    paths: ['.github/**']
+    paths: ['.github/**', '.claude/**', 'scripts/check.sh']
 
 permissions: {}
 
@@ -35,8 +35,9 @@ jobs:
           curl -sSfL -o actionlint.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c -
           tar -xzf actionlint.tgz -C "$RUNNER_TEMP" actionlint
-      - name: actionlint (with shellcheck on run blocks)
-        run: '"$RUNNER_TEMP/actionlint" -color'
+      # Same checks as the Stop hook: actionlint (with shellcheck on run blocks), then shellcheck on *.sh.
+      - name: scripts/check.sh (actionlint, shellcheck)
+        run: PATH="$RUNNER_TEMP:$PATH" bash scripts/check.sh
 
   zizmor:
     name: zizmor
