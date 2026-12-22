@@ -234,7 +234,7 @@ if ($RemoveConfig -and $registered) {
     $bad = @(if (Test-Path $Cscli) { Get-UntrustedItem $CrowdsecDirs })
     if ($bad) {
         # With a user's config.yaml.local, say, cscli could delete the bouncer from another database and the key would still work.
-        $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: cscli was not run, because others own or can change files it takes settings from:`n    $($bad -join "`n    ")`n    Delete each one you do not know. For one that belongs there, run the command under it in an elevated PowerShell, then check its content. Then run this script again with -RemoveConfig"
+        $left += "CrowdSec bouncer crowdsec-iis-bouncer (or the one the key in the config was issued to, if another: see cscli bouncers list), its API key still works: cscli was not run, because others own or can change files it takes settings from:`n    $($bad -join "`n    ")`n    Delete each one you do not know. For one that belongs there, run the command under it in an elevated PowerShell, then check its content. Then run this script again with -RemoveConfig"
     } elseif (Test-Path $Cscli) {
         # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
         # already gone, so the list afterwards decides.

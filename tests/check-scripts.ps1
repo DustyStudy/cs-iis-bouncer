@@ -658,7 +658,7 @@ else {
     $got = foreach ($c in 'x (S-1-5-32-545)', $null) {
         $left = @(); $ConfigPath = Join-Path $tmp 'k.yaml'; Set-Content -LiteralPath $ConfigPath 'appsec_url: https://waf.example/'
         $o = & { function Get-UntrustedItem { $c }; . ([scriptblock]::Create($rc.Extent.Text)) 3>&1 6>&1; "LEFT $left" } | Out-String -Width 4096
-        "$([int]($o -match 'Removed CrowdSec bouncer'))$([int]($o -match 'LEFT .*key still works[\s\S]*x \(S-1-5-32-545\)'))$([int]($o -match 'another server'))$([int](Test-Path $ConfigPath))"
+        "$([int]($o -match 'Removed CrowdSec bouncer'))$([int]($o -match 'LEFT .*issued to, if another.*key still works[\s\S]*x \(S-1-5-32-545\)'))$([int]($o -match 'another server'))$([int](Test-Path $ConfigPath))"
     }
     Remove-Item Env:\STUB
     $uUn = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-UntrustedItem' }, $true)
@@ -965,7 +965,7 @@ function Get-Service { $global:svcObj }
 function Get-CimInstance { param($c, $Filter) if ($Filter -eq "Name='crowdsec'") { [pscustomobject]@{ ProcessId = 4242 } } }
 function Stop-Process { param($Id, [switch]$Force) [Console]::WriteLine("KILL $Id"); $global:st = [ServiceProcess.ServiceControllerStatus]'Stopped' }
 function Start-Sleep { }
-function Write-EventLog { param($LogName, $Source, $EventId, $EntryType, $Message) [Console]::WriteLine("EVENT $EventId $EntryType $(($Message -split ' ')[3..5] -join ' ')") }
+function Write-EventLog { param($LogName, $Source, $EventId, $EntryType, $Message) if ($Message.Length -gt 31800) { throw 'too long' }; [Console]::WriteLine("EVENT $EventId $EntryType $(($Message -split ' ')[3..5] -join ' ')") }
 . "$PSScriptRoot\hub.ps1"
 exit $LASTEXITCODE
 '@
@@ -980,9 +980,15 @@ exit $LASTEXITCODE
         @('bad config, no change', 'none 0 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
         @('bad config, new rules', 'none 1 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
         @('a user adds config.yaml.local during the update', 'none plant 0 ok', '1 EVENT 1005 Error skipped, because others'),
-        @('a user''s config.yaml.local is there', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
+        @('a user''s config.yaml.local is there', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'),
+        @('it lets hundreds of accounts write', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
     foreach ($c in $hubCases) {
         Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+        if ($c[0] -like 'it lets hundreds*') {  # the message would be longer than an event can be
+            $long = Get-Acl -LiteralPath "$tmp\cs\config\config.yaml.local"
+            foreach ($n in 1..600) { $long.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]"S-1-5-21-1111111111-2222222222-3333333333-$(100000 + $n)", 'WriteData', 'Allow'))) }
+            Set-Acl -LiteralPath "$tmp\cs\config\config.yaml.local" $long
+        }
         $a = $c[1] -split ' '
         # As the task runs it: Windows PowerShell -File.
         $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" $a[0] $a[1] $a[2] $a[3] 2>$null }

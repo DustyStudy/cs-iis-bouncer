@@ -599,7 +599,8 @@ log_only: $logOnly
 max_body_bytes: 65536
 # pass | log | block : a longer body whose inspected part is clean. Set it to block when you set log_only: false, or padding
 # takes a payload past the inspected part. Allow larger uploads for one path with an override (last lines of this file):
-# a larger max_body_bytes, or body_limit_action=log, which leaves the rest uninspected
+# a larger max_body_bytes, which also needs a higher appsec_timeout_ms above (for all paths, several seconds per MB: a
+# timeout blocks), or body_limit_action=log, which leaves the rest uninspected and takes no more time
 body_limit_action: $bodyLimit
 # full | names | none : how much of the query string events show (values may be tokens or personal data)
 log_query: names
@@ -744,6 +745,8 @@ log_query: names
 # Native stderr (cscli logs there) must never end the script, whatever the host's default.
 `$ErrorActionPreference = 'Continue'
 function Write-HubEvent([string]`$Message, [string]`$Type) {
+    # Over about 31,800 characters the call fails, and a user can plant a file with an access list that long.
+    if (`$Message.Length -gt 30000) { `$Message = `$Message.Substring(0, 30000) + ' [cut]' }
     Write-EventLog -LogName 'CrowdSec IIS Bouncer' -Source crowdsec-iis-bouncer -EventId 1005 -EntryType `$Type -Message "CrowdSec hub upgrade: `$Message"
 }
 function Stop-WithEvent([string]`$Message) { Write-HubEvent `$Message Error; exit 1 }
