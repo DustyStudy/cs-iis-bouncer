@@ -1131,6 +1131,45 @@ int main() {
         CHECK(!UnsafeStructuredBody("application/json", ids + "\"z\":1}", false) && !copy(ids + "\"z\":1}").empty());
     }
 
+    // SniffBodyType: JSON or XML under a type AppSec does not parse; handlers that read the raw stream still parse it.
+    {
+        const std::string j = "{\"VMwareSSOToken\":\"saml2\"}", x = "<?xml version=\"1.0\"?><a><b>saml2</b></a>";
+        for (const char* ct : {"", "text/plain", "text/plain; charset=utf-8", "application/octet-stream", "application/x-ndjson", "bogus", "image/png"}) {
+            CHECK(SniffBodyType(ct, j, false) == "application/json" && SniffBodyType(ct, " \r\n[1]", false) == "application/json");
+            CHECK(SniffBodyType(ct, x, false) == "application/xml" && SniffBodyType(ct, "\n<a/>", false) == "application/xml");
+            CHECK(SniffBodyType(ct, j.substr(0, 20), true) == "application/json" && SniffBodyType(ct, x.substr(0, 30), true) == "application/xml");
+            // Not JSON or XML that AppSec's parsers read (or neither): as sent, and never a detection.
+            for (const char* other : {"", " ", "hello", "a=1&b={}", "12", "\"x\"", "{'a':1}", "{a:1}", "{\"a\":1}\x1E", "{\"a\":1}\n{\"b\":2}", "[link](x)",
+                                  "\xEF\xBB\xBF{}", "<3 you", "<!DOCTYPE html><p>x</p>", "<p>a<br>b</p>", "<a>x</a></b>", "{\"a\":1"}) {
+                CHECK(SniffBodyType(ct, other, false).empty());
+                CHECK(!UnsafeStructuredBody(ct, other, false));
+            }
+        }
+        // The types AppSec parses keep them, but JSON sent as XML is JSON: no XML reader takes a '{'.
+        for (const char* ct : {"application/json", "text/json; charset=utf-8", "a/b+json", "application/x-www-form-urlencoded", "multipart/form-data; boundary=b", "Multipart/x"})
+            CHECK(SniffBodyType(ct, j, false).empty() && SniffBodyType(ct, x, false).empty());
+        for (const char* ct : {"text/xml", "application/soap+xml", "text/html"})
+            CHECK(SniffBodyType(ct, j, false) == "application/json" && SniffBodyType(ct, x, false).empty() && SniffBodyType(ct, "text", false).empty());
+        // Over SecArgumentsLimit AppSec blocks JSON it lets through as text: such a body goes as it was sent.
+        auto list = [](int n, const char* v) {
+            std::string items = "[";
+            for (int k = 0; k < n; ++k) items += (k ? "," : "") + std::string(v);
+            return items + "]";
+        };
+        CHECK(SniffBodyType("text/plain", list(999, "1"), false) == "application/json" && SniffBodyType("text/plain", list(1001, "1"), false).empty());
+        CHECK(SniffBodyType("text/plain", list(1001, "[1]"), false).empty() && SniffBodyType("text/plain", list(1001, "{}"), false) == "application/json");
+        std::string odd = "{";
+        for (int k = 0; k < 1001; ++k) odd += "\"$" + std::to_string(k) + "\":{},";
+        CHECK(SniffBodyType("text/plain", odd + "\"a\":1}", false).empty());
+
+        RequestInfo ri;
+        ri.uri = "/x";
+        std::string sent = BuildAppsecHeaders(ri, {{"content-type", "text/plain; charset=utf-8"}, {"Accept", "*/*"}}, "k", false, "application/json");
+        CHECK(Has(sent, "\r\nContent-Type: application/json\r\n") && !Has(sent, "text/plain") && HasLine(sent, "Accept: */*"));
+        CHECK(Has(BuildAppsecHeaders(ri, {}, "k", false, "application/xml"), "\r\nContent-Type: application/xml\r\n"));
+        CHECK(Has(BuildAppsecHeaders(ri, {{"Content-Type", "text/plain"}}, "k"), "\r\nContent-Type: text/plain\r\n") && !HasLine(BuildAppsecHeaders(ri, {}, "k"), "Content-Type:"));
+    }
+
     // Utf8CutLength: only a trailing incomplete character is dropped.
     CHECK(Utf8CutLength("") == 0 && Utf8CutLength("abc") == 3 && Utf8CutLength("a\xC3") == 1);
     CHECK(Utf8CutLength("a\xE4\xB8") == 1 && Utf8CutLength("a\xF0\x9F\x98") == 1 && Utf8CutLength("a\xF0\x9F\x98\x80") == 5);

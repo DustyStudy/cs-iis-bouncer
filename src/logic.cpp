@@ -519,7 +519,8 @@ std::string ToOriginForm(const std::string& raw) {
     return raw;
 }
 
-std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey, bool formCopy) {
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey, bool formCopy,
+                               const std::string& bodyType) {
     std::string b;
     auto add = [&b](const char* name, const std::string& value) {
         b += name;
@@ -556,13 +557,14 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         std::string name = Lower(h.first);
         if (!IsToken(h.first)) continue;
         if (StartsWithI(name, "x-crowdsec-appsec-")) continue;  // client must not set our verdict inputs
-        bool skipped = false;
+        bool skipped = !bodyType.empty() && name == "content-type";
         for (const char* s : skip) skipped |= (name == s);
         if (skipped) continue;
         // Never drop a header for its value: IIS and ASP.NET still use it (ASP.NET prefix-matches
         // Content-Type), so AppSec must see it too, minus the control bytes AppSec would reject.
         b += h.first + ": " + HeaderValue(name == "content-type" ? AppsecContentType(h.second) : h.second) + "\r\n";
     }
+    if (!bodyType.empty()) add("Content-Type", bodyType);
     return b;
 }
 
@@ -1573,8 +1575,10 @@ size_t SkipJsonScalar(std::string_view s, size_t i) {
 // Coraza (gjson) reads only strict JSON: on anything else it reports an error and fills no or few ARGS, and the
 // request goes on. It also flattens the body into "json.a.0.b" = value entries and stops at 8x the body's length
 // (at least 4096 bytes); that size is counted here from the raw lengths, which only overstates it.
-// hidden: gets the keys (start and end, quotes included) JsonCopy repeats, each path once.
-bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t, size_t>>* hidden = nullptr) {
+// hidden: gets the keys (start and end, quotes included) JsonCopy repeats, each path once. entries: gets the number
+// of values and arrays, at least what counts towards SecArgumentsLimit.
+bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t, size_t>>* hidden = nullptr,
+                size_t* entries = nullptr) {
     const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
     struct Level {
         bool object;
@@ -1628,6 +1632,7 @@ bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t
             if (e == kBad) return true;
             if (e == kCut) return !truncated;
             size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
+            if (entries) ++*entries;
             total += (stack.empty() ? 11 : path) + len;  // a scalar root is "json.0" plus a length entry "json"=1
             i = e;
         }
@@ -1646,6 +1651,7 @@ bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t
             if (s[i] != (top.object ? '}' : ']')) return true;
             ++i;
             if (!top.object) total += top.path + digitCount(top.count);  // the array's length entry
+            if (!top.object && entries) ++*entries;
             stack.pop_back();
         }
         // The next member: an array's index or an object's "key":.
@@ -1979,6 +1985,23 @@ bool UnsafeStructuredBody(const std::string& contentType, std::string_view body,
     if (StartsWithI(sent, "application/json")) return UnsafeJson(body, truncated);
     if (StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml")) return UnsafeXml(body, truncated);
     return false;
+}
+
+std::string SniffBodyType(const std::string& contentType, std::string_view body, bool truncated) {
+    const std::string sent = Trim(AppsecContentType(Trim(contentType)));
+    if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart") || IsFormUrlencoded(contentType)) return "";
+    const bool xml = StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml");
+    const size_t i = body.find_first_not_of(" \t\r\n");
+    const char c = i == std::string_view::npos ? '\0' : body[i];
+    if (c == '{' || c == '[') {
+        std::vector<std::pair<size_t, size_t>> hidden;
+        size_t entries = 0;
+        // Over SecArgumentsLimit (1000) AppSec would block, as JSON, a body that passes as text.
+        if (!UnsafeJson(body, truncated, &hidden, &entries) && entries + hidden.size() <= 1000) return "application/json";
+    } else if (c == '<' && !xml && !UnsafeXml(body, truncated)) {
+        return "application/xml";
+    }
+    return "";
 }
 
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {

@@ -93,8 +93,9 @@ struct RequestInfo {
 // The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
 // formCopy: the body goes to AppSec as a form copy that carries the Request.Params pairs (see ParamsArgs).
+// bodyType: sent as the Content-Type instead of the client's when not empty (see SniffBodyType).
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey,
-                               bool formCopy = false);
+                               bool formCopy = false, const std::string& bodyType = std::string());
 
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
 // (that failure would let the request through uninspected) and hides anything after '#':
@@ -224,6 +225,13 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
 // attribute value, a malformed tag, or a name (element, attribute, processing instruction) outside XML 1.0 fourth
 // edition's, which are the names .NET reads. A second root or text after the root is fine: AppSec sees it. body is the inspected part; truncated means it is only a prefix.
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated);
+
+// "application/json" or "application/xml" when the body is strict JSON (an object or array) or XML AppSec's parser reads
+// (UnsafeStructuredBody false) but its Content-Type is missing or one AppSec does not parse: a handler that reads the
+// raw stream parses it anyway, and AppSec should too. Also JSON under an XML type, which no XML reader takes. Else "":
+// the type goes as sent. Never a detection.
+// shortcut: lenient JSON and malformed XML under such a type stay raw text to AppSec, detect them if a client uses it.
+std::string SniffBodyType(const std::string& contentType, std::string_view body, bool truncated);
 
 // The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer
 // continuation bytes than it needs); any other ending is kept whole. Go's XML reader fails a document that ends

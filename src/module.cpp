@@ -816,6 +816,8 @@ private:
         std::string form;
         bool badCopy = false;
         const bool urlencoded = csb::IsFormUrlencoded(ct);
+        // JSON or XML under a type AppSec does not parse: AppSec gets the matching type (the application the client's).
+        const std::string bodyType = text.empty() ? std::string() : csb::SniffBodyType(ct, text, bodyCut);
         if (!text.empty() && (!localReject || pol.log_only)) {  // the same requests as ask below
             std::string_view query = rawQuery == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(rawQuery + 1);
             const size_t limit = csb::FormCopyLimit(pol.max_body_bytes);
@@ -823,7 +825,7 @@ private:
                 // A multipart body gets the same joined values, as extra parts in front of it.
                 badCopy = urlencoded ? !csb::FormCopy(text, query, headers, limit, &form)
                                      : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form) ||
-                                           !csb::JsonCopy(ct, text, bodyCut, limit, &form);
+                                           !csb::JsonCopy(bodyType.empty() ? ct : bodyType, text, bodyCut, limit, &form);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
             }
@@ -843,7 +845,7 @@ private:
         const bool formCopy = urlencoded && !form.empty();
         std::string cookedUri;
         std::string appsecHeaders;
-        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy);
+        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy, bodyType);
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
         size_t appsecBytes = appsecHeaders.size() + (std::max)(inspectLen, bodyLen);
         *sentBytes = (std::max)(*sentBytes, appsecBytes);
@@ -873,7 +875,7 @@ private:
                 csb::RequestInfo rc = ri;
                 rc.uri = csb::PercentEncodePath(*alt) + (rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery));
                 cookedUri = rc.uri;
-                std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy);
+                std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, bodyType);
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
                 unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, reached,
