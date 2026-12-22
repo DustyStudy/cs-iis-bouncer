@@ -1,4 +1,5 @@
 // Unit tests for src/logic.cpp. Build and run with build.cmd; exits non-zero on failure.
+#include <chrono>
 #include <cstdio>
 
 #include "../src/logic.h"
@@ -13,6 +14,14 @@ static int g_fails = 0;
             ++g_fails;                                                    \
         }                                                                 \
     } while (0)
+
+// Seconds f takes. Quadratic work on a 1 MB input takes minutes, linear work milliseconds: 5 s tells them apart anywhere.
+template <class F>
+static double Seconds(F f) {
+    auto t = std::chrono::steady_clock::now();
+    f();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
 
 static bool Has(const std::string& s, const std::string& sub) { return s.find(sub) != std::string::npos; }
 // True when some header line starts with name (so "X-Crowdsec-Appsec-Host:" does not count as "Host:").
@@ -466,6 +475,12 @@ int main() {
         std::string ct = "a/b; ";
         for (int i = 0; i < 20000; ++i) ct += "charset=";
         CHECK(UnsafeBodyCharset(ct));
+        // Without '=' too, also when one ';' ends the value: each repeat must not look for its delimiter again.
+        ct = "a/b; ";
+        for (int i = 0; i < 300000; ++i) ct += "charset";
+        CHECK(Seconds([&] { CHECK(!UnsafeBodyCharset(ct) && !UnsafeBodyCharset(ct + ";")); }) < 5);
+        CHECK(UnsafeBodyCharset(ct + ";charset=ibm037") && UnsafeBodyCharset(ct + "=ibm037"));
+        CHECK(UnsafeBodyCharset("a/b; charset;charset=utf-7") && !UnsafeBodyCharset("a/b; charsetcharset;charset=utf-8"));
     }
 
     // x-up-devcap-post-charset: ASP.NET's other charset source, used even without a body.

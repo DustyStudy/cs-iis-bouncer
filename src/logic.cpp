@@ -1021,7 +1021,11 @@ bool UnsafeBodyCharset(const std::string& contentType) {
     bool unsafe = false;
     for (size_t at = l.find("charset"); at != std::string::npos; at = l.find("charset", at + 1)) {
         size_t i = l.find_first_of("=;", at + 7);
-        if (i == std::string::npos || l[i] != '=') continue;
+        if (i == std::string::npos) break;  // nor does any later one have a value
+        if (l[i] != '=') {
+            at = i;  // every "charset" before this ';' stops at it: rescanning for each is quadratic
+            continue;
+        }
         if (++found > 1) return true;  // decided; copying the rest again for each repeat is quadratic
         i = l.find_first_not_of(" \t", i + 1);
         std::string v;
