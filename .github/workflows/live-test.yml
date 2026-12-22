@@ -4,16 +4,9 @@ name: live-test
 # proof/aws-windows test apps and run-tests.ps1, install-path hardening checks, then a full uninstall.
 on:
   workflow_dispatch:
-  # Only changes that can alter what runs on the box; doc-only PRs skip ~45 Windows minutes per leg.
+  # No paths filter: "Live test result" can be a required check, and one that never reports blocks a PR for good.
+  # The changes job decides whether the test itself runs.
   pull_request:
-    paths:
-      - 'src/**'
-      - 'scripts/**'
-      - 'build.cmd'
-      - 'proof/aws-windows/**.ps1'
-      - 'proof/aws-windows/testapps/**'
-      - 'proof/aws-windows/appsec/**'
-      - '.github/workflows/live-test.yml'
   # ci.yml calls this for v* tags: the release waits for it.
   workflow_call:
     inputs:
@@ -30,9 +23,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Only changes that can alter what runs on the box; doc-only PRs skip ~45 Windows minutes per leg.
+  changes:
+    name: Live test needed?
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      # The pull request's merge commit and its parents; the first parent is the base branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: diff
+        run: |
+          git diff --name-only --no-renames HEAD^1 HEAD > changed.txt
+          cat changed.txt
+          run=false
+          if grep -qE '^(src/|scripts/|build\.cmd$|proof/aws-windows/(testapps/|appsec/|.*\.ps1$)|\.github/workflows/live-test\.yml$)' changed.txt; then run=true; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build DLLs (x64, x86)
-    if: ${{ !inputs.artifact }}
+    needs: changes
+    # Skipped changes job: a manual run.
+    if: ${{ !cancelled() && !inputs.artifact && (needs.changes.result == 'skipped' || needs.changes.outputs.run == 'true') }}
     runs-on: windows-2025
     timeout-minutes: 20
     permissions:
@@ -348,3 +370,27 @@ jobs:
           path: live-logs/
           if-no-files-found: warn
           retention-days: 14
+
+  # One check for the branch rules: green when the live test passed or was not needed, red in every other case. always():
+  # a skipped required check counts as passed, so this job must run after a failure or a cancel too.
+  result:
+    name: Live test result
+    needs: [changes, live]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          NEEDED: ${{ needs.changes.outputs.run }}
+          LIVE: ${{ needs.live.result }}
+        run: |
+          echo "changes: $CHANGES, live test needed: $NEEDED, live test: $LIVE"
+          case "$CHANGES/$NEEDED/$LIVE" in
+            success/true/success | success/false/skipped) ;;
+            *) exit 1 ;;
+          esac
