@@ -14,7 +14,6 @@
 #include <new>
 #include <optional>
 #include <string>
-#include <unordered_map>
 
 #include "appsec_client.h"
 #include "logic.h"
@@ -57,9 +56,8 @@ const LONG64 kUnprotectedMs = 60000;    // no verdict for this long, whatever th
 const LONG64 kFailureGapMs = 30000;     // failures further apart than this are separate incidents
 // Requests with a body being read or inspected; each holds an IIS thread and AppSec's time, so they are capped
 // process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
-volatile LONG g_bodyReads = 0;
-SRWLOCK g_ipLock = SRWLOCK_INIT;
-std::unordered_map<std::string, unsigned> g_ipBodyReads;  // guarded by g_ipLock
+SRWLOCK g_slotLock = SRWLOCK_INIT;
+csb::BodySlots g_slots;  // guarded by g_slotLock
 const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
 const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
 
@@ -112,30 +110,22 @@ struct SrwExclusive {
     SrwExclusive& operator=(const SrwExclusive&) = delete;
 };
 
-// Holds a process-wide and a per-client body slot while it lives; taken is false when either
-// limit is reached (ipFull says which). The process-wide count only includes requests that passed
-// the per-client check, so one client over its cap does not use up the shared slots.
+// Holds a body slot (see csb::BodySlots) while it lives; taken is false when none is left for this client
+// (ipFull) or for anyone.
 struct BodyReadSlot {
-    std::string ip;
+    std::string key, wide;
     bool taken = false;
     bool ipFull = false;
-    bool counted = false;  // g_bodyReads was incremented
-    explicit BodyReadSlot(const std::string& clientKey) : ip(clientKey) {
-        unsigned n = 0;
-        {
-            SrwExclusive guard(&g_ipLock);
-            n = ++g_ipBodyReads[ip];  // the only call that can throw; nothing is counted if it does
-        }
-        ipFull = n > g_cfg.max_concurrent_bodies_per_client;
-        if (ipFull) return;
-        counted = true;
-        taken = InterlockedIncrement(&g_bodyReads) <= static_cast<LONG>(g_cfg.max_concurrent_bodies);
+    explicit BodyReadSlot(const std::string& ip) : key(csb::SlotKey(ip, 8)), wide(csb::SlotKey(ip, 6)) {
+        SrwExclusive guard(&g_slotLock);
+        auto r = g_slots.Take(key, wide, g_cfg.max_concurrent_bodies_per_client, g_cfg.max_concurrent_bodies);
+        taken = r == csb::BodySlots::Result::Taken;
+        ipFull = r == csb::BodySlots::Result::ClientFull;
     }
     ~BodyReadSlot() {
-        if (counted) InterlockedDecrement(&g_bodyReads);
-        SrwExclusive guard(&g_ipLock);
-        auto it = g_ipBodyReads.find(ip);
-        if (it != g_ipBodyReads.end() && --it->second == 0) g_ipBodyReads.erase(it);
+        if (!taken) return;
+        SrwExclusive guard(&g_slotLock);
+        g_slots.Release(key, wide);
     }
     BodyReadSlot(const BodyReadSlot&) = delete;
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
@@ -371,17 +361,6 @@ std::string FormatIp(const SOCKADDR* sa) {
         else inet_ntop(AF_INET6, &a, buf, sizeof(buf));
     }
     return buf;
-}
-
-// Per-client key for the body cap: the IPv4 address, or the /64 of an IPv6 one (one host
-// usually holds a whole /64 and could otherwise take every slot with a few addresses).
-std::string SlotKey(const std::string& ip) {
-    in6_addr a;
-    if (inet_pton(AF_INET6, ip.c_str(), &a) != 1) return ip;
-    memset(&a.u.Byte[8], 0, 8);
-    char buf[INET6_ADDRSTRLEN] = {};
-    inet_ntop(AF_INET6, &a, buf, sizeof(buf));
-    return std::string(buf) + "/64";
 }
 
 // Request header names indexed by HTTP_HEADER_ID (http.h, HttpHeaderCacheControl..HttpHeaderUserAgent).
@@ -659,7 +638,7 @@ private:
         // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
         // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
         // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread (at most
-        // max_concurrent_bodies of them, max_concurrent_bodies_per_client per client, see SlotKey, for at most
+        // max_concurrent_bodies of them, a share of those per client, see csb::BodySlots, for at most
         // kBodyReadMs plus one ReadEntityBody call, which can block until IIS/http.sys entity-body timeout).
         void* body = nullptr;
         DWORD bodyLen = 0;
@@ -677,7 +656,7 @@ private:
         // Held through the AppSec calls for a body large enough to make them slow (they queue up in AppSec too).
         std::optional<BodyReadSlot> slot;
         if (pol.max_body_bytes && hasBody) {
-            slot.emplace(SlotKey(ri.ip));
+            slot.emplace(ri.ip);
             if (!slot->taken) {
                 // Never let the request skip inspection: that would be a bypass anyone can trigger.
                 LONG dropped = 0;

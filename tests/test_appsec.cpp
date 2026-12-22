@@ -236,6 +236,66 @@ static void TestEmptyHeaders() {
     }
 }
 
+static void TestBodySlots() {
+    using Result = csb::BodySlots::Result;
+    CHECK(csb::SlotKey("192.0.2.1", 8) == "192.0.2.1" && csb::SlotKey("192.0.2.1", 6) == "192.0.2.1");
+    CHECK(csb::SlotKey("2001:db8:1:2:3::4", 8) == "2001:db8:1:2::/64" && csb::SlotKey("2001:db8:1:2:3::4", 6) == "2001:db8:1::/48");
+    struct Pool {
+        csb::BodySlots slots;
+        unsigned cap, total;
+        Result Take(const std::string& ip) { return slots.Take(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6), cap, total); }
+        void Release(const std::string& ip) { slots.Release(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6)); }
+        unsigned TakeAll(const std::string& ip) {  // what one client can hold
+            unsigned n = 0;
+            while (Take(ip) == Result::Taken) ++n;
+            return n;
+        }
+    };
+    {
+        // Stalled uploads from four addresses took all 32 slots (four times the cap of 8).
+        Pool p{{}, 8, 32};
+        CHECK(p.TakeAll("192.0.2.1") == 8);  // the documented cap for one client, and a second busy one gets it too
+        CHECK(p.TakeAll("192.0.2.2") == 8);
+        unsigned held = 16;
+        for (const char* ip : {"192.0.2.3", "192.0.2.4"}) held += p.TakeAll(ip);
+        CHECK(held < 32);
+        CHECK(p.Take("198.51.100.1") == Result::Taken);  // a visitor still gets in
+        CHECK(p.Take("192.0.2.1") == Result::ClientFull);
+        // Freed slots count again, and nothing is left behind.
+        p.Release("198.51.100.1");
+        for (int i = 0; i < 8; ++i) p.Release("192.0.2.1");
+        CHECK(p.Take("192.0.2.1") == Result::Taken);
+    }
+    {
+        // One IPv6 host with a /48: 65536 /64s, but the slots of two clients.
+        Pool p{{}, 8, 32};
+        unsigned held = 0;
+        for (int i = 0; i < 100; ++i) held += p.TakeAll("2001:db8:1:" + std::to_string(i) + "::1");
+        CHECK(held == 16);
+        CHECK(p.TakeAll("2001:db8:2::1") == 6);
+        CHECK(p.Take("192.0.2.1") == Result::Taken);
+    }
+    // A client alone reaches any configured cap (sites behind a proxy missing from trusted_proxies set it high).
+    for (unsigned cap : {1u, 8u, 16u, 24u, 31u, 32u, 1000u}) {
+        Pool p{{}, cap, 32};
+        CHECK(p.TakeAll("192.0.2.1") == (cap < 32 ? cap : 32));
+        CHECK(p.TakeAll("2001:db8::1") <= 32);
+    }
+    {
+        Pool p{{}, 32, 32};  // no share per client configured: still any mix up to the total
+        CHECK(p.TakeAll("192.0.2.1") == 32 && p.Take("192.0.2.2") == Result::Full);
+        for (int i = 0; i < 32; ++i) p.Release("192.0.2.1");
+        CHECK(p.slots.Keys() == 0);
+        CHECK(p.Take("192.0.2.2") == Result::Taken && p.TakeAll("192.0.2.1") == 31);
+    }
+    {
+        Pool p{{}, 1, 1};
+        CHECK(p.Take("192.0.2.1") == Result::Taken && p.Take("192.0.2.1") == Result::ClientFull && p.Take("192.0.2.2") == Result::Full);
+        p.Release("192.0.2.1");
+        CHECK(p.slots.Keys() == 0);
+    }
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -243,6 +303,7 @@ int main() {
 
     TestRequestReading();
     TestEmptyHeaders();
+    TestBodySlots();
     {
         Server sv;
         Start(&sv, Mode::Fast);
