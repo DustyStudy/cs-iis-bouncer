@@ -103,7 +103,8 @@ struct RequestInfo {
 // The block is 7-bit ASCII: control bytes are sent as a space and bytes >= 0x80 as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
 // formCopy: the body goes to AppSec as a form copy that carries the Request.Params pairs (see ParamsArgs).
-// bodyType: sent as the Content-Type instead of the client's when not empty (see SniffBodyType).
+// bodyType: sent as the Content-Type instead of the client's when not empty (see SniffBodyType); AppSec must get the
+// client's own value in another call.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey,
                                bool formCopy = false, const std::string& bodyType = std::string());
 
@@ -245,9 +246,11 @@ bool UnsafeStructuredBody(const std::string& contentType, std::string_view body,
 // "application/json" or "application/xml" when the body is strict JSON (an object or array) or XML AppSec's parser reads
 // (UnsafeStructuredBody false) but its Content-Type is missing or one AppSec does not parse: a handler that reads the
 // raw stream parses it anyway, and AppSec should too. Also JSON under an XML type, which no XML reader takes. Else "":
-// the type goes as sent. Never a detection.
-// shortcut: lenient JSON and malformed XML under such a type stay raw text to AppSec, detect them if a client uses it.
-std::string SniffBodyType(const std::string& contentType, std::string_view body, bool truncated);
+// AppSec is asked about the body as sent only. Never a detection. body: the whole body (one cut short is not complete
+// JSON); loses its UTF-8 byte-order mark when recognised.
+// shortcut: lenient JSON, malformed XML, over 1000 values and a cut body under such a type, and JSON declared as a form,
+// stay raw text to AppSec, detect them if a client uses it.
+std::string SniffBodyType(const std::string& contentType, std::string_view* body);
 
 // The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer
 // continuation bytes than it needs); any other ending is kept whole. Go's XML reader fails a document that ends

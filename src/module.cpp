@@ -819,11 +819,13 @@ private:
         // 32-bit pool out of memory: a copy over FormCopyLimit, or one that cannot be built, is a detection.
         const void* inspect = body;
         DWORD inspectLen = static_cast<DWORD>(seen.size());
-        std::string form;
+        std::string form, typedCopy;
         bool badCopy = false;
         const bool urlencoded = csb::IsFormUrlencoded(ct);
-        // JSON or XML under a type AppSec does not parse: AppSec gets the matching type (the application the client's).
-        const std::string bodyType = text.empty() ? std::string() : csb::SniffBodyType(ct, text, bodyCut);
+        // JSON or XML under a type AppSec does not parse: one more call sends it (typed) with the matching type.
+        std::string_view typed = text;
+        const std::string bodyType = text.empty() || bodyCut ? std::string() : csb::SniffBodyType(ct, &typed);
+        if (bodyType.empty()) typed = {};
         if (!text.empty() && (!localReject || pol.log_only)) {  // the same requests as ask below
             std::string_view query = rawQuery == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(rawQuery + 1);
             const size_t limit = csb::FormCopyLimit(pol.max_body_bytes);
@@ -831,36 +833,39 @@ private:
                 // A multipart body gets the same joined values, as extra parts in front of it.
                 badCopy = urlencoded ? !csb::FormCopy(text, query, headers, limit, &form, ri.script)
                                      : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form, ri.script) ||
-                                           !csb::JsonCopy(bodyType.empty() ? ct : bodyType, text, bodyCut, limit, &form);
+                                           !csb::JsonCopy(ct, text, bodyCut, limit, &form) ||
+                                           !csb::JsonCopy(bodyType, typed, false, limit, &typedCopy);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
             }
-            if (badCopy) form.clear();
+            if (badCopy) form.clear(), typedCopy.clear();
             if (allowed(csb::kCheckFormCopy)) badCopy = false;  // AppSec gets the body as sent
             localReject |= badCopy;
             if (!form.empty()) {
                 inspect = form.data();
                 inspectLen = static_cast<DWORD>(form.size());
             }
+            if (!typedCopy.empty()) typed = typedCopy;
         }
+        const size_t sentLen = (std::max)({static_cast<size_t>(inspectLen), static_cast<size_t>(bodyLen), typed.size()});
         // By what AppSec gets: a 16 KB form can grow to 120 KB in the copy, and AppSec's time with it.
-        if ((std::max)(inspectLen, bodyLen) <= csb::kFailClosedBytes) slot.reset();
+        if (sentLen <= csb::kFailClosedBytes) slot.reset();
         // In log_only a locally refused request goes on, so AppSec still sees it, as sent: its rules may match too.
         const bool ask = !localReject || pol.log_only;
         // A multipart copy leaves the query's and cookies' own joins to the URI (MultipartCopy).
         const bool formCopy = urlencoded && !form.empty();
         std::string cookedUri;
         std::string appsecHeaders;
-        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy, bodyType);
+        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy);
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
-        size_t appsecBytes = appsecHeaders.size() + (std::max)(inspectLen, bodyLen);
+        size_t appsecBytes = appsecHeaders.size() + sentLen;
         *sentBytes = (std::max)(*sentBytes, appsecBytes);
         bool timedOut = false;  // AppSec was reachable but too slow: something in this request may have made it so
         DWORD appsecErr = 0;
         bool badRequest = false;  // WinHTTP refused the client's headers
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
         if (ask && now >= Load64(&g_skipUntil)) {
-            // appsec_timeout_ms is one deadline for every AppSec call of this request, both calls included.
+            // appsec_timeout_ms is one deadline for every AppSec call of this request.
             ULONGLONG deadline = GetTickCount64() + g_cfg.appsec_timeout_ms;
             status = CallAndTrack(appsecHeaders, inspect, inspectLen, deadline, false, &badRequest, &timedOut, &appsecErr);
             if (timedOut) *sentBytes = SIZE_MAX;  // a timeout fails closed, also if a later step throws
@@ -871,18 +876,25 @@ private:
             // of either call is a failure; otherwise the request is allowed.
             // IIS also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the cooked
             // path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
+            // A body of a recognised type (bodyType) takes one last call, with the cooked path.
+            // shortcut: a rule on a cut path and a JSON or XML field together misses such a body, add a call per path if one needs it.
             bool reached = status != 0;
-            for (const std::string& alt : paths) {
-                if (csb::MapStatus(status) == csb::Verdict::Block || badRequest || alt.empty() ||
-                    !csb::NeedsCookedCheck(rawPath, alt))
-                    continue;
+            for (size_t i = 0; i < paths.size() + !bodyType.empty(); ++i) {
+                const bool retyped = i == paths.size();
+                const std::string& alt = retyped ? cooked : paths[i];
+                const bool respelled = !alt.empty() && csb::NeedsCookedCheck(rawPath, alt);
+                if (csb::MapStatus(status) == csb::Verdict::Block || badRequest || !(respelled || retyped)) continue;
                 csb::RequestInfo rc = ri;
-                rc.uri = csb::PercentEncodePath(alt) + (rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery));
-                cookedUri = rc.uri;
-                std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, bodyType);
-                appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
+                if (respelled) {
+                    rc.uri = csb::PercentEncodePath(alt) + (rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery));
+                    cookedUri = rc.uri;
+                }
+                std::string cookedHeaders =
+                    csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, retyped ? bodyType : std::string());
+                const DWORD len = retyped ? static_cast<DWORD>(typed.size()) : inspectLen;
+                appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{len});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
-                unsigned cookedStatus = CallAndTrack(cookedHeaders, inspect, inspectLen, deadline, reached,
+                unsigned cookedStatus = CallAndTrack(cookedHeaders, retyped ? typed.data() : inspect, len, deadline, reached,
                                                      &badRequest, &timedOut, &appsecErr);
                 reached |= cookedStatus != 0;
                 if (csb::MapStatus(cookedStatus) == csb::Verdict::Block || status == 200) status = cookedStatus;

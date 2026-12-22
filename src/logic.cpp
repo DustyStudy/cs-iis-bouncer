@@ -2337,20 +2337,24 @@ bool UnsafeStructuredBody(const std::string& contentType, std::string_view body,
     return false;
 }
 
-std::string SniffBodyType(const std::string& contentType, std::string_view body, bool truncated) {
+std::string SniffBodyType(const std::string& contentType, std::string_view* inspected) {
     const std::string sent = Trim(AppsecContentType(Trim(contentType)));
     if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart") || IsFormUrlencoded(contentType)) return "";
     const bool xml = StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml");
+    std::string_view body = *inspected;
+    if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);  // .NET's readers skip it, AppSec's JSON parser fails on it
+    std::string type;
     const size_t i = body.find_first_not_of(" \t\r\n");
     const char c = i == std::string_view::npos ? '\0' : body[i];
     if (c == '{' || c == '[') {
         JsonNames found;
         // Over SecArgumentsLimit (1000) AppSec would block, as JSON, a body that passes as text.
-        if (!UnsafeJson(body, truncated, &found) && found.entries + !found.hidden.empty() <= 1000) return "application/json";
-    } else if (c == '<' && !xml && !UnsafeXml(body, truncated)) {
-        return "application/xml";
+        if (!UnsafeJson(body, false, &found) && found.entries + !found.hidden.empty() <= 1000) type = "application/json";
+    } else if (c == '<' && !xml && !UnsafeXml(body, false)) {
+        type = "application/xml";
     }
-    return "";
+    if (!type.empty()) *inspected = body;
+    return type;
 }
 
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {

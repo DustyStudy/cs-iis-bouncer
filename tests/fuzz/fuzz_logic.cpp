@@ -175,11 +175,11 @@ void Run(uint8_t sel, std::string_view d) {
             if (UnsafeStructuredBody("application/json", b, (sel & 0x80) != 0)) abort();
         break;
     }
-    case kSniffBodyType: {  // Content-Type LF body; bit 0x80: truncated
+    case kSniffBodyType: {  // Content-Type LF body
         auto [ct, body] = Split(d, "\n");
-        const std::string type = SniffBodyType(std::string(ct), body, (sel & 0x80) != 0);
+        const std::string type = SniffBodyType(std::string(ct), &body);
         // AppSec's parser reads what it is sent as that type.
-        if (!type.empty() && UnsafeStructuredBody(type, body, (sel & 0x80) != 0)) abort();
+        if (!type.empty() && UnsafeStructuredBody(type, body, false)) abort();
         break;
     }
     case kLogText: {
