@@ -14,11 +14,12 @@ on:
       - 'proof/aws-windows/testapps/**'
       - 'proof/aws-windows/appsec/**'
       - '.github/workflows/live-test.yml'
-  push:
-    tags: ['v*']
+  # ci.yml calls this for v* tags: the release waits for it.
+  workflow_call:
 
 permissions: {}
 
+# Called from ci.yml, github.* are the caller's: the fixed prefix keeps this group apart from ci.yml's own.
 concurrency:
   group: live-test-${{ github.event.pull_request.number || format('{0}@{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -158,6 +159,32 @@ jobs:
           Test-That ($LASTEXITCODE -eq 0) "install.ps1 -Enforce re-run exits 0 ($LASTEXITCODE)"
           $regs = @(Get-ChildItem -LiteralPath $install, $cfgDir -Filter '*.reg' -File)
           Test-That (-not $regs) "no Event Log key exports left after the re-run ($($regs.FullName -join ', '))"
+
+          # -ValidateConfig: 0 for the installed config, 1 with a bad line, and it changes nothing.
+          & C:\cs-proof\scripts\install.ps1 -ValidateConfig
+          Test-That ($LASTEXITCODE -eq 0) "install.ps1 -ValidateConfig accepts the installed config ($LASTEXITCODE)"
+          $cfgBytes = [IO.File]::ReadAllBytes($cfg)
+          [IO.File]::WriteAllBytes($cfg, $cfgBytes + [Text.Encoding]::ASCII.GetBytes("`r`nlog_onyl: true`r`n"))
+          & C:\cs-proof\scripts\install.ps1 -ValidateConfig
+          Test-That ($LASTEXITCODE -eq 1) "install.ps1 -ValidateConfig refuses an unknown key ($LASTEXITCODE)"
+          [IO.File]::WriteAllBytes($cfg, $cfgBytes)
+
+          # An upgrade keeps the replaced DLLs, -NoHubTask removes the task, and installing from 'previous' goes back.
+          $dll = "$env:windir\System32\inetsrv\crowdsec-iis-bouncer.dll"
+          $old = (Get-FileHash $dll).Hash
+          foreach ($a in 'x64', 'x86') {  # another build: a byte after the image changes the file, not the module
+            New-Item -ItemType Directory -Force "C:\cs-proof\next\$a" | Out-Null
+            [IO.File]::WriteAllBytes("C:\cs-proof\next\$a\crowdsec-iis-bouncer.dll", [IO.File]::ReadAllBytes("C:\cs-proof\out\$a\crowdsec-iis-bouncer.dll") + [byte]0)
+          }
+          & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\next -Enforce -NoHubTask
+          Test-That ($LASTEXITCODE -eq 0 -and (Get-FileHash $dll).Hash -ne $old) "upgrade with -NoHubTask exits 0 ($LASTEXITCODE)"
+          Test-That (-not (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) -and -not (Test-Path $hub)) '-NoHubTask removed the hub task and its script'
+          $prev = Join-Path $install 'previous'
+          $prob = @(foreach ($p in $prev, "$prev\x64\crowdsec-iis-bouncer.dll", "$prev\x86\crowdsec-iis-bouncer.dll") { Get-AclProblem $p })
+          Test-That ((Get-FileHash "$prev\x64\crowdsec-iis-bouncer.dll").Hash -eq $old -and -not $prob) "the replaced DLLs are kept, admin-only $($prob -join '; ')"
+          & C:\cs-proof\scripts\install.ps1 -SourceDir $prev -Enforce
+          Test-That ($LASTEXITCODE -eq 0 -and (Get-FileHash $dll).Hash -eq $old) "install.ps1 -SourceDir previous goes back ($LASTEXITCODE)"
+          Test-That ([bool](Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue)) 'a run without -NoHubTask registers the hub task again'
 
           # Run the hub task once as SYSTEM: its System32-only PATH must not break cscli or the restart check.
           Start-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\'
