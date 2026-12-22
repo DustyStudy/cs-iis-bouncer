@@ -66,10 +66,12 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   `v*` tags come with a SHA256SUMS file and a GitHub build provenance attestation; `v*` tags are
   also published as a GitHub Release, whose zip and SBOM are attested too, after the fuzz run on that commit and
   the live test of those DLLs passed. Pull request runs (forks included) are never attested, so
-  do not install DLLs from an Actions run artifact. Verify each DLL pinned to this repository's
-  CI workflow, the ref it was built from (`refs/tags/<tag>` for a release, `refs/heads/main` for a
-  `main` build) and a GitHub-hosted runner:
+  do not install DLLs from an Actions run artifact. Verify the release zip before you unzip it (it also
+  holds the install script you run as administrator), pinned to this repository's CI workflow, the ref it
+  was built from (`refs/tags/<tag>` for a release, `refs/heads/main` for a `main` build) and a
+  GitHub-hosted runner. The zips of v0.4.0 and older are not attested: verify both DLLs with the same
+  command, as [README.md](README.md#2-get-the-module) shows:
 
   ```
-  gh attestation verify <dll> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
+  gh attestation verify <zip> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
   ```

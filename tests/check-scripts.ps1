@@ -22,6 +22,7 @@
 #  8. both scripts refuse IIS Shared Configuration before any appcmd call; install.ps1 keeps a larger Event Log MaxSize on a re-run.
 #  9. install.ps1's config checks (-ValidateConfig and a kept config), its config template, the plain-http refusal, exit codes,
 #     -NoHubTask, the kept previous DLLs, the other-bouncers warning; the hub script, run against stand-ins.
+# 10. README's release checks run as written, with a stand-in gh.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -932,6 +933,46 @@ exit $LASTEXITCODE
     }
     Remove-Item -LiteralPath $tmp -Recurse
 }
+
+# 10. README's release check, run as written with a stand-in gh that refuses files holding 'evil': the zip (it brings the scripts that run
+#     elevated) before it is unzipped, and for v0.4.0 the two DLLs install.ps1 takes, with no hidden or extra one beside them.
+$readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')) -replace '\r\n', "`n"
+$blocks = @([regex]::Matches($readme, '(?ms)^```powershell\n(.*?)^```') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -match 'gh attestation verify' })
+$zipBlk = @($blocks | Where-Object { $_ -match '(?m)^\$zip = ' }); $dllBlk = @($blocks | Where-Object { $_ -match '(?m)^\$out = ' })
+if ($zipBlk.Count -ne 1 -or $dllBlk.Count -ne 1) { $fail++; 'FAIL README.md: one block that verifies the zip and one that verifies the DLLs of v0.4.0' }
+else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "rd-$([guid]::NewGuid())"
+    function gh { if ("$($args[0]) $($args[1])" -ne 'attestation verify') { throw "gh $args" }; $global:LASTEXITCODE = [int]([IO.File]::ReadAllText($args[2]) -match 'evil') }
+    function New-Out([string]$At) { New-Item -ItemType Directory "$At\x64", "$At\x86" | Out-Null; foreach ($a in 'x64', 'x86') { Set-Content -LiteralPath "$At\$a\crowdsec-iis-bouncer.dll" 'good' } }
+    $got = foreach ($c in 'good', 'evil') {
+        New-Item -ItemType Directory "$tmp\$c" | Out-Null
+        Set-Content -LiteralPath "$tmp\$c\r.zip" $c
+        # A stand-in for unzipping too: only whether it runs counts.
+        & { function Expand-Archive { New-Item -ItemType Directory $dir | Out-Null }
+            $t = $zipBlk[0] -replace '(?m)^\$zip = .*$', "`$zip = '$tmp\$c\r.zip'" -replace '(?m)^\$dir = .*$', "`$dir = '$tmp\$c\new'"
+            try { . ([scriptblock]::Create($t)); $r = "ran $($out.Replace("$tmp\$c", ''))" } catch { $r = 'refused' }
+            "$r $(Test-Path "$tmp\$c\new")" }
+    }
+    $got += foreach ($c in 'good', 'evil', 'hidden', 'moved') {
+        $o = "$tmp\dll-$c"; New-Out $o
+        if ($c -eq 'evil') { Set-Content "$o\x86\crowdsec-iis-bouncer.dll" 'evil' }
+        if ($c -in 'hidden', 'moved') {  # the attested DLLs elsewhere, others where install.ps1 looks
+            New-Out "$o\a"
+            foreach ($a in 'x64', 'x86') { $p = "$o\$a\crowdsec-iis-bouncer.dll"; if ($c -eq 'moved') { Remove-Item $p } else { Set-Content $p 'evil'; (Get-Item $p).Attributes = 'Hidden' } }
+        }
+        & { try { . ([scriptblock]::Create(($dllBlk[0] -replace '(?m)^\$out = .*$', "`$out = '$o'"))); 'ran' } catch { 'refused' } }
+    }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+    Remove-Item function:gh
+    if (($got -join ',') -eq 'ran \new\out True,refused False,ran,refused,refused,refused') { 'ok   README.md verifies the zip before unzipping it, and exactly the DLLs that get installed' }
+    else { $fail++; "FAIL README.md release check (zip good, evil; DLLs good, evil, hidden, moved): $($got -join ',')" }
+}
+# Every documented or tested check pins the workflow, the ref and a GitHub-hosted runner; the release job runs the zip's before it unzips.
+$ciText = [IO.File]::ReadAllText((Join-Path $root '.github\workflows\ci.yml'))
+$verify = @(foreach ($t in $readme, [IO.File]::ReadAllText((Join-Path $root 'SECURITY.md')), $ciText) { [regex]::Matches(($t -replace '\\\r?\n\s*', ''), '(?m)^\s*gh attestation verify.*$') | ForEach-Object { $_.Value } })
+$loose = @($verify | Where-Object { $_ -notmatch '--repo (DustyStudy/cs-iis-bouncer|"\$GH_REPO") --signer-workflow (DustyStudy/cs-iis-bouncer|"\$\{?GH_REPO\}?)/\.github/workflows/ci\.yml"? --source-ref "?refs/tags/(<tag>|\$\{?GITHUB_REF_NAME\}?)"? --deny-self-hosted-runners' })
+if ($verify.Count -ge 4 -and -not $loose -and $ciText.IndexOf('gh attestation verify "$base.zip"') -in 0..$ciText.IndexOf('unzip -q "$base.zip"')) { 'ok   every gh attestation verify pins workflow, ref and runner, and the release job runs the zip''s' }
+else { $fail++; "FAIL gh attestation verify in README.md, SECURITY.md and ci.yml: $($verify.Count) found, without all flags: $($loose -join ' ;; ')" }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

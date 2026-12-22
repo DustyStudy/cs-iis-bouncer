@@ -100,27 +100,36 @@ Restart-Service crowdsec
 
 ### 2. Get the module
 
-Either build it yourself (`build.cmd`, needs Visual Studio Build Tools with C++), or unzip the
-[latest release](https://github.com/DustyStudy/cs-iis-bouncer/releases/latest) zip. Releases after
-v0.4.0 hold the DLLs (`out\`), the install scripts, the license and an SBOM; v0.4.0 and older hold only
-`out\`.
+Either build it yourself (`build.cmd`, needs Visual Studio Build Tools with C++), or download the
+[latest release](https://github.com/DustyStudy/cs-iis-bouncer/releases/latest) zip and verify it before you
+unzip it. Releases after v0.4.0 hold the DLLs (`out\`), the install scripts, the license and an SBOM; v0.4.0
+and older hold only `out\`.
 
 > [!IMPORTANT]
 > Do not take DLLs from an Actions run artifact: pull request runs, forks included, upload artifacts
-> with the same name. Before installing a downloaded build, verify every DLL against the release tag
-> and stop if any check fails.
+> with the same name. Step 3 runs a script from the release zip as administrator: verify the zip against
+> the release tag first, and stop if the check fails.
 
-Set `$out` to the `out` folder you verify (step 3 installs from that same folder) and replace
-`<tag>` with the release tag:
+Replace `<tag>` with the release tag, and let `$dir` name a folder that does not exist yet:
+
+```powershell
+$zip = 'C:\path\to\crowdsec-iis-bouncer-<tag>.zip'
+$dir = 'C:\path\to\new-folder'
+Get-Command gh -ErrorAction Stop | Out-Null
+gh attestation verify $zip --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
+if ($LASTEXITCODE) { throw "attestation check failed: $zip" } else { Expand-Archive -LiteralPath $zip -DestinationPath $dir; $out = "$dir\out" }
+```
+
+The zips of v0.4.0 and older are not attested, only their DLLs. Unzip those first, then verify the two DLLs
+that step 3 installs:
 
 ```powershell
 $out = 'C:\path\to\unzipped\out'
 Get-Command gh -ErrorAction Stop | Out-Null
-$dlls = @(Get-ChildItem $out -Recurse -Filter *.dll -ErrorAction Stop)
-if ($dlls.Count -ne 2) { throw "expected the x64 and x86 DLLs, found $($dlls.Count)" }
-$dlls | ForEach-Object {
-    gh attestation verify $_.FullName --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
-    if ($LASTEXITCODE) { throw "attestation check failed: $($_.FullName)" }
+if (@(Get-ChildItem -LiteralPath $out -Recurse -Force -Filter *.dll -ErrorAction Stop).Count -ne 2) { throw "expected only the x64 and x86 DLLs in $out" }
+foreach ($dll in "$out\x64\crowdsec-iis-bouncer.dll", "$out\x86\crowdsec-iis-bouncer.dll") {
+    gh attestation verify $dll --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
+    if ($LASTEXITCODE) { throw "attestation check failed: $dll" }
 }
 ```
 

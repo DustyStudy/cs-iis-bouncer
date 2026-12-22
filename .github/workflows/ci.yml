@@ -291,6 +291,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      attestations: read # gh attestation verify
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -309,7 +310,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           base="package/crowdsec-iis-bouncer-${GITHUB_REF_NAME}"
-          # Prove the documented user check works before publishing, on the zip's own copy of the attested DLLs.
+          # Prove the documented user checks work before publishing: README's on the zip, then the checksums of the zip's own
+          # copy of the attested DLLs.
+          gh attestation verify "$base.zip" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/ci.yml" \
+            --source-ref "refs/tags/$GITHUB_REF_NAME" --deny-self-hosted-runners
           unzip -q "$base.zip" -d rel
           (cd rel && sha256sum -c --strict out/SHA256SUMS)
           cmp rel/out/SHA256SUMS artifact/SHA256SUMS
