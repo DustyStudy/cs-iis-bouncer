@@ -492,6 +492,8 @@ int main() {
         CHECK(copy("items[0].cmd=1") == "items[0].cmd=1&items.cmd=1" && copy("[0].cmd=1") == "[0].cmd=1&cmd=1" && copy("[0]=1") == "[0]=1");
         CHECK(copy("m[0][1]=1") == "m[0][1]=1&m=1" && copy("i[0][n]=1") == "i[0][n]=1&i%5B0%5D.n=1&i.n=1");
         CHECK(copy("ids.Index=k&ids[k]=1") == "ids.Index=k&ids[k]=1&ids.k=1&ids=1");
+        // An "index" of something else takes no property's name away.
+        CHECK(copy("items[0][cmd]=1&index=1") == "items[0][cmd]=1&index=1&items%5B0%5D.cmd=1&items.cmd=1&items=1");
         {  // a grid of 1000 fields: aliases joined by name, so that AppSec does not refuse it for its arguments
             std::string grid;
             for (int i = 0; i < 495; ++i) grid += "r[" + std::to_string(i) + "].a=1&r[" + std::to_string(i) + "].b=2&";
@@ -502,6 +504,23 @@ int main() {
             CHECK(copy(wide.c_str()) == wide);
             // Nor do they push a form that fits over the limit.
             CHECK(FormCopy("ids[0]=" + std::string(1000, 'x'), "", {}, 1500, &out) && out == "ids[0]=" + std::string(1000, 'x'));
+        }
+        {  // the Params joins count too: two of them on a grid whose aliases alone would just fit
+            std::string grid = "Tok=t&Id=5";
+            for (int i = 0; i < 499; ++i) grid += "&Lines[" + std::to_string(i) + "].Qty=1";
+            CHECK(FormCopy(grid, "Id=5", {{"Cookie", "Tok=t"}}, 1 << 20, &out) && std::count(out.begin(), out.end(), '&') < 1000);
+            CHECK(Has(out, "&Tok=t,t") && Has(out, "&Id=5,5") && Has(out, "&Lines.Qty=1,1,"));
+            // Nor do PHP's names refuse an ordinary form of 600 dotted ones; a shorter one gets them.
+            for (int n : {400, 600}) {
+                std::string dotted = "x=1";
+                for (int i = 0; i < n; ++i) dotted += "&a.b" + std::to_string(i) + "=1";
+                CHECK(FormCopy(dotted, "", {}, 1 << 20, &out, kScriptPhp) && std::count(out.begin(), out.end(), '&') == (n == 400 ? 800 : 600));
+                RequestInfo q;
+                q.uri = "/x.php?" + dotted;
+                q.script = kScriptPhp;
+                const std::string head = BuildAppsecHeaders(q, {}, "KEY");
+                CHECK(std::count(head.begin(), head.end(), '&') == (n == 400 ? 800 : 600));
+            }
         }
         // PHP and classic ASP read names and '%' in their own way: only for paths they run.
         CHECK(ScriptOf("/a/x.PHP") == kScriptPhp && ScriptOf("/x.php/a") == kScriptPhp && ScriptOf("/x.asp") == kScriptAsp);
@@ -519,7 +538,7 @@ int main() {
         RequestInfo sq;
         sq.uri = "/s.php?+cmd=1&#=%x";
         sq.script = kScriptPhp | kScriptAsp;
-        CHECK(Has(BuildAppsecHeaders(sq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s.php?+cmd=1&%23=%25x&cmd=1&%23=x\r\n"));
+        CHECK(Has(BuildAppsecHeaders(sq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s.php?+cmd=1&%23=%25x&%23=x&cmd=1\r\n"));
         sq.script = 0;
         RequestInfo jq;
         jq.uri = "/s?jk[]=1&Q=1&q=2";
@@ -1231,7 +1250,11 @@ int main() {
         CHECK(out.empty());
         std::string ids = "{";  // a map of 5000 e-mail addresses to empty lists
         for (int k = 0; k < 5000; ++k) ids += "\"user" + std::to_string(k) + "@example.com\":[],";
-        CHECK(!UnsafeStructuredBody("application/json", ids + "\"z\":1}", false) && !copy(ids + "\"z\":1}").empty());
+        CHECK(!UnsafeStructuredBody("application/json", ids + "\"z\":1}", false));
+        // Too many for SecArgumentsLimit: all the unusual names, a parent's too, in one member.
+        const std::string joined = copy(ids + "\"$where\":{\"a\":{}},\"z\":1}"), first = joined.substr(0, joined.find(':'));
+        CHECK(Has(first, "user0@example.com") && Has(first, "user4999@example.com") && Has(first, "$where"));
+        CHECK(Has(joined, "\":\"\",\"user0@example.com\":[],") && joined.find(":\"\"") == joined.rfind(":\"\""));
     }
 
     // SniffBodyType: JSON or XML under a type AppSec does not parse; handlers that read the raw stream still parse it.
@@ -1263,7 +1286,7 @@ int main() {
         CHECK(SniffBodyType("text/plain", list(1001, "[1]"), false).empty() && SniffBodyType("text/plain", list(1001, "{}"), false) == "application/json");
         std::string odd = "{";
         for (int k = 0; k < 1001; ++k) odd += "\"$" + std::to_string(k) + "\":{},";
-        CHECK(SniffBodyType("text/plain", odd + "\"a\":1}", false).empty());
+        CHECK(SniffBodyType("text/plain", odd + "\"a\":1}", false) == "application/json");  // JsonCopy puts them in one member
 
         RequestInfo ri;
         ri.uri = "/x";
@@ -1433,6 +1456,18 @@ int main() {
             const std::string one = fld("ids[0]", std::string(1000, 'x')) + end;  // no index alias over the limit
             php.clear();
             CHECK(MultipartCopy(ct, one, false, "", {}, one.size() + 500, &php) && php.empty());
+        }
+        {  // the limit of 1000 arguments, the Params join of Id included
+            std::string grid = fld("Id", "5"), dotted, out;
+            for (int i = 0; i < 499; ++i) grid += fld("L[" + std::to_string(i) + "].Q", "1");
+            for (int i = 0; i < 600; ++i) dotted += fld("a.b" + std::to_string(i), "1");
+            auto count = [](const std::string& b) {
+                size_t n = 0;
+                for (size_t at = b.find("form-data"); at != std::string::npos; at = b.find("form-data", at + 1)) ++n;
+                return n;
+            };
+            CHECK(count(copy(grid + end)) == 999 && count(copy(grid + fld("x", "1") + end, "Id=5")) == 503);
+            CHECK(MultipartCopy(ct, dotted + end, false, "", {}, 1 << 20, &out, kScriptPhp) && out.empty());
         }
         CHECK(copy(fld("a", "1") + end, "", {{"Cookie", "s=1; s=2"}}).empty());  // that join is in the URI
         CHECK(copy(hpp + "--b1\r\nContent-Dispo", "", {}, true).find(fld("id", "1/*,*/union/*,*/select 1")) == 0);

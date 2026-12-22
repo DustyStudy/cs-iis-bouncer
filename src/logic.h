@@ -149,7 +149,9 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 // The copy of a strict JSON body AppSec inspects. Coraza makes no argument of a member whose value is {} or [], so
 // for {"password":{"$ne":{}}} no rule sees "$ne": such a member gets "name":"", in front of it (last wins in .NET's
 // parsers and schema checks), once per path (array indexes aside), when its path has a name that is not plain: letters,
-// digits, '-' and single '_'. *out stays empty when there is nothing to add. False when the copy would be over limit.
+// digits, '-' and single '_'. When those members would take the body over AppSec's limit of 1000 arguments, one member
+// carries all the unusual names, joined with ','. *out stays empty when there is nothing to add. False when the copy
+// would be over limit.
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out);
 
 // The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot

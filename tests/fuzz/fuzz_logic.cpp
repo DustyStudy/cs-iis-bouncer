@@ -168,7 +168,8 @@ void Run(uint8_t sel, std::string_view d) {
         if (!JsonCopy("application/json", d, (sel & 0x80) != 0, 2 * d.size(), &out)) abort();  // never over 2x
         if (out.empty()) break;
         if (out.size() <= d.size() || out.size() > 2 * d.size()) abort();
-        if (UnsafeStructuredBody("application/json", d, (sel & 0x80) != 0)) abort();  // a refused body has no copy
+        for (std::string_view b : {d, std::string_view(out)})  // a refused body has no copy, and AppSec reads the copy
+            if (UnsafeStructuredBody("application/json", b, (sel & 0x80) != 0)) abort();
         break;
     }
     case kSniffBodyType: {  // Content-Type LF body; bit 0x80: truncated

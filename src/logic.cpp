@@ -18,7 +18,8 @@ namespace csb {
 namespace {
 
 // Defined with the other argument helpers below.
-std::string AliasArgs(std::string_view raw, std::string_view args, unsigned script, bool escapeHash, std::string* optional);
+std::string AliasArgs(std::string_view raw, std::string_view args, unsigned script, bool escapeHash, std::string_view params,
+                      std::string* optional);
 std::string GoLower(std::string_view s);
 std::string OrdinalUpper(std::string_view s);
 bool UnicodeWs(std::string_view s);
@@ -578,10 +579,10 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     const size_t q = uri.find('?');
     auto queryOf = [](const std::string& u) { return std::string_view(u).substr(std::min(u.find('?'), u.size() - 1) + 1); };
     const std::string_view query = queryOf(uri);
-    std::string optional, extra = AliasArgs(queryOf(raw), query, r.script, true, &optional);
-    extra += optional;
     // With a form copy, the full Params join (form values included) is there.
-    if (!formCopy) extra += ParamsArgs(query, {}, original);
+    const std::string params = formCopy ? std::string() : ParamsArgs(query, {}, original);
+    std::string optional, extra = AliasArgs(queryOf(raw), query, r.script, true, params, &optional);
+    extra += optional + params;
     if (q == std::string::npos && !extra.empty()) extra[0] = '?';  // cookies alone
     uri += extra;
     add("X-Crowdsec-Appsec-Uri", uri);
@@ -1063,7 +1064,7 @@ std::string CanonicalNames(std::string_view args) {
 // ("[]" dropped, "[f]" with f not starting with a digit as ".f", "[0]" kept); a leading "." is the top level
 // (so "[jk]" binds jk). "&name=v" with that name for each pair it changes, so rules keyed on the name see it.
 // *indexed gets the same with the indexes left out: MVC binds "ids[0]" as an element of ids and "items[0].cmd" as an
-// element's cmd, and with a pair "ids.index=k" also "ids[k]".
+// element's cmd, and with a pair "ids.index=k" also "ids[k]" (any "index" adds the name without its "[f]"s).
 std::string JQueryArgs(std::string_view args, std::string* indexed) {
     std::string out;
     auto each = [args](auto f) {
@@ -1078,7 +1079,7 @@ std::string JQueryArgs(std::string_view args, std::string* indexed) {
         anyIndex = anyIndex || l == "index" || EndsWith(l, ".index") || EndsWith(l, "[index]");
     });
     each([&](const std::string& key, std::string_view value) {
-        std::string mvc, flat;
+        std::string mvc, flat, bare;
         size_t pos = 0, open = key.find('[');
         if (open == std::string::npos) return;
         for (; open != std::string::npos; open = key.find('[', pos)) {
@@ -1088,13 +1089,14 @@ std::string JQueryArgs(std::string_view args, std::string* indexed) {
             const std::string field = key.substr(open + 1, close - open - 1);
             const bool index = !field.empty() && field[0] >= '0' && field[0] <= '9';
             mvc += text + (index ? "[" + field + "]" : field.empty() ? "" : "." + field);
-            flat += text + (index || anyIndex || field.empty() ? "" : "." + field);
+            flat += text + (index || field.empty() ? "" : "." + field);
+            bare += text;
             pos = close + 1;
         }
-        for (std::string* name : {&mvc, &flat}) {
+        for (std::string* name : {&mvc, &flat, &bare}) {
             *name += key.substr(pos);
             if (!name->empty() && (*name)[0] == '.') name->erase(0, 1);
-            if (name->empty() || *name == key || (name == &flat && flat == mvc)) continue;
+            if (name->empty() || *name == key || (name != &mvc && *name == mvc) || (name == &bare && (!anyIndex || bare == flat))) continue;
             std::string& to = name == &mvc ? out : *indexed;
             to += '&';
             PctEncode(&to, *name);
@@ -1219,13 +1221,16 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
     return out + NewPairs(JoinRepeated({query, form, loose}, own, &again), out);
 }
 
-// The aliases of JQueryArgs' indexed for args with have pairs: each apart, or, when AppSec's limit of 1000 arguments
+size_t Pairs(std::string_view extra) { return static_cast<size_t>(std::count(extra.begin(), extra.end(), '&')); }
+
+// The aliases ("&name=v...") for a request with have other arguments: each apart, or, when AppSec's limit of 1000
 // would refuse the request for them, one per name with its values joined, or none.
-std::string FitIndexed(const std::string& indexed, size_t have) {
-    auto fits = [have](const std::string& s) { return have + std::count(s.begin(), s.end(), '&') <= 1000; };
-    if (indexed.empty() || fits(indexed)) return indexed;
+// shortcut: padding to about 1000 arguments hides them from AppSec, refuse such requests if a rule must have them.
+std::string FitAliases(const std::string& aliases, size_t have) {
+    auto fits = [have](const std::string& s) { return have + Pairs(s) <= 1000; };
+    if (aliases.empty() || fits(aliases)) return aliases;
     std::string joined;
-    EachRepeated({std::string_view(indexed).substr(1)}, 1, [](const Arg& a) { return GoLower(DecodeName(a.name)); },
+    EachRepeated({std::string_view(aliases).substr(1)}, 1, [](const Arg& a) { return GoLower(DecodeName(a.name)); },
                  [&joined](size_t count, const auto& nth) {
                      joined.append("&").append(nth(0).first.name).append("=");
                      for (size_t i = 0; i < count; ++i) joined.append(i ? "," : "").append(nth(i).first.value);
@@ -1235,21 +1240,23 @@ std::string FitIndexed(const std::string& indexed, size_t have) {
 
 // What applications read in args (raw before EscapeStrayPercent) besides its pairs one by one: repeated names joined,
 // the names MVC and, for its scripts (see ScriptOf), PHP bind, and for classic ASP the pairs without the stray '%' it
-// drops ("%S%E%LECT"). *optional gets what is no reason to refuse a copy over its limit.
-std::string AliasArgs(std::string_view raw, std::string_view args, unsigned script, bool escapeHash, std::string* optional) {
+// drops ("%S%E%LECT"). *optional gets what is no reason to refuse a copy over its limit; what it already holds and
+// params (ParamsArgs) go to AppSec too and count towards its argument limit.
+std::string AliasArgs(std::string_view raw, std::string_view args, unsigned script, bool escapeHash, std::string_view params,
+                      std::string* optional) {
     std::string indexed;
     std::string out = JoinRepeated({args}, 1, optional);
     out += JQueryArgs(args, &indexed);
-    if (script & kScriptPhp) {
-        const std::string php = PhpArgs(args);
-        out += php;
-        out += JQueryArgs(php, &indexed);
-    }
     if (script & kScriptAsp) {
         const std::string asp = EscapePercent(raw, escapeHash, "");
         if (asp != args) out += NewPairs(asp + RepeatedArgs(asp), std::string(args) + out);
     }
-    *optional += FitIndexed(indexed, std::count(args.begin(), args.end(), '&') + 1 + std::count(out.begin(), out.end(), '&'));
+    const size_t have = Pairs(args) + 1 + Pairs(params) + Pairs(*optional);
+    if (script & kScriptPhp) {
+        const std::string php = PhpArgs(args);
+        out += FitAliases(php + JQueryArgs(php, &indexed), have + Pairs(out));
+    }
+    *optional += FitAliases(indexed, have + Pairs(out));
     return out;
 }
 }  // namespace
@@ -1268,9 +1275,10 @@ bool FormCopy(std::string_view body, std::string_view query, const Headers& head
     // one or more pairs without '=', and their join would double it; so can the aliases of a grid's indexed names.
     // shortcut: padding to max_body_bytes hides those two from AppSec, refuse such bodies if a rule must have them.
     std::string optional;
-    std::string extra = AliasArgs(body, form, script, false, &optional);
-    if (extra.size() > limit - form.size()) return false;
-    extra += JoinParams(EscapeStrayPercent(query), form, headers, false, &optional);
+    const std::string params = JoinParams(EscapeStrayPercent(query), form, headers, false, &optional);
+    if (params.size() > limit - form.size()) return false;
+    std::string extra = AliasArgs(body, form, script, false, params, &optional);
+    extra += params;
     if (extra.size() > limit - form.size()) return false;
     for (const std::string& opt : {optional, std::string()}) {
         if (opt.size() > limit - form.size() - extra.size()) continue;
@@ -1756,24 +1764,25 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
         }
         return true;
     };
-    // One join at a time, each checked against the limit: all three at once cost 15x the body.
-    for (int step = 0; step < 4; ++step) {
+    // One join at a time, each checked against the limit: all at once cost 15x the body. Those FitAliases cuts go last.
+    for (int step = 0; step < 5; ++step) {
         auto join = [&](const std::string& f) {
             if (step == 0) return RepeatedArgs(f);
             if (step == 2) return JoinParams(queryArgs, f, headers, true);
             std::string indexed;
             std::string names = JQueryArgs(f, &indexed);
+            if (step == 1) return names;
+            names.clear();
             if (script & kScriptPhp) {
                 const std::string php = PhpArgs(f);
-                names += php;
-                names += JQueryArgs(php, &indexed);
+                names = php + JQueryArgs(php, &indexed);
             }
-            return step == 1 ? names : FitIndexed(indexed, sentFields);
+            return FitAliases(step == 3 ? names : indexed, sentFields);
         };
         const std::string all = join(form);
         const size_t before = parts.size();
         if (!append(all, {})) {
-            if (step < 3) return false;
+            if (step < 4) return false;
             parts.resize(before);  // as in FormCopy
             break;
         }
@@ -1787,7 +1796,7 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
             b = e + 1;
         }
         if (!append(some, sent)) {
-            if (step < 3) return false;
+            if (step < 4) return false;
             parts.resize(before);
         }
     }
@@ -1866,10 +1875,13 @@ size_t SkipJsonScalar(std::string_view s, size_t i) {
 // Coraza (gjson) reads only strict JSON: on anything else it reports an error and fills no or few ARGS, and the
 // request goes on. It also flattens the body into "json.a.0.b" = value entries and stops at 8x the body's length
 // (at least 4096 bytes); that size is counted here from the raw lengths, which only overstates it.
-// hidden: gets the keys (start and end, quotes included) JsonCopy repeats, each path once. entries: gets the number
-// of values and arrays, at least what counts towards SecArgumentsLimit.
-bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t, size_t>>* hidden = nullptr,
-                size_t* entries = nullptr) {
+// found: gets what JsonCopy needs.
+struct JsonNames {
+    std::vector<std::pair<size_t, size_t>> hidden;  // the keys (start and end, quotes included) to repeat, each path once
+    std::vector<std::string_view> odd;              // every name that is not plain, without its quotes
+    size_t entries = 0;                             // values and arrays: at least what counts towards SecArgumentsLimit
+};
+bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) {
     const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
     struct Level {
         bool object;
@@ -1915,7 +1927,7 @@ bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t
                 stack.pop_back();
                 if (odd && stack.back().object) {  // JsonCopy adds one; each counts, which bounds the lookups too
                     total += path;
-                    if (hidden && total <= budget && seen.insert(names).second) hidden->push_back({key, keyEnd});
+                    if (found && total <= budget && seen.insert(names).second) found->hidden.push_back({key, keyEnd});
                 }
             }
         } else {
@@ -1923,7 +1935,7 @@ bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t
             if (e == kBad) return true;
             if (e == kCut) return !truncated;
             size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
-            if (entries) ++*entries;
+            if (found) ++found->entries;
             total += (stack.empty() ? 11 : path) + len;  // a scalar root is "json.0" plus a length entry "json"=1
             i = e;
         }
@@ -1942,7 +1954,7 @@ bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t
             if (s[i] != (top.object ? '}' : ']')) return true;
             ++i;
             if (!top.object) total += top.path + digitCount(top.count);  // the array's length entry
-            if (!top.object && entries) ++*entries;
+            if (!top.object && found) ++found->entries;
             stack.pop_back();
         }
         // The next member: an array's index or an object's "key":.
@@ -1963,7 +1975,10 @@ bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t
         key = i;
         keyEnd = i = e;
         const std::string_view name = s.substr(key + 1, e - key - 2);
-        odd = odd || !plain(name);
+        if (!plain(name)) {
+            odd = true;
+            if (found) found->odd.push_back(name);
+        }
         names.append(1, '\0').append(name);
         ws();
         if (i == n) return !truncated;
@@ -2251,10 +2266,23 @@ size_t Utf8CutLength(std::string_view s) {
 }
 
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out) {
-    std::vector<std::pair<size_t, size_t>> hidden;
-    if (!StartsWithI(Trim(AppsecContentType(Trim(contentType))), "application/json") || UnsafeJson(body, truncated, &hidden) ||
-        hidden.empty())
+    JsonNames found;
+    if (!StartsWithI(Trim(AppsecContentType(Trim(contentType))), "application/json") || UnsafeJson(body, truncated, &found) ||
+        found.hidden.empty())
         return true;
+    const auto& hidden = found.hidden;
+    if (found.entries + hidden.size() > 1000) {
+        // Apart they would take the body over SecArgumentsLimit: every unusual name once, in one member.
+        std::sort(found.odd.begin(), found.odd.end());
+        found.odd.erase(std::unique(found.odd.begin(), found.odd.end()), found.odd.end());
+        std::string member = "\"";
+        for (std::string_view name : found.odd) member.append(name).append(",");
+        member.back() = '"';
+        member += ":\"\",";
+        if (member.size() > limit - (std::min)(limit, body.size())) return false;
+        out->assign(body.substr(0, hidden[0].first)).append(member).append(body.substr(hidden[0].first));
+        return true;
+    }
     size_t size = body.size(), at = 0;
     for (const auto& k : hidden) size += k.second - k.first + 4;
     if (size > limit) return false;
@@ -2285,10 +2313,9 @@ std::string SniffBodyType(const std::string& contentType, std::string_view body,
     const size_t i = body.find_first_not_of(" \t\r\n");
     const char c = i == std::string_view::npos ? '\0' : body[i];
     if (c == '{' || c == '[') {
-        std::vector<std::pair<size_t, size_t>> hidden;
-        size_t entries = 0;
+        JsonNames found;
         // Over SecArgumentsLimit (1000) AppSec would block, as JSON, a body that passes as text.
-        if (!UnsafeJson(body, truncated, &hidden, &entries) && entries + hidden.size() <= 1000) return "application/json";
+        if (!UnsafeJson(body, truncated, &found) && found.entries + !found.hidden.empty() <= 1000) return "application/json";
     } else if (c == '<' && !xml && !UnsafeXml(body, truncated)) {
         return "application/xml";
     }
