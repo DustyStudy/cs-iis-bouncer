@@ -1,0 +1,84 @@
+name: load-test
+
+# Load, hung-AppSec and soak tests (proof/aws-windows/load-test.ps1) on a Windows Server runner with IIS, CrowdSec
+# AppSec and the bouncer in enforce mode. Not part of the release gate: the runner's speed varies.
+on:
+  workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: Length of the soak run in minutes (3-240)
+        default: '60'
+        type: string
+  schedule:
+    - cron: '23 4 * * 6'
+  pull_request:
+    paths:
+      - 'proof/aws-windows/load-test.ps1'
+      - '.github/workflows/load-test.yml'
+
+permissions: {}
+
+concurrency:
+  group: load-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  load:
+    name: Load, hang and soak
+    runs-on: windows-2025
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    env:
+      FILES: ${{ github.workspace }}\proof-files
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Release DLLs and run unit tests
+        shell: pwsh
+        run: ./build.cmd
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the test apps and stage the proof files
+        shell: pwsh
+        run: |
+          ./proof/aws-windows/build-apps.ps1
+          New-Item -ItemType Directory -Force "$env:FILES\bouncer\x64", "$env:FILES\bouncer\x86", "$env:FILES\scripts" | Out-Null
+          Copy-Item proof/aws-windows/testapps.zip, proof/aws-windows/run-tests.ps1 $env:FILES
+          Copy-Item scripts/install.ps1 "$env:FILES\scripts"
+          foreach ($a in 'x64', 'x86') { Copy-Item "out/$a/crowdsec-iis-bouncer.dll" "$env:FILES\bouncer\$a" }
+      - name: Setup (IIS, CrowdSec + AppSec, bouncer -Enforce)
+        timeout-minutes: 40
+        shell: powershell
+        run: |
+          & ./proof/aws-windows/setup.ps1 -FileDir $env:FILES
+          if ($LASTEXITCODE) { throw "setup.ps1 exited $LASTEXITCODE" }
+      - name: load-test.ps1
+        shell: powershell
+        env:
+          SOAK: ${{ inputs.soak_minutes || (github.event_name == 'schedule' && '60') || '5' }}
+        run: |
+          & ./proof/aws-windows/load-test.ps1 -SoakMinutes ([int]$env:SOAK) *>&1 | Tee-Object -FilePath load-results.txt
+          $code = $LASTEXITCODE
+          @('```', (Get-Content load-results.txt), '```') | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          exit $code
+      - name: Collect logs
+        if: always()
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force load-logs | Out-Null
+          & wevtutil.exe epl 'CrowdSec IIS Bouncer' load-logs\CrowdSec-IIS-Bouncer.evtx 2>&1 | Out-Host
+          Copy-Item load-results.txt, C:\cs-proof\setup.log, "$env:ProgramData\CrowdSec\log\*.log" load-logs -ErrorAction SilentlyContinue
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: load-test
+          path: load-logs/
+          if-no-files-found: warn
+          retention-days: 14
