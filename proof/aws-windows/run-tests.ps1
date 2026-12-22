@@ -480,8 +480,9 @@ try {
     # ---- 23: CrowdSec down mid-test: passthrough, then ban, then recovery ----
     if (Test-Block @('23a', '23b', '23c')) {
         Stop-CrowdSec
+        $mark = Get-Watermark  # the new worker logs 1008 at start, before Test-Req looks
         Test-Req '23a' 'CrowdSec stopped, GET passthrough' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
-        Set-LastRow ($script:last.events | Where-Object { $_.Id -eq 1008 }) '1008 protection lost'
+        Set-LastRow (Get-EventsSince $mark | Where-Object { $_.Id -eq 1008 }) '1008 protection lost'
         Set-BouncerConfig @{ appsec_failure_action = 'ban' }
         Test-Req '23b' 'CrowdSec stopped, ban' '/x.aspx' -Want '403|503' -EventId 1002
         Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
