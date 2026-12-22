@@ -330,7 +330,7 @@ $uText = Get-Content -Raw (Join-Path $root 'scripts\uninstall.ps1')
 $keep = $uText.IndexOf('Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"')
 $blk = if ($keep -ge 0) { $uText.Substring($keep, [Math]::Min(3000, $uText.Length - $keep)) } else { '' }
 if ($blk -match 'if \(\$cfgDirOk -and -not \$registered\)' -and $blk -match "foreach \(\`$sid in 'S-1-5-18', 'S-1-5-32-544'\)" -and $blk -match 'SetAccessRuleProtection\(\$true, \$false\)' -and $blk -match 'Set-Acl -LiteralPath \$ConfigPath' -and $blk -notmatch 'S-1-5-32-568' -and
-    $blk -match '\$owner -notin ''S-1-5-32-544'', ''S-1-5-18''' -and $blk -match '& \$Fsutil hardlink list \$ConfigPath' -and
+    $blk -match '\$owner -notin \$trusted' -and $blk -match '& \$Fsutil hardlink list \$ConfigPath' -and
     $blk.IndexOf('& $Fsutil hardlink list') -lt $blk.IndexOf('Set-Acl -LiteralPath')) { 'ok   uninstall.ps1 drops IIS_IUSRS from a kept config once the module is gone' }
 else { $fail++; 'FAIL uninstall.ps1 must make a kept config admin-only once the module is unregistered' }
 
@@ -581,6 +581,12 @@ else {
     cmd /c "rmdir `"$j`"" | Out-Null
     Remove-Item -LiteralPath $tmp, $mine
 }
+# One anchor holds the folder in place from that check until the last delete and Set-Acl in it.
+$uFn = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Open-FolderAnchor' }, $true)
+$uOpen = $uText.IndexOf('$anchor = Open-FolderAnchor $ConfigDir'); $uClose = $uText.IndexOf('$anchor.Dispose()')
+if ($uFn -and $uFn.Extent.Text -ceq $fns['Open-FolderAnchor'].Extent.Text -and $uOpen -gt 0 -and $uOpen -lt $uText.IndexOf('$regs = @(') -and
+    $uClose -eq $uText.LastIndexOf('$anchor.Dispose()') -and $uClose -gt $uText.IndexOf('[IO.File]::Delete($ConfigPath)') -and $uClose -gt $uText.IndexOf('Set-Acl -LiteralPath $ConfigPath')) { 'ok   uninstall.ps1 anchors the bouncers folder from its check to the last step in it' }
+else { $fail++; 'FAIL uninstall.ps1 must hold install.ps1''s Open-FolderAnchor on $ConfigDir while it lists, deletes and re-ACLs there' }
 if ($uText -match '\$regs = @\(if \(\$cfgDirOk\) \{ Get-ChildItem' -and $uText -match '(?m)^    if \(\$cfgDirOk\) \{[^\r\n]*\r?\n(?:[^\r\n]*\r?\n){0,2}[^\r\n]*Get-Item -LiteralPath \$ConfigPath') {
     'ok   uninstall.ps1 deletes in the config folder only after Test-TrustedFolder'
 } else { $fail++; 'FAIL uninstall.ps1 must guard the .reg and config deletes with $cfgDirOk' }
@@ -602,6 +608,45 @@ else {
     }
     if (($got -join ';') -eq 'registered=ran,True,kept;dir=ran,True,notfile;file=ran,False,none') { 'ok   uninstall.ps1 -RemoveConfig keeps a registered module''s config and deletes only a regular file' }
     else { $fail++; "FAIL uninstall.ps1 -RemoveConfig (case=ran/threw,config still there): $($got -join ';')" }
+    # The bouncer is reported as removed only when cscli deleted it: the key may be another bouncer's or another server's, and still work.
+    $CmdExe = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'; $Cscli = Join-Path $tmp 'cscli.cmd'; $registered = $false; $cfgDirOk = $true
+    Set-Content -LiteralPath $Cscli -Encoding Ascii '@if "%2"=="delete" exit /b %STUB%', '@echo [{"name":"fw"}]'
+    $local = "appsec_url: http://127.0.0.1:7422/`r`napi_key: s3cr3t"
+    $got = foreach ($c in @('deleted', 0, $local), @('no such name', 1, $local), @('rerun, config gone', 1, $null), @('remote', 0, "appsec_url: 'https://waf.example:7422/'`r`napi_key: s3cr3t"),
+        @('last url counts', 0, "appsec_url: http://10.0.0.5/`r`nAppsec_Url : http://localhost:7422/")) {
+        $env:STUB = $c[1]; $left = @(); $ConfigPath = Join-Path $tmp 'k.yaml'
+        if ($c[2]) { Set-Content -LiteralPath $ConfigPath $c[2] }
+        $o = @(. ([scriptblock]::Create($rc.Extent.Text)) 3>&1 6>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.WarningRecord]) { 'WARN ' }; "$_" }) -join ''
+        "$($c[0])=$(if ($o -match 'Removed CrowdSec bouncer') { 'removed' }),$(if ($o -match 'WARN .*still works') { 'warned' }),$($left.Count)$(if ($o -match 's3cr3t') { ' KEY SHOWN' })"
+    }
+    Remove-Item Env:\STUB
+    if (($got -join ';') -eq 'deleted=removed,,0;no such name=,warned,0;rerun, config gone=,,0;remote=removed,warned,0;last url counts=removed,,0') { 'ok   uninstall.ps1 -RemoveConfig says when the config''s key may still work' }
+    else { $fail++; "FAIL uninstall.ps1 -RemoveConfig (case=removed,warned,left): $($got -join ';')" }
+    # Without -RemoveConfig: a config others could change or replace is reported, not given the clean ACL install.ps1 would trust.
+    $keepBlk = $rc.ElseClause.Extent.Text
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $Fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'; $trustedWas = $trusted
+    $got = foreach ($c in @('clean', $null, $null), @('file', 'S-1-5-32-545', $null), @('folder', $null, 'S-1-5-11'), @('own', $null, $null)) {
+        $ConfigDir = Join-Path $tmp $c[0]; $ConfigPath = Join-Path $ConfigDir 'c.yaml'; $left = @(); $script:reAcl = 0
+        New-Item -ItemType Directory $ConfigDir | Out-Null; Set-Content -LiteralPath $ConfigPath 'api_key: x'
+        foreach ($p in $ConfigDir, $ConfigPath) {
+            $isDir = $p -eq $ConfigDir; $inh = if ($isDir) { 'ContainerInherit, ObjectInherit' } else { 'None' }
+            $a = Get-Acl -LiteralPath $p; $a.SetAccessRuleProtection($true, $false)
+            foreach ($e in @($me, 'FullControl'), @('S-1-5-32-568', 'ReadAndExecute')) { $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$e[0], $e[1], $inh, 'None', 'Allow'))) }
+            if ($isDir) {  # as ProgramData's default: users may add files, their creator owns them
+                $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'WriteData, AppendData, WriteAttributes', 'ContainerInherit', 'None', 'Allow')))
+                $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-3-0', 'FullControl', 'ContainerInherit, ObjectInherit', 'InheritOnly', 'Allow')))
+                if ($c[2]) { $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$c[2], 'DeleteSubdirectoriesAndFiles', 'Allow'))) }
+            } elseif ($c[1]) { $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$c[1], 'AppendData', 'Allow'))) }
+            Set-Acl -LiteralPath $p -AclObject $a
+        }
+        $trusted = if ($c[0] -eq 'own') { @('S-1-0-0') } else { @('S-1-5-32-544', $me) }
+        & { function Set-Acl { $script:reAcl++ }; . ([scriptblock]::Create("if (`$true) $keepBlk")) 6>$null; $script:keptLeft = $left -join ' ' }
+        "$($c[0])=$script:reAcl,$(if ($script:keptLeft -match 'S-1-5-32-545|S-1-5-11') { 'writers' } elseif ($script:keptLeft -match 'owner') { 'owner' })"
+    }
+    $trusted = $trustedWas
+    if (($got -join ';') -eq 'clean=1,;file=0,writers;folder=0,writers;own=0,owner') { 'ok   uninstall.ps1 reports a kept config others could change instead of re-ACLing it' }
+    else { $fail++; "FAIL uninstall.ps1 kept config (case=ACL set,reported): $($got -join ';')" }
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
 # While the module is registered uninstall.ps1 keeps the task and Event Log keys (else its events go to the readable
