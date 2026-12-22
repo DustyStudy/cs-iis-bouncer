@@ -20,7 +20,8 @@ enum Target {
     kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
-    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kHandlerPath, kTargets
+    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kHandlerPath,
+    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -110,6 +111,44 @@ void Run(uint8_t sel, std::string_view d) {
         // The module's limit for a max_body_bytes of the form's size: an ordinary form fits, a crafted one may not.
         size_t limit = FormCopyLimit(static_cast<unsigned>(form.size()));
         if (FormCopy(form, query, ParseHeaders(headers), limit, &out) && out.size() > limit) abort();
+        break;
+    }
+    case kMultipartCopy: {  // query NUL headers NUL Content-Type NUL body; bit 0x80: truncated
+        auto [query, rest] = Split(d, std::string_view("\0", 1));
+        auto [headers, rest2] = Split(rest, std::string_view("\0", 1));
+        auto [ct, body] = Split(rest2, std::string_view("\0", 1));
+        std::string out;
+        size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
+        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out);
+        // A copy is within the limit and is extra parts, then the untouched body.
+        if (!ok && !out.empty()) abort();
+        if (!out.empty() && (out.size() > limit || std::string_view(out).substr(out.size() - body.size()) != body)) abort();
+        break;
+    }
+    case kClientIp: {  // peer LF trusted_proxies LF headers
+        auto [peer, rest] = Split(d, "\n");
+        auto [proxies, headers] = Split(rest, "\n");
+        Config c = ParseConfig("trusted_proxies: " + std::string(proxies) + "\n", nullptr);
+        std::string ip = ClientIp(std::string(peer), c, ParseHeaders(headers));
+        unsigned char a[16];
+        if (ip != peer && !ParseIp(ip, a)) abort();  // only the peer or an address
+        break;
+    }
+    case kPolicyFor: {  // site LF path LF config
+        auto [site, rest] = Split(d, "\n");
+        auto [path, config] = Split(rest, "\n");
+        Config c = ParseConfig(std::string(config), nullptr);
+        Policy loose = PolicyFor(c, std::string(site), std::string(path), false);
+        Policy strict = PolicyFor(c, std::string(site), std::string(path), true);
+        if ((strict.off && !loose.off) || (strict.log_only && !loose.log_only) || (strict.allow & ~loose.allow)) abort();
+        break;
+    }
+    case kLogText: {
+        std::string v = LogValue(LogUri(s, static_cast<LogQuery>(s.size() % 3)));
+        for (size_t i = 1; i + 1 < v.size(); ++i) {  // no unescaped quote inside, no control byte
+            if (v[i] == '\\') ++i;
+            else if (v[i] == '"' || static_cast<unsigned char>(v[i]) < 0x20) abort();
+        }
         break;
     }
     }

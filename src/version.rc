@@ -1,0 +1,30 @@
+// The DLL's version resource (Explorer, inventory and vulnerability scanners read it); values only in version.h.
+#include <winver.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION CSB_VERSION_MAJOR, CSB_VERSION_MINOR, CSB_VERSION_PATCH, 0
+PRODUCTVERSION CSB_VERSION_MAJOR, CSB_VERSION_MINOR, CSB_VERSION_PATCH, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "DustyStudy"
+            VALUE "FileDescription", "CrowdSec AppSec bouncer module for IIS"
+            VALUE "FileVersion", CSB_VERSION
+            VALUE "InternalName", "crowdsec-iis-bouncer"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Dustin Arrington. MIT License."
+            VALUE "OriginalFilename", "crowdsec-iis-bouncer.dll"
+            VALUE "ProductName", "cs-iis-bouncer"
+            VALUE "ProductVersion", CSB_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
