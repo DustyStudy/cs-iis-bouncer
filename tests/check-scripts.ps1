@@ -760,14 +760,25 @@ else {
     if (-not $cmdlets) { 'ok   install.ps1 config checks run no cmdlet on config text' } else { $fail++; "FAIL install.ps1 config checks run cmdlets: $($cmdlets -join ' ;; ')" }
     # The template for a new config: valid, its commented examples too, and fail closed.
     $tpl = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match '(?m)^api_key: \$key' }, $true))
-    $AppsecUrl = 'http://127.0.0.1:7422/'; $key = 'k1'; $logOnly = 'true'
+    $sets = @($top | Where-Object { $_.Extent.Text -match '^\$(logOnly|bodyLimit) = if ' } | ForEach-Object { $_.Extent.Text }) -join "`n"
+    foreach ($c in @($false, 'true', 'log'), @($true, 'false', 'block')) {
+    $AppsecUrl = 'http://127.0.0.1:7422/'; $key = 'k1'; $Enforce = $c[0]; $logOnly = $bodyLimit = $null; . ([scriptblock]::Create($sets))
     $text = if ($tpl.Count -eq 1) { & ([scriptblock]::Create($tpl[0].Extent.Text)) }
     $examples = $text -replace '(?m)^# (trusted_proxies|client_ip_header|override):', '$1:'
     $got = @(foreach ($k in 'appsec_url', 'api_key', 'appsec_timeout_ms', 'appsec_failure_action', 'log_only', 'max_body_bytes', 'body_limit_action', 'log_query', 'override') { @(Get-ConfigValue $text $k) -join ',' }) -join '|'
     $p = @(Get-ConfigProblem $text) + @(Get-ConfigProblem $examples)
-    if ($got -ceq 'http://127.0.0.1:7422/|k1|200|ban|true|65536|log|names|' -and -not $p -and @(Get-ConfigValue $examples 'override').Count -eq 1 -and @(Get-ConfigValue $examples 'trusted_proxies').Count -eq 1) { 'ok   install.ps1 config template and its commented examples are valid' }
-    else { $fail++; "FAIL install.ps1 config template: $got; $($p -join ' ;; ')" }
+    $ov = @(Get-ConfigValue $examples 'override') -join '|'
+    if ($got -ceq "http://127.0.0.1:7422/|k1|200|ban|$($c[1])|65536|$($c[2])|names|" -and -not $p -and $ov -match 'path=/[^|]*max_body_bytes=\d{6,}' -and $ov -match 'path=/[^|]*body_limit_action=log' -and
+        $text -match '(?m)^#.*block when you set log_only: false' -and @(Get-ConfigValue $examples 'trusted_proxies').Count -eq 1) { "ok   install.ps1 config template (-Enforce:$Enforce) and its commented examples are valid" }
+    else { $fail++; "FAIL install.ps1 config template (-Enforce:$Enforce): $got; $($p -join ' ;; ')" }
+    }
 }
+# -Enforce on a kept config: not changed, but one that lets a longer body through uninspected is reported.
+$limIf = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -match '^\$Enforce -and .*body_limit_action' }, $true)
+$got = if ($limIf) { foreach ($c in @($true, 'a: b'), @($true, 'body_limit_action: log'), @($true, 'Body_Limit_Action: "pass" # x'), @($true, 'body_limit_action: Block # x'), @($true, '# body_limit_action: block'), @($false, 'body_limit_action: log')) {
+    $Enforce = $c[0]; $prevText = "api_key: k`r`n$($c[1])`r`n"; [int]((. ([scriptblock]::Create($limIf.Extent.Text)) 3>&1 | Out-String -Width 4096) -match 'body_limit_action is not block') } }
+if (($got -join '') -eq '111010' -and $limIf.Extent.EndOffset -lt $txStart) { 'ok   install.ps1 -Enforce warns about a kept config whose body_limit_action is not block' }
+else { $fail++; "FAIL install.ps1 -Enforce with a kept body_limit_action (missing, log, pass, block, commented, no -Enforce): $($got -join '')" }
 # -ValidateConfig: ends before anything is changed (or IIS and CrowdSec are looked for), 0 or 1. A kept config gets the same check.
 $valIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$ValidateConfig' }
 $firstChange = @($cmds | Where-Object { $_.GetCommandName() -in 'New-Item', 'Set-LockedAcl', 'Remove-Item', 'Set-Acl' -and -not ($_.Extent.StartOffset -gt $lockFn.Extent.StartOffset -and $_.Extent.EndOffset -lt $lockFn.Extent.EndOffset) } | ForEach-Object { $_.Extent.StartOffset } | Sort-Object)[0]

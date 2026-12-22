@@ -21,7 +21,8 @@
 .PARAMETER AllowInsecureAppsecUrl
   Accept a plain http:// -AppsecUrl on another host: the API key, cookies and bodies cross the network in clear text.
 .PARAMETER Enforce
-  Block requests (log_only: false). Default is log only.
+  Block requests (log_only: false). Default is log only. A new config then also refuses bodies longer than max_body_bytes
+  (body_limit_action: block); allow larger uploads for their path with an override in the config. An existing config keeps its value.
 .PARAMETER NoHubTask
   Do not create the daily hub task, and remove the one an earlier run created (for fleets that roll out hub rules
   themselves). A run without the switch creates it again.
@@ -473,6 +474,7 @@ if ($configExisted) {
     if ($cfgUrl -match '^http:' -and -not (Test-LoopbackUrl $cfgUrl)) { Write-Warning "appsec_url in $ConfigPath (kept) $clearText. Use https://." }
     $failAction = @(Get-ConfigValue $prevText 'appsec_failure_action')
     if ($Enforce -and $failAction -and $failAction[-1] -eq 'passthrough') { Write-Warning "$ConfigPath (kept) has appsec_failure_action: passthrough: with -Enforce, small requests still pass uninspected while AppSec is down or rejects the key. Set it to ban to block them." }
+    if ($Enforce -and @(Get-ConfigValue $prevText 'body_limit_action')[-1] -ne 'block') { Write-Warning "$ConfigPath (kept): body_limit_action is not block: with -Enforce, what a body holds past max_body_bytes still passes uninspected, so padding hides a payload. Set it to block, with an override for paths that take larger uploads." }
     $AppsecUrl = $cfgUrl  # the reachability check at the end tests the URL the module will use
 }
 # Again, now that a new config is certain: a user could have planted something at its path to skip the first refusal, and removed it.
@@ -495,6 +497,7 @@ function Write-ConfigFile([string]$Path, [byte[]]$Bytes) {
 }
 $utf8 = New-Object Text.UTF8Encoding $false  # as File.WriteAllText
 $logOnly = if ($Enforce) { 'false' } else { 'true' }
+$bodyLimit = if ($Enforce) { 'block' } else { 'log' }
 # The module reads 'key: value' lines, key trimmed and case-insensitive; a missing log_only means true.
 function ConvertTo-LogOnlyFalse([string]$Text) {
     # A line starts after CR or LF, as in ParseConfig: (?m)^ would miss one after a lone CR.
@@ -594,8 +597,10 @@ appsec_failure_action: ban
 log_only: $logOnly
 # the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
-# pass | log | block : a longer body whose inspected part is clean
-body_limit_action: log
+# pass | log | block : a longer body whose inspected part is clean. Set it to block when you set log_only: false, or padding
+# takes a payload past the inspected part. Allow larger uploads for one path with an override (last lines of this file):
+# a larger max_body_bytes, or body_limit_action=log, which leaves the rest uninspected
+body_limit_action: $bodyLimit
 # full | names | none : how much of the query string events show (values may be tokens or personal data)
 log_query: names
 # Behind a load balancer or reverse proxy: its addresses, and the header it puts the client's address in
@@ -603,6 +608,8 @@ log_query: names
 # client_ip_header: X-Forwarded-For
 # Other settings for one site or path (repeat the line for more)
 # override: site=Default Web Site; path=/api/upload; log_only=true
+# override: path=/api/import; max_body_bytes=1048576
+# override: path=/files/upload; body_limit_action=log
 "@
         Assert-NoLink $ConfigDir
         New-LockedFile $ConfigPath $utf8.GetBytes($text)
