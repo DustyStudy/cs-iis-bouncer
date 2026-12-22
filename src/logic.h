@@ -89,8 +89,9 @@ struct RequestInfo {
 };
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
-// then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
-// The block is 7-bit ASCII: control bytes are dropped and bytes >= 0x80 sent as %XX. A Content-Type that
+// then the client's own headers minus hop-by-hop ones (one with an unusual value goes as X-Client-<name>) and any
+// spoofed X-Crowdsec-Appsec-*.
+// The block is 7-bit ASCII: control bytes are sent as a space and bytes >= 0x80 as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
 // formCopy: the body goes to AppSec as a form copy that carries the Request.Params pairs (see ParamsArgs).
 // bodyType: sent as the Content-Type instead of the client's when not empty (see SniffBodyType).

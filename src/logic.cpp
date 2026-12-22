@@ -65,7 +65,8 @@ bool HasCtl(const std::string& s) {
     return false;
 }
 
-// Values go into an HTTP header block: drop control bytes, and send bytes >= 0x80 as %XX so the
+// Values go into an HTTP header block: a space for each control byte (dropped, "union\vselect" would reach AppSec as
+// one word), and send bytes >= 0x80 as %XX so the
 // block is 7-bit ASCII (WinHTTP narrows it through the ANSI code page and fails the whole request
 // on a char that code page cannot hold, which a client could use to skip inspection).
 std::string HeaderValue(const std::string& s) {
@@ -73,8 +74,9 @@ std::string HeaderValue(const std::string& s) {
     std::string out;
     for (char c : s) {
         unsigned char u = static_cast<unsigned char>(c);
-        if (IsCtl(c)) continue;
-        if (u >= 0x80) {
+        if (IsCtl(c)) {
+            out += ' ';
+        } else if (u >= 0x80) {
             out += '%';
             out += hex[u >> 4];
             out += hex[u & 0x0F];
@@ -96,6 +98,19 @@ bool IsAlnum(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') |
 
 bool IsTokenChar(char c) {
     return IsAlnum(c) || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+}
+
+// True when every item of a hop-by-hop header's value is one that clients and proxies send.
+bool OrdinaryHopValue(const std::string& v) {
+    static const char* const kUsual[] = {"keep-alive", "close", "upgrade", "websocket", "h2c", "http2-settings", "te",
+                                         "trailers", "gzip", "deflate", "chunked", "100-continue"};
+    for (size_t b = 0; b <= v.size();) {
+        size_t e = std::min(v.find(',', b), v.size());
+        std::string item = Lower(Trim(v.substr(b, e - b)));
+        b = e + 1;
+        if (!item.empty() && std::find(std::begin(kUsual), std::end(kUsual), item) == std::end(kUsual)) return false;
+    }
+    return true;
 }
 
 // RFC 7230 token (tchar): what a header field name may contain.
@@ -549,10 +564,11 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     add("X-Crowdsec-Appsec-Http-Version", std::to_string(r.http_version));
 
     // Host and User-Agent travel in the X-Crowdsec-Appsec-* headers; WinHTTP sets its own
-    // Host/Content-Length; hop-by-hop headers must not reach the AppSec connection.
-    static const char* const skip[] = {"host", "user-agent", "content-length", "connection", "keep-alive",
-                                       "transfer-encoding", "te", "trailer", "upgrade", "expect",
-                                       "proxy-connection"};
+    // Host/Content-Length; hop-by-hop headers must not reach the AppSec connection, but the application reads
+    // them, so AppSec gets an unusual value as X-Client-<name>.
+    static const char* const skip[] = {"host", "user-agent", "content-length"};
+    static const char* const hop[] = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade",
+                                      "expect", "proxy-connection"};
     for (const auto& h : original) {
         std::string name = Lower(h.first);
         if (!IsToken(h.first)) continue;
@@ -560,8 +576,12 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         bool skipped = !bodyType.empty() && name == "content-type";
         for (const char* s : skip) skipped |= (name == s);
         if (skipped) continue;
+        if (std::find(std::begin(hop), std::end(hop), name) != std::end(hop)) {
+            if (!OrdinaryHopValue(h.second)) b += "X-Client-" + h.first + ": " + HeaderValue(h.second) + "\r\n";
+            continue;
+        }
         // Never drop a header for its value: IIS and ASP.NET still use it (ASP.NET prefix-matches
-        // Content-Type), so AppSec must see it too, minus the control bytes AppSec would reject.
+        // Content-Type), so AppSec must see it too, with spaces for the control bytes AppSec would reject.
         b += h.first + ": " + HeaderValue(name == "content-type" ? AppsecContentType(h.second) : h.second) + "\r\n";
     }
     if (!bodyType.empty()) add("Content-Type", bodyType);

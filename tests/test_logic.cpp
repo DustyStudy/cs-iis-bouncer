@@ -117,7 +117,7 @@ int main() {
     CHECK(!HasLine(b, "Content-Length:"));
     CHECK(!HasLine(b, "Connection:"));
     CHECK(!HasLine(b, "Transfer-Encoding:"));
-    CHECK(HasLine(b, "Evil: xX-Injected: 1\r\n"));  // CR/LF stripped: one line, no injected header
+    CHECK(HasLine(b, "Evil: x  X-Injected: 1\r\n"));  // CR/LF replaced: one line, no injected header
     CHECK(!HasLine(b, "X-Injected:"));
     CHECK(b.size() >= 2 && b.compare(b.size() - 2, 2, "\r\n") == 0);
 
@@ -126,8 +126,9 @@ int main() {
     b = BuildAppsecHeaders(r, {}, "KEY");
     CHECK(!HasLine(b, "X-Bad:"));
 
-    // Other control bytes (0x01, 0x7F) make AppSec answer 400: strip them from every value (a header
-    // is never dropped for its value: IIS and ASP.NET still use it), and drop names that are not tokens.
+    // Other control bytes (0x01, 0x7F) make AppSec answer 400: a space takes their place, so "union\vselect" does not
+    // reach AppSec as one word (a header is never dropped for its value: IIS and ASP.NET still use it). Names that
+    // are not tokens are dropped.
     r.uri = "/x";
     r.user_agent = std::string("ua\x01") + "x\x7F" + "y";
     b = BuildAppsecHeaders(r,
@@ -139,15 +140,27 @@ int main() {
                             {"Bad Name", "v"},
                             {"Tab", "a\tb"}},
                            "KEY");
-    CHECK(Has(b, "X-Crowdsec-Appsec-User-Agent: uaxy\r\n"));
+    CHECK(Has(b, "X-Crowdsec-Appsec-User-Agent: ua x y\r\n"));
     CHECK(HasLine(b, "Ok: fine\r\n"));
     CHECK(HasLine(b, "Tab: a\tb\r\n"));
-    CHECK(HasLine(b, "Bad1: ab\r\n"));
-    CHECK(HasLine(b, "Bad2: a\r\n"));
-    CHECK(HasLine(b, "Content-Type: application/x-www-form-urlencoded\r\n"));
-    CHECK(HasLine(b, "Cookie: a=b\r\n"));
+    CHECK(HasLine(b, "Bad1: a b\r\n"));
+    CHECK(HasLine(b, "Bad2: a \r\n"));
+    CHECK(HasLine(b, "Content-Type: application/x-www-form-urlencoded \r\n"));
+    CHECK(HasLine(b, "Cookie: a=b \r\n"));
     CHECK(!Has(b, "Bad Name"));
     for (char ch : b) CHECK(ch != '\x01' && ch != '\x7F');
+    CHECK(HasLine(BuildAppsecHeaders(r, {{"Cookie", "id=1\vunion\fselect\r\nX: y"}}, "KEY"), "Cookie: id=1 union select  X: y\r\n"));
+
+    // Hop-by-hop headers stay off the AppSec connection, but the application reads them: a value no client sends
+    // goes under another name.
+    b = BuildAppsecHeaders(r, {{"Connection", "keep-alive, Upgrade"}, {"Upgrade", "websocket"}, {"TE", "trailers"},
+                               {"Expect", "100-Continue"}, {"Transfer-Encoding", "chunked"}, {"Proxy-Connection", "Keep-Alive"},
+                               {"Keep-Alive", ""}, {"Content-Length", "5"}}, "KEY");
+    CHECK(!Has(b, "X-Client-"));
+    for (const char* n : {"Connection", "Keep-Alive", "TE", "Trailer", "Upgrade", "Expect", "Proxy-Connection"}) {
+        b = BuildAppsecHeaders(r, {{n, "close, ${jndi:x}\r\nX: y"}}, "KEY");
+        CHECK(HasLine(b, std::string("X-Client-") + n + ": close, ${jndi:x}  X: y\r\n") && !HasLine(b, std::string(n) + ":") && !HasLine(b, "X:"));
+    }
 
     // api_key with a control byte is rejected.
     errs.clear();
