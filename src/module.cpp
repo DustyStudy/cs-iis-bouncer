@@ -474,7 +474,13 @@ bool EngineUnreachable(DWORD err) {
 unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, ULONGLONG deadline,
                       bool engineReached, bool* localReject, bool* timedOut, DWORD* lastErr) {
     DWORD err = 0;
-    unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, Widen(headers), body, bodyLen, deadline, &err);
+    const std::wstring wide = Widen(headers);
+    if (GetTickCount64() >= deadline) {  // used up by this request's earlier calls: never started, so not in g_lastTimeout
+        *lastErr = ERROR_WINHTTP_TIMEOUT;
+        *timedOut = true;
+        return 0;
+    }
+    unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, wide, body, bodyLen, deadline, &err);
     if (status == 0) *lastErr = err;
     if (status == 0 && engineReached && EngineUnreachable(err)) err = ERROR_WINHTTP_TIMEOUT;
     if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
@@ -783,8 +789,8 @@ private:
         // The checks that read the body say nothing about compressed bytes.
         const std::string_view text = compressed ? std::string_view() : seen;
         // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
-        // body (inspected or not, "Content-Length: 00" too), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
-        // bytes and would see nothing, so a charset it cannot read is a detection.
+        // body (inspected or not, "Content-Length: 00" too), the Content-Type charset (ibm037, utf-16, utf-7...);
+        // AppSec reads raw bytes and would see nothing, so a charset it cannot read is a detection.
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
         const HTTP_KNOWN_HEADER* kh = raw->Headers.KnownHeaders;
         const bool charsetApplies = hasBody || csb::SystemWebHasBody(kh[HttpHeaderContentLength].pRawValue != nullptr, cl,
@@ -869,6 +875,7 @@ private:
             const std::string handler = csb::HandlerPath(cooked);
             bool reached = status != 0;
             for (const std::string* alt : {&cooked, &handler}) {
+                if (!reached && csb::NeverConnected(appsecErr)) break;  // a stopped engine: a second call only wastes time
                 if (csb::MapStatus(status) == csb::Verdict::Block || badRequest || alt->empty() ||
                     !csb::NeedsCookedCheck(rawPath, *alt))
                     continue;

@@ -17,6 +17,11 @@ namespace csb {
 unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, const std::wstring& headers,
                     const void* body, DWORD bodyLen, ULONGLONG deadline, DWORD* err);
 
+// True for a call that got no connection: nothing listens, or not by the deadline. AppSec saw nothing of the request.
+inline bool NeverConnected(DWORD err) {
+    return err == ERROR_WINHTTP_CANNOT_CONNECT || err == ERROR_WINHTTP_NAME_NOT_RESOLVED;
+}
+
 // True when the open file `f` (opened with READ_CONTROL and FILE_FLAG_OPEN_REPARSE_POINT) is not a link, is
 // owned by BUILTIN\Administrators, SYSTEM or TrustedInstaller, and lets no one else write it: the only config
 // the module trusts (install.ps1 Assert-TrustedOwner and its protected ACL).

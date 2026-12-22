@@ -256,6 +256,7 @@ int main() {
         // A deadline already gone (the second, cooked-path call after a slow first one) sends nothing.
         r = Call("deadline already passed", L"127.0.0.1", sv.port, 0, t, t + 1);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && r.ms < 20);
+        CHECK(!csb::NeverConnected(r.err));
         // A header char WinHTTP cannot narrow is refused locally (the module's local-reject signal).
         r = Call("header WinHTTP cannot narrow", L"127.0.0.1", sv.port, 0, t, 0, L"X-Test: \u0100\r\n");
         CHECK(r.status == 0 && r.err == ERROR_INVALID_PARAMETER);
@@ -336,6 +337,9 @@ int main() {
         // Refused (a stopped engine): Windows retries a refused SYN for about 2 s. Still "cannot connect".
         Result r = Call("connection refused", L"127.0.0.1", ClosedPort(), 0, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+        // The module then skips the follow-up calls: on the used-up deadline they would look like timeouts of an
+        // engine that is there, and requests would be refused for 150 s under passthrough.
+        CHECK(csb::NeverConnected(r.err));
         r = Call("connection refused, 1 MB body", L"127.0.0.1", ClosedPort(), 1 << 20, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
         // Unreachable host (TEST-NET-1, RFC 5737): no answer, or an immediate unreachable error.
