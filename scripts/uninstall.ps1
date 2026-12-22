@@ -31,10 +31,12 @@ $ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
+$CrowdsecDirs = (Join-Path $ProgramData 'CrowdSec\config'), (Join-Path $ProgramData 'CrowdSec\hub')
 # System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
 $Fsutil     = Join-Path $WinDir 'System32\fsutil.exe'
+$Subst      = Join-Path $WinDir 'System32\subst.exe'
 
 # IIS Shared Configuration: appcmd edits the farm's shared applicationHost.config, so removing the registration
 # here would take the module off every node (same check as install.ps1).
@@ -99,12 +101,54 @@ $guid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 # The folder itself, and its parent, must be real folders owned by Administrators, SYSTEM or TrustedInstaller (as
 # install.ps1 checks): ProgramData lets any user create folders, so a missing CrowdSec folder could be recreated with
 # bouncers as a junction (to \RPC Control, say), and every delete below would hit a file of the user's choice.
-# Users cannot rename or replace a folder an admin owns there, so the check holds until the deletes.
+# A user who may write to an empty folder can also make it a junction later, so the anchor holds it until the last step in it.
 $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'  # Administrators, SYSTEM, TrustedInstaller
 function Test-TrustedFolder([string]$Path) {
     $i = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
     try { return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -in $trusted } catch { return $false }
+}
+# What others own or can change in the folders cscli takes settings from, each with the command that fixes it (see install.ps1).
+function Get-UntrustedItem([string[]]$Roots) {
+    $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $todo = New-Object Collections.Stack
+    foreach ($r in $Roots) { $i = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue; if ($i) { $todo.Push($i) } }
+    while ($todo.Count) {
+        $i = $todo.Pop()
+        $q = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($i.FullName))'"  # a user may have chosen the name
+        $link = $i.Attributes -band [IO.FileAttributes]::ReparsePoint
+        # Never a new owner for a link: it would then be followed to where its creator pointed it.
+        $fix = if ($link) { "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)" } else { "icacls $q /setowner *S-1-5-32-544" }
+        try {
+            # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE (adding files is the default). Files: also write and append.
+            $mask = if ($i.PSIsContainer) { 0x500D0040L } else { 0x500D0006L }
+            $acl = Get-Acl -LiteralPath $i.FullName  # of a link: the link's own
+            $who = @(@($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) + @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne 'S-1-3-0' -and ([int64]$r.FileSystemRights -band $mask)) { $r.IdentityReference.Value }
+            }) | Where-Object { $_ -notin $trusted } | Select-Object -Unique)
+            # Inherited entries first become the item's own: /remove leaves inherited ones.
+            if ($who) { "$($i.FullName) ($($who -join ', '))`n    $fix$(if (-not $link) { "; icacls $q /inheritance:d; icacls $q /remove:g *$($who -join ' *')" })" }
+            elseif ($i.PSIsContainer -and -not $link) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
+        } catch { if (Test-Path -LiteralPath $i.FullName) { "$($i.FullName) (cannot be checked: $($_.Exception.Message))`n    $fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" } }  # else CrowdSec's own temporary file, gone again
+    }
+}
+# Keeps a folder where it is until the returned handle closes: anyone who may write to an EMPTY folder can turn it into a junction,
+# but not while a file is in it, and it cannot be renamed while one is open. fsutil gives the file's real path (without the
+# drive), which shows that no link led elsewhere; a check of the folder alone would be out of date at once.
+function Open-FolderAnchor([string]$Dir) {
+    $f = Join-Path $Dir "crowdsec-iis-bouncer-$([guid]::NewGuid()).lock"
+    $real = $f
+    $pd = Get-Item -LiteralPath $ProgramData -Force
+    if ($pd.Attributes -band [IO.FileAttributes]::ReparsePoint) { $real = [string]@($pd.Target)[0] + $f.Substring($ProgramData.Length) }  # an admin moved ProgramData
+    $h = New-Object IO.FileStream($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+    try {
+        $at = @(& $Fsutil hardlink list $f | Where-Object { $_ })
+        # Another volume that shows the file is where a junction led (fsutil names no drive). A subst or network drive is only a second way to it.
+        $same = @(& $Subst | ForEach-Object { $_[0] })
+        $elsewhere = @([IO.Directory]::GetLogicalDrives() | Where-Object { $_[0] -ne $real[0] -and $_[0] -notin $same -and ([IO.DriveInfo]$_).DriveType -ne 'Network' -and [IO.File]::Exists($_.Substring(0, 2) + $real.Substring(2)) })
+        if ($at.Count -ne 1 -or $at[0] -ine $real.Substring(2) -or $elsewhere) { throw "$Dir is behind a link or junction (a file created in it is at '$($at -join "', '")'$(if ($elsewhere) { " on $($elsewhere -join ', ')" })); remove the link and rerun." }
+    } catch { $h.Dispose(); throw }
+    $h
 }
 $cfgDirOk = $true
 foreach ($d in (Split-Path $ConfigDir), $ConfigDir) {
@@ -114,6 +158,13 @@ foreach ($d in (Split-Path $ConfigDir), $ConfigDir) {
         $left += "$d is a link or not owned by Administrators, SYSTEM or TrustedInstaller: nothing in $ConfigDir was deleted"
         break
     }
+}
+$anchor = $null
+if ($cfgDirOk) {
+    try {
+        $anchor = Open-FolderAnchor $ConfigDir
+        if (-not (Test-TrustedFolder $ConfigDir)) { throw 'it changed while this script ran' }
+    } catch { $cfgDirOk = $false; $left += "${ConfigDir}: nothing in it was deleted ($_)" }
 }
 $regs = @(if ($cfgDirOk) { Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName } })
@@ -161,21 +212,35 @@ try {
 if ($RemoveConfig -and $registered) {
     $left += "config $ConfigPath and CrowdSec bouncer crowdsec-iis-bouncer (kept: the module is still registered in IIS)"
 } elseif ($RemoveConfig) {
+    $hadConfig = $remote = $false
     if ($cfgDirOk) {  # otherwise listed in $left above
         # Only a regular file: Remove-Item on a user-made folder there prompts (or, non-interactive, throws and ends the script).
         $i = Get-Item -LiteralPath $ConfigPath -Force -ErrorAction SilentlyContinue
         if ($i -and ($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint))) { $left += "$ConfigPath is not a regular file: not deleted" }
         else {
-            if ($i) { try { [IO.File]::Delete($ConfigPath) } catch { Write-Verbose "delete $ConfigPath failed: $_" } }
+            if ($i) {
+                $hadConfig = $true
+                try {
+                    # The last appsec_url counts, as in the module. No pipeline: Module Logging would record the api_key line.
+                    $urls = @([IO.File]::ReadAllLines($ConfigPath) -match '^[ \t]*appsec_url[ \t]*:')
+                    $remote = $urls -and $urls[-1] -notmatch '://(127\.|\[::1\]|localhost([:/''"\s]|$))'
+                } catch { Write-Verbose "read $ConfigPath failed: $_" }
+                try { [IO.File]::Delete($ConfigPath) } catch { Write-Verbose "delete $ConfigPath failed: $_" }
+            }
             if (Test-Path -LiteralPath $ConfigPath) { $left += "config $ConfigPath (it holds the API key)" }
             else { Write-Host "Removed $ConfigPath" }
         }
     }
-    if (Test-Path $Cscli) {
+    $bad = @(if (Test-Path $Cscli) { Get-UntrustedItem $CrowdsecDirs })
+    if ($bad) {
+        # With a user's config.yaml.local, say, cscli could delete the bouncer from another database and the key would still work.
+        $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: cscli was not run, because others own or can change files it takes settings from:`n    $($bad -join "`n    ")`n    Delete each one you do not know. For one that belongs there, run the command under it in an elevated PowerShell, then check its content. Then run this script again with -RemoveConfig"
+    } elseif (Test-Path $Cscli) {
         # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
         # already gone, so the list afterwards decides.
         $out = & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
-        if ($LASTEXITCODE -ne 0) { Write-Verbose "cscli bouncers delete exited $LASTEXITCODE`: $out" }
+        $deleted = $LASTEXITCODE -eq 0
+        if (-not $deleted) { Write-Verbose "cscli bouncers delete exited $LASTEXITCODE`: $out" }
         $json = & $CmdExe /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String
         $names = $null  # stays $null when the list cannot be read
         if ($LASTEXITCODE -eq 0) {
@@ -185,10 +250,14 @@ if ($RemoveConfig -and $registered) {
         if ($null -eq $names) { $left += "CrowdSec bouncer crowdsec-iis-bouncer: could not check, cscli bouncers list failed" }
         elseif ($names -contains 'crowdsec-iis-bouncer') {
             $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: $($out.Trim())"
-        } else { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
+        } elseif ($deleted) { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
+        elseif ($hadConfig) {
+            Write-Warning "CrowdSec on this server has no bouncer crowdsec-iis-bouncer. If the API key in the config was issued under another name or by another CrowdSec, it still works: delete that bouncer (cscli bouncers list, cscli bouncers delete <name>)."
+        } else { Write-Host 'CrowdSec has no bouncer entry crowdsec-iis-bouncer' }
     } else {
         Write-Warning "No CrowdSec on this server ($Cscli not found): if AppSec runs on another one, delete this server's bouncer there (cscli bouncers delete); its API key still works."
     }
+    if ($remote -and (Test-Path $Cscli)) { Write-Warning "appsec_url in the config named another server: delete this server's bouncer there too (cscli bouncers delete); its API key still works." }
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"
     # The module is gone, so the app pools need not read the API key any more: SYSTEM and Administrators only.
@@ -197,7 +266,15 @@ if ($RemoveConfig -and $registered) {
         try {
             # As install.ps1: a user-owned file or a hard link (to another bouncer's config, say) is not ours to re-ACL.
             $owner = (Get-Acl -LiteralPath $ConfigPath).GetOwner([Security.Principal.SecurityIdentifier]).Value
-            if ($owner -notin 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') { throw "owner $owner is not Administrators, SYSTEM or TrustedInstaller" }
+            if ($owner -notin $trusted) { throw "owner $owner is not Administrators, SYSTEM or TrustedInstaller" }
+            # Nor is one that others can change (its ACL is what makes install.ps1 and the module refuse it, and they may still hold it
+            # open) or replace: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE on the folder.
+            $writers = @(foreach ($c in @($ConfigPath, 0x500D0006L), @($ConfigDir, 0x500D0040L)) {
+                foreach ($r in (Get-Acl -LiteralPath $c[0]).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                    if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -notin ($trusted + 'S-1-3-0') -and ([int64]$r.FileSystemRights -band $c[1])) { "$($r.IdentityReference.Value) on $($c[0])" }
+                }
+            })
+            if ($writers) { throw "others can change or replace it: $($writers -join '; '). Check its content, or delete it, before installing again" }
             $links = @(& $Fsutil hardlink list $ConfigPath | Where-Object { $_ })
             if ($LASTEXITCODE -ne 0 -or $links.Count -ne 1) { throw "it has $($links.Count) hard links (or fsutil failed)" }
             $acl = New-Object Security.AccessControl.FileSecurity
@@ -211,6 +288,7 @@ if ($RemoveConfig -and $registered) {
         } catch { $left += "$ConfigPath is still readable by IIS_IUSRS (ACL not changed: $_)" }
     }
 }
+if ($anchor) { $anchor.Dispose() }
 if ($left) {
     Write-Warning "Uninstall incomplete. Still present:`n  $($left -join "`n  ")"
     exit 1
