@@ -785,6 +785,8 @@ private:
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
         bool badCharset = !allowed(csb::kCheckCharset) &&
                           ((hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
+                           csb::UnsafeAscii(hasBody ? ct : std::string(), headers, text,
+                                            rawQuery == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(rawQuery + 1)) ||
                            (!text.empty() && csb::UnsafeBodyEncoding(text)));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
         // files; a multipart body not in the canonical form browsers send is a detection.

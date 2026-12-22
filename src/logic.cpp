@@ -803,6 +803,22 @@ std::string GoLower(std::string_view s) {
     return out;
 }
 
+// One UTF-8 character at s[i] as Go decodes it (no overlong form, surrogate or code point over U+10FFFF): its
+// length, 0 when it is not one.
+size_t Utf8Char(std::string_view s, size_t i, unsigned long* cp) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    if (!len || i + len > s.size()) return 0;
+    *cp = len == 1 ? c : c & (0x7F >> len);
+    for (size_t k = 1; k < len; ++k) {
+        unsigned char t = static_cast<unsigned char>(s[i + k]);
+        if ((t & 0xC0) != 0x80) return 0;
+        *cp = *cp << 6 | (t & 0x3F);
+    }
+    if ((len == 3 && *cp < 0x800) || (len == 4 && *cp < 0x10000) || *cp > 0x10FFFF || (*cp >= 0xD800 && *cp <= 0xDFFF)) return 0;
+    return len;
+}
+
 // An argument name decoded as both sides decode names: '+' and %XX.
 std::string DecodeName(std::string_view raw) {
     std::string key;
@@ -1007,9 +1023,11 @@ bool SafeCharset(const std::string& lower) {
     return lower == "utf-8" || lower == "us-ascii" || lower == "iso-8859-1" || lower == "windows-1252" ||
            lower == "utf8" || lower == "ascii" || lower == "latin1" || lower == "cp1252";
 }
-}  // namespace
 
-bool UnsafeBodyCharset(const std::string& contentType) {
+bool IsAscii(const std::string& lower) { return lower == "us-ascii" || lower == "ascii"; }
+
+// See UnsafeBodyCharset. ascii: set when a charset it finds is us-ascii.
+bool ScanCharset(const std::string& contentType, bool* ascii) {
     // ASP.NET skips any Char.IsWhiteSpace (U+0085, U+00A0, CR, LF...) around '=': a Content-Type with a
     // byte outside printable ASCII plus tab is not parsed here, it is unsafe.
     for (unsigned char u : contentType)
@@ -1037,8 +1055,32 @@ bool UnsafeBodyCharset(const std::string& contentType) {
             v = l.substr(i, l.find_first_of(" \t;,", i) - i);
         }
         unsafe |= !SafeCharset(v);
+        *ascii |= IsAscii(v);
     }
     return unsafe;
+}
+}  // namespace
+
+bool UnsafeBodyCharset(const std::string& contentType) {
+    bool ascii = false;
+    return ScanCharset(contentType, &ascii);
+}
+
+bool UnsafeAscii(const std::string& contentType, const Headers& headers, std::string_view body, std::string_view query) {
+    bool ascii = false;
+    ScanCharset(contentType, &ascii);
+    for (const auto& h : headers) ascii |= Lower(h.first) == "x-up-devcap-post-charset" && IsAscii(Lower(Trim(h.second)));
+    if (!ascii) return false;
+    const bool form = IsFormUrlencoded(contentType);
+    for (size_t i = 0; i < body.size(); ++i) {
+        if (static_cast<unsigned char>(body[i]) >= 0x80) return true;
+        if (form && body[i] == '%' && i + 2 < body.size() && HexVal(body[i + 1]) >= 8 && HexVal(body[i + 2]) >= 0) return true;
+    }
+    const std::string q = DecodeName(query);
+    unsigned long cp = 0;
+    for (size_t i = 0, len = 0; i < q.size(); i += len)
+        if (!(len = Utf8Char(q, i, &cp))) return true;
+    return false;
 }
 
 bool UnsafeDevcapCharset(const Headers& headers) {
@@ -1076,7 +1118,11 @@ bool UnsafeBodyEncoding(std::string_view body) {
     i = decl.find_first_not_of(" \t\r\n", i + 1);
     if (i == std::string::npos || (decl[i] != '"' && decl[i] != '\'')) return true;
     size_t e = decl.find(decl[i], i + 1);
-    return e == std::string::npos || !SafeCharset(decl.substr(i + 1, e - i - 1));
+    if (e == std::string::npos) return true;
+    const std::string charset = decl.substr(i + 1, e - i - 1);
+    // .NET reads a byte >= 0x80 as '?' in us-ascii, which can end a processing instruction: see UnsafeAscii.
+    auto high = [](char c) { return static_cast<unsigned char>(c) >= 0x80; };
+    return !SafeCharset(charset) || (IsAscii(charset) && std::any_of(body.begin(), body.end(), high));
 }
 
 bool SpoofedAppsecHeader(const Headers& headers) {
@@ -1612,22 +1658,6 @@ bool XmlChar(unsigned long c) {
            (c >= 0x10000 && c <= 0x10FFFF);
 }
 
-// One UTF-8 character at s[i] as Go decodes it (no overlong form, surrogate or code point over U+10FFFF): its
-// length, 0 when it is not one.
-size_t Utf8Char(std::string_view s, size_t i, unsigned long* cp) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
-    if (!len || i + len > s.size()) return 0;
-    *cp = len == 1 ? c : c & (0x7F >> len);
-    for (size_t k = 1; k < len; ++k) {
-        unsigned char t = static_cast<unsigned char>(s[i + k]);
-        if ((t & 0xC0) != 0x80) return 0;
-        *cp = *cp << 6 | (t & 0x3F);
-    }
-    if ((len == 3 && *cp < 0x800) || (len == 4 && *cp < 0x10000) || *cp > 0x10FFFF || (*cp >= 0xD800 && *cp <= 0xDFFF)) return 0;
-    return len;
-}
-
 // The characters over U+007F that Go's encoding/xml takes in a name: anywhere (kNameStart) or not first (kNameRest).
 // Generated from its tables (go1.27, XML 1.0 fourth edition, Appendix B); .NET's XmlConvert.IsStartNCNameChar and
 // IsNCNameChar give the same sets. libxml2 (PHP) follows the fifth edition and takes more.
@@ -1812,6 +1842,9 @@ bool UnsafeXml(std::string_view s, bool truncated) {
             if (t == kBad) return true;
             if (t == kCut) return false;
             size_t e = s.find("?>", t);
+            // ASMX reads text/xml without a charset as us-ascii, a byte >= 0x80 as '?': "\xA9>" ends it there.
+            for (size_t k = i + 2; k < (std::min)(e, n); ++k)
+                if (s[k] == '>' && static_cast<unsigned char>(s[k - 1]) >= 0x80) return true;
             if (e == npos) return false;
             if (s.substr(i + 2, t - i - 2) == "xml") {  // Go checks every <?xml?>, not just the declaration
                 std::string_view pi = s.substr(t, e - t);

@@ -490,6 +490,22 @@ int main() {
     CHECK(UnsafeDevcapCharset({{"X-UP-DEVCAP-POST-CHARSET", ""}}));
     CHECK(UnsafeDevcapCharset({{"x-up-devcap-post-charset", "utf-8"}, {"x-up-devcap-post-charset", "utf-8"}}));
 
+    // us-ascii: .NET decodes each byte >= 0x80 as '?', which AppSec does not see (run on .NET Framework 4.8).
+    {
+        const std::string ascii = "text/xml; charset=us-ascii", form = "application/x-www-form-urlencoded; charset=\"ASCII\"";
+        const Headers none, up = {{"X-Up-Devcap-Post-Charset", " US-ASCII"}};
+        CHECK(!UnsafeAscii(ascii, none, "<a>x?</a>", "a=1&b=%3F%7f") && !UnsafeAscii(form, none, "a=100%&b=%41+%zz", ""));
+        CHECK(UnsafeAscii(ascii, none, "<?a \xC3\xA9><s:Envelope/>", "") && UnsafeAscii("application/json; charset=ascii", none, "\"<\xFFphp\"", ""));
+        CHECK(UnsafeAscii(form, none, "u=https://evil.example%FF.trusted.example/", "") && UnsafeAscii(form, none, "u=%c3%a9", ""));
+        CHECK(!UnsafeAscii("application/json; charset=us-ascii", none, "\"100%ff\"", ""));  // %XX is text outside a form
+        // The query: "<%FFphp" reads "<?php"; UTF-8 there is any URL library's, whatever the body's charset.
+        CHECK(UnsafeAscii(ascii, none, "", "a=%3C%FFphp") && UnsafeAscii(ascii, none, "", "a=<\xFFphp") && !UnsafeAscii(ascii, none, "", "q=caf%C3%A9&r=\xC3\xA9"));
+        CHECK(UnsafeAscii("", up, "", "a=%80") && UnsafeAscii("text/plain", up, "\xC3\xA9", "") && !UnsafeAscii("text/plain", up, "x", "y"));
+        // Any other charset: those bytes stay non-ASCII to .NET too.
+        for (const char* ct : {"", "text/xml", "text/xml; charset=utf-8", "text/plain; charset=windows-1252", "text/plain; charset=utf-8; note=ascii"})
+            CHECK(!UnsafeAscii(ct, none, "\xC3\xA9\xFF", "a=%FF"));
+    }
+
     // A body that names its own charset: UTF-16/32 byte-order marks, XML auto-detect, XML encoding=.
     {
         using sv = std::string_view;
@@ -521,6 +537,9 @@ int main() {
         CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"utf8\"?><a/>")));
         CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"Latin1\"?><a/>")));
         CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"shift_jis\"?><a/>")));
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding = 'us-ascii'?><a>x</a>")));
+        CHECK(UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding = 'us-ascii'?><?a \xC3\xA9><a>x</a>")));
+        CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding='utf-8'?><a>\xC3\xA9</a>")));
         std::string padded = "<?xml version=\"1.0\"" + std::string(600, ' ') + "encoding=\"utf-8\"?>";
         CHECK(UnsafeBodyEncoding(padded));                          // no "?>" in the first 512 bytes
     }
@@ -1057,6 +1076,10 @@ int main() {
             CHECK(xml("<r><" + bad + "/><id>P</id></r>") && xml("<r><a " + bad + "='1'/><id>P</id></r>"));
             CHECK(xml("<r><id>P</id></r><!--a--></" + bad + ">") && xml("<?" + bad + " x?><r>P</r>"));
         }
+        // ASMX reads text/xml without a charset as us-ascii: "<?a \xC3\xA9>" is "<?a ??>" there, a whole instruction.
+        CHECK(UnsafeStructuredBody("text/xml", "<?a \xC3\xA9><Item><x>PAYLOAD</x></Item><?b ?>", false));
+        CHECK(xml("<a><?a\xC3\xA9><b>x</b></a>") && xml("<a><?a\xC3\xA9><b>x</b></a>", true) && xml("<?a x\xC3\xA9>?><a/>"));
+        CHECK(!UnsafeStructuredBody("text/xml", "<?a caf\xC3\xA9 > \xC3\xA9?><Item><x>caf\xC3\xA9>\xC3\xA9</x></Item><!-- \xC3\xA9> -->", false));
         // Linear: a name of Kelvin signs, nested elements closed one by one and all at once, many attributes.
         std::string kelvin = "<", open, close, attrs = "<a";
         for (int k = 0; k < 350000; ++k) kelvin += "\xE2\x84\xAA";
