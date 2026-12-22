@@ -511,6 +511,8 @@ try {
         Test-Req '24d' 'log_only: test 19a' '/params.ashx' POST @($form) $big33 -Want 200 -EventId 1001 -EventText $copyCap
         Test-Req '24e' 'log_only: test 19c (timeout passes)' '/params.ashx' POST @($form) $big27 -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
         Set-BouncerConfig @{ log_only = 'false'; max_body_bytes = 65536 }
+        # AppSec can work on 24e's 8 MB copy long after the module gave up on it; the tests below need its verdict.
+        Restart-CrowdSec
     }
 
     # ---- 26: event 1003 at start only when appsec_url uses a host name (round 7) ----
