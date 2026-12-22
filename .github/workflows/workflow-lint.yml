@@ -1,8 +1,8 @@
 name: workflow-lint
 
 on:
+  # No paths filter: a required check that never runs leaves the PR blocked.
   pull_request:
-    paths: ['.github/**', '.claude/**', 'scripts/check.sh']
   push:
     branches: [main]
     paths: ['.github/**', '.claude/**', 'scripts/check.sh']
