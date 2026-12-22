@@ -1090,6 +1090,47 @@ int main() {
         }) < 5);
     }
 
+    // JsonCopy: Coraza has no entry for {} or [], so an unusual name with such a value goes to AppSec once more.
+    {
+        auto copy = [](const std::string& b, bool cut = false) {
+            std::string out;
+            CHECK(JsonCopy("application/json; charset=utf-8", b, cut, 1 << 21, &out));
+            CHECK(out.empty() || (out.size() > b.size() && out.size() <= 2 * b.size() && !UnsafeStructuredBody("application/json", out, cut)));
+            return out;
+        };
+        CHECK(copy("{\"username\":\"admin\",\"password\":{\"$ne\":{}}}") == "{\"username\":\"admin\",\"password\":{\"$ne\":\"\",\"$ne\":{}}}");
+        CHECK(copy("{ \"id) or 1=1--\" : [ ] }") == "{ \"id) or 1=1--\":\"\",\"id) or 1=1--\" : [ ] }");
+        CHECK(copy("{\"\\u0024ne\":[]}") == "{\"\\u0024ne\":\"\",\"\\u0024ne\":[]}");
+        CHECK(copy("{\"a.b\":{\"c\":{}}}") == "{\"a.b\":{\"c\":\"\",\"c\":{}}}");  // the unusual name is a parent's
+        CHECK(copy("{\"__proto__\":{\"isAdmin\":{}}}") == "{\"__proto__\":{\"isAdmin\":\"\",\"isAdmin\":{}}}");
+        CHECK(copy("{\"a'\":{},\"b", true) == "{\"a'\":\"\",\"a'\":{},\"b" && copy("{\"a'\":{", true).empty());
+        // Ordinary JSON goes as it is: plain names, names AppSec sees anyway, no empty container.
+        CHECK(copy("{\"id\":1,\"tags\":[],\"meta-data_2\":{},\"rows\":[{\"x\":[]},{}]}").empty() && copy("{}").empty() && copy("[[],{}]").empty());
+        CHECK(copy("{\"$ne\":1,\"$in\":[{},[]],\"$or\":[{\"a\":\"b\"}],\"n'\":null}").empty());
+        // The same names in each record go once: SecArgumentsLimit counts them.
+        const std::string row = "{\"Tags@odata.bind\":[],\"id\":7}";
+        const std::string once = copy("[" + row + "," + row + "," + row + "]");
+        CHECK(once == "[{\"Tags@odata.bind\":\"\"," + row.substr(1) + "," + row + "," + row + "]");
+        std::string many = "[" + row;
+        for (int k = 0; k < 5000; ++k) many += "," + row;
+        CHECK(copy(many + "]").size() == many.size() + 1 + 21);
+        // Other types and refused JSON: nothing to add. Over the limit: false.
+        std::string out;
+        CHECK(JsonCopy("text/xml", "{\"$\":{}}", false, 100, &out) && out.empty() && JsonCopy("application/json", "{'$':{}}", false, 100, &out) && out.empty());
+        CHECK(JsonCopy("text/json", "{\"$\":{}}", false, 15, &out) && out.size() == 15);
+        out.clear();
+        CHECK(!JsonCopy("text/json", "{\"$\":{}}", false, 14, &out) && out.empty());
+        // Linear: a long name over many small records is refused like other JSON that flattens to over 8x its size.
+        const std::string small = "{\"a\":[]},", longName(200000, '$');
+        std::string wide = "{\"" + longName + "\":[";
+        for (int k = 0; k < 50000; ++k) wide += small;
+        CHECK(Seconds([&] { CHECK(UnsafeStructuredBody("application/json", wide + "{}]}", false) && JsonCopy("application/json", wide + "{}]}", false, 1 << 22, &out)); }) < 5);
+        CHECK(out.empty());
+        std::string ids = "{";  // a map of 5000 e-mail addresses to empty lists
+        for (int k = 0; k < 5000; ++k) ids += "\"user" + std::to_string(k) + "@example.com\":[],";
+        CHECK(!UnsafeStructuredBody("application/json", ids + "\"z\":1}", false) && !copy(ids + "\"z\":1}").empty());
+    }
+
     // Utf8CutLength: only a trailing incomplete character is dropped.
     CHECK(Utf8CutLength("") == 0 && Utf8CutLength("abc") == 3 && Utf8CutLength("a\xC3") == 1);
     CHECK(Utf8CutLength("a\xE4\xB8") == 1 && Utf8CutLength("a\xF0\x9F\x98") == 1 && Utf8CutLength("a\xF0\x9F\x98\x80") == 5);

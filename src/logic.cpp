@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 
 namespace csb {
 namespace {
@@ -1572,13 +1573,24 @@ size_t SkipJsonScalar(std::string_view s, size_t i) {
 // Coraza (gjson) reads only strict JSON: on anything else it reports an error and fills no or few ARGS, and the
 // request goes on. It also flattens the body into "json.a.0.b" = value entries and stops at 8x the body's length
 // (at least 4096 bytes); that size is counted here from the raw lengths, which only overstates it.
-bool UnsafeJson(std::string_view s, bool truncated) {
+// hidden: gets the keys (start and end, quotes included) JsonCopy repeats, each path once.
+bool UnsafeJson(std::string_view s, bool truncated, std::vector<std::pair<size_t, size_t>>* hidden = nullptr) {
     const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
     struct Level {
         bool object;
         size_t path, count;  // the container's flattened key length, its members so far
+        size_t names;        // the length of its path in names
+        bool odd;            // that path has a name that is not plain
     };
     std::vector<Level> stack;
+    std::string names;  // the current path without array indexes
+    std::unordered_set<std::string> seen;
+    size_t key = 0, keyEnd = 0;
+    bool odd = false;
+    auto plain = [](std::string_view k) {
+        return std::all_of(k.begin(), k.end(), [](char c) { return IsAlnum(c) || c == '-' || c == '_'; }) &&
+               k.find("__") == std::string_view::npos;  // __proto__
+    };
     size_t i = 0, total = 0, path = 4;  // "json"
     auto ws = [&] {
         while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
@@ -1598,7 +1610,7 @@ bool UnsafeJson(std::string_view s, bool truncated) {
         bool opened = false;  // a non-empty container: its first member comes next
         if (c == '{' || c == '[') {
             if (stack.size() >= 1000) return true;  // Coraza's depth limit is 1024
-            stack.push_back({c == '{', path, 0});
+            stack.push_back({c == '{', path, 0, names.size(), odd});
             ++i;
             ws();
             if (i == n) return !truncated;
@@ -1606,6 +1618,10 @@ bool UnsafeJson(std::string_view s, bool truncated) {
             if (!opened) {  // empty: no entry
                 ++i;
                 stack.pop_back();
+                if (odd && stack.back().object) {  // JsonCopy adds one; each counts, which bounds the lookups too
+                    total += path;
+                    if (hidden && total <= budget && seen.insert(names).second) hidden->push_back({key, keyEnd});
+                }
             }
         } else {
             size_t e = c == '"' ? SkipJsonString(s, i) : SkipJsonScalar(s, i);
@@ -1634,6 +1650,8 @@ bool UnsafeJson(std::string_view s, bool truncated) {
         }
         // The next member: an array's index or an object's "key":.
         Level& top = stack.back();
+        names.resize(top.names);
+        odd = top.odd;
         if (!top.object) {
             path = top.path + 1 + digitCount(top.count);
             continue;
@@ -1645,7 +1663,11 @@ bool UnsafeJson(std::string_view s, bool truncated) {
         if (e == kBad) return true;
         if (e == kCut) return !truncated;
         path = top.path + 1 + (e - i - 2);
-        i = e;
+        key = i;
+        keyEnd = i = e;
+        const std::string_view name = s.substr(key + 1, e - key - 2);
+        odd = odd || !plain(name);
+        names.append(1, '\0').append(name);
         ws();
         if (i == n) return !truncated;
         if (s[i++] != ':') return true;
@@ -1929,6 +1951,26 @@ size_t Utf8CutLength(std::string_view s) {
         return need > k ? s.size() - k : s.size();
     }
     return s.size();
+}
+
+bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out) {
+    std::vector<std::pair<size_t, size_t>> hidden;
+    if (!StartsWithI(Trim(AppsecContentType(Trim(contentType))), "application/json") || UnsafeJson(body, truncated, &hidden) ||
+        hidden.empty())
+        return true;
+    size_t size = body.size(), at = 0;
+    for (const auto& k : hidden) size += k.second - k.first + 4;
+    if (size > limit) return false;
+    std::string copy;
+    copy.reserve(size);
+    for (const auto& k : hidden) {
+        copy += body.substr(at, k.second - at);  // up to and with the key
+        copy += ":\"\",";
+        at = k.first;  // and the member itself
+    }
+    copy += body.substr(at);
+    *out = std::move(copy);
+    return true;
 }
 
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated) {

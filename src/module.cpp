@@ -822,7 +822,8 @@ private:
             try {
                 // A multipart body gets the same joined values, as extra parts in front of it.
                 badCopy = urlencoded ? !csb::FormCopy(text, query, headers, limit, &form)
-                                     : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form);
+                                     : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form) ||
+                                           !csb::JsonCopy(ct, text, bodyCut, limit, &form);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
             }
