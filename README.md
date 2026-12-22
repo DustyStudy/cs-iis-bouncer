@@ -192,7 +192,8 @@ needed on the IIS server. Later upgrades need only `-NoHubTask`. IIS Shared Conf
 
 Watch events 1001 and 1006 for a few days. When nothing legitimate shows up, set `log_only: false` and
 `body_limit_action: block`, add an [override](#overrides) for each path that takes larger uploads, and recycle
-the app pools.
+the app pools. An override that raises `max_body_bytes` also needs a higher `appsec_timeout_ms` (global, several
+seconds per MB), or the larger bodies time out and get 403; `body_limit_action=log` does not.
 
 ### Uninstall
 
@@ -223,7 +224,7 @@ see [Deployment and trust](docs/limits.md#deployment-and-trust) for its permissi
 | `appsec_failure_action` | `ban` | What happens when AppSec fails and `log_only` is off: `ban` blocks, `passthrough` lets small requests through uninspected. Timeouts and failures of requests over 16 KiB block either way. Up to v0.4.0 the default was `passthrough`; a config that names a value keeps it. |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks. |
 | `max_body_bytes` | `65536` | How much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this. |
-| `body_limit_action` | `log` | A body longer than `max_body_bytes` whose inspected part is clean: `pass`, `log` (event 1006) or `block`. Padding hides a payload past the limit, so set `block` when you set `log_only: false`, and allow larger uploads for their path with an override. A new config written with `install.ps1 -Enforce` has `block`; an existing config is not changed. |
+| `body_limit_action` | `log` | A body longer than `max_body_bytes` whose inspected part is clean: `pass`, `log` (event 1006) or `block`. Padding hides a payload past the limit, so set `block` when you set `log_only: false`, and allow larger uploads for their path with an override (a larger `max_body_bytes` needs a higher `appsec_timeout_ms` too). A new config written with `install.ps1 -Enforce` has `block`; an existing config is not changed. |
 | `log_query` | `names` | Query strings in events: `full`, `names` (values shown as `...`) or `none`. |
 | `trusted_proxies` | (none) | Comma-separated addresses or CIDR ranges of your load balancers. Only requests from these get their client IP from `client_ip_header`. |
 | `client_ip_header` | `X-Forwarded-For` | The header those proxies append the client address to. |
@@ -245,6 +246,10 @@ Each needs a `site` (the IIS site name) or a `path` (it and everything under it)
 at all) or `allow`. `allow` turns off local checks and still asks AppSec: `charset`, `multipart`,
 `encoding`, `body_type`, `structured`, `form_copy`, `header`. Later lines win.
 What each one gives up: [docs/limits.md](docs/limits.md#overrides).
+
+`appsec_timeout_ms` cannot be overridden. The third line above needs it at several seconds for the whole server: at
+200 ms, form, JSON and text bodies of a few hundred KB time out and are blocked
+([sizing](docs/limits.md#timeouts-and-body-size)).
 
 A line the module cannot read is logged (event 1003) and ignored, so check a hand-edited file first:
 
