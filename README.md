@@ -11,7 +11,7 @@ A free, open-source [CrowdSec AppSec](https://docs.crowdsec.net/docs/appsec/intr
 component for IIS. It gives IIS and classic ASP.NET (.NET Framework) servers that have no WAF in
 front of them CrowdSec's virtual-patching rules.
 
-**Status: v0.4.0.** Security-reviewed and live-tested on Windows Server 2022 and 2025: every PR
+**Status: v0.5.0.** Security-reviewed and live-tested on Windows Server 2022 and 2025: every PR
 that changes the module, scripts or test kit runs the live IIS + CrowdSec test on both
 ([results](docs/testing.md#live-test-results)). Read the [Limits](#limits) before you rely on it.
 
@@ -34,7 +34,7 @@ that changes the module, scripts or test kit runs the live IIS + CrowdSec test o
 - **Runs first:** hooks `RQ_BEGIN_REQUEST` at priority `FIRST`, before URL Rewrite site rules,
   authentication and ASP.NET.
 - **Inspects** the client IP, raw URI, host, verb, headers and the first `max_body_bytes` of the
-  request body (64 KB by default). A longer body is logged, or blocked if you choose.
+  request body (64 KB by default). A longer body is blocked in new installs with `-Enforce`, otherwise logged.
 - **Closes parser gaps between AppSec and ASP.NET:** `%u` encoding, repeated parameter names,
   `Content-Type` spellings, charsets, compressed bodies and non-canonical multipart are normalized or
   blocked. This covers the differences we know of; [some remain](docs/limits.md#request-inspection).
@@ -159,13 +159,16 @@ The script:
 |---|---|
 | `-ApiKeyFile <file>` | Use an existing bouncer key. |
 | `-AppsecUrl <url>` | AppSec endpoint other than `http://127.0.0.1:7422/`. |
-| `-Enforce` | Start in blocking mode (`log_only: false`). |
+| `-Enforce` | Start in blocking mode (`log_only: false`). A new config also gets `body_limit_action: block`: bodies over 64 KB get 403 until an [override](#overrides) allows them for their path. |
 | `-NoHubTask` | Do not create the daily hub task, and remove an existing one. For fleets that test hub rules before rolling them out. |
 | `-AllowInsecureAppsecUrl` | Accept plain `http://` to AppSec on another machine (key, cookies and bodies cross the network in clear text). |
 | `-ValidateConfig` | Only check the existing config; exits 0 or 1 and changes nothing. |
 
-An existing config is kept (`-Enforce` only sets `log_only: false` in it). If `-ApiKeyFile` or an
-explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops.
+An existing config is kept: `-Enforce` only sets `log_only: false` in it, and warns when it does not say
+`body_limit_action: block`. If `-ApiKeyFile` or an
+explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops. It also
+stops when accounts other than administrators own or can change files in CrowdSec's `config` or `hub` folder,
+and names each file with the command that fixes it ([why](docs/limits.md#deployment-and-trust)).
 
 | Exit code | Meaning |
 |---|---|
@@ -187,7 +190,8 @@ needed on the IIS server. Later upgrades need only `-NoHubTask`. IIS Shared Conf
 
 ### 4. Switch to blocking
 
-Watch event 1001 for a few days. When nothing legitimate shows up, set `log_only: false` and recycle
+Watch events 1001 and 1006 for a few days. When nothing legitimate shows up, set `log_only: false` and
+`body_limit_action: block`, add an [override](#overrides) for each path that takes larger uploads, and recycle
 the app pools.
 
 ### Uninstall
@@ -198,7 +202,12 @@ the app pools.
 
 Add `-RemoveConfig` to also delete the config and the CrowdSec bouncer entry. Without it the config
 is kept, readable by SYSTEM and Administrators only, and its API key still works until
-`cscli bouncers delete crowdsec-iis-bouncer`.
+`cscli bouncers delete crowdsec-iis-bouncer`. If the key was issued under another name or by another CrowdSec,
+the script says so: delete that bouncer there. A kept config that other users can change is reported and left as
+it is (exit 1).
+
+`-RemoveConfig` does not run cscli while others can change files in CrowdSec's folders: it lists them, says that
+the API key still works, and exits 1. Fix them and run it again.
 
 ## Configuration
 
@@ -210,16 +219,16 @@ see [Deployment and trust](docs/limits.md#deployment-and-trust) for its permissi
 |---|---|---|
 | `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint. Use the IP address of AppSec's `listen_addr`, not a host name: a name is resolved per connection and its addresses tried in turn (`localhost` tries `::1` first; a refused connect takes about 2 s, past the timeout, so AppSec is never reached). The module logs event 1003 at start for a name. |
 | `api_key` | (required) | Bouncer key from `cscli bouncers add`. Without it the module is **disabled and every request passes uninspected**. |
-| `appsec_timeout_ms` | `200` | One deadline (10-60000) for all AppSec work of a request: connect, sending headers and body, and the answer, for both calls when the decoded path is checked too. A request that times out is blocked, so [size it for `max_body_bytes`](docs/limits.md#timeouts-and-body-size). |
+| `appsec_timeout_ms` | `200` | One deadline (10-60000) for all AppSec work of a request: connect, sending headers and body, and the answer, for every call when it takes more than one. A request that times out is blocked, so [size it for `max_body_bytes`](docs/limits.md#timeouts-and-body-size). |
 | `appsec_failure_action` | `ban` | What happens when AppSec fails and `log_only` is off: `ban` blocks, `passthrough` lets small requests through uninspected. Timeouts and failures of requests over 16 KiB block either way. Up to v0.4.0 the default was `passthrough`; a config that names a value keeps it. |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks. |
 | `max_body_bytes` | `65536` | How much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this. |
-| `body_limit_action` | `log` | A body longer than `max_body_bytes` whose inspected part is clean: `pass`, `log` (event 1006) or `block`. Padding hides a payload past the limit, so use `block` where large bodies are not expected. |
+| `body_limit_action` | `log` | A body longer than `max_body_bytes` whose inspected part is clean: `pass`, `log` (event 1006) or `block`. Padding hides a payload past the limit, so set `block` when you set `log_only: false`, and allow larger uploads for their path with an override. A new config written with `install.ps1 -Enforce` has `block`; an existing config is not changed. |
 | `log_query` | `names` | Query strings in events: `full`, `names` (values shown as `...`) or `none`. |
 | `trusted_proxies` | (none) | Comma-separated addresses or CIDR ranges of your load balancers. Only requests from these get their client IP from `client_ip_header`. |
 | `client_ip_header` | `X-Forwarded-For` | The header those proxies append the client address to. |
 | `max_concurrent_bodies` | `32` | Requests with a body that may be read at once per worker process (1-1000). |
-| `max_concurrent_bodies_per_client` | `8` | The same for one client address. Behind a proxy, set `trusted_proxies`, or all clients share this. |
+| `max_concurrent_bodies_per_client` | `8` | The most for one client address; an IPv6 /48 gets at most twice that once half of all places are taken, and a client's share shrinks while others hold many places. Behind a proxy, set `trusted_proxies`, or all clients share this. |
 | `override` | (none) | Repeatable. Other settings for one site or path, see below. |
 
 ### Overrides
@@ -228,6 +237,7 @@ see [Deployment and trust](docs/limits.md#deployment-and-trust) for its permissi
 override: site=Default Web Site; path=/legacy/upload; allow=multipart
 override: site=Telemetry; log_only=true
 override: path=/api/import; max_body_bytes=1048576; body_limit_action=block
+override: path=/files/upload; body_limit_action=log
 ```
 
 Each needs a `site` (the IIS site name) or a `path` (it and everything under it), and at least one of
@@ -258,8 +268,8 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 | 1002 | AppSec or bouncer failure, skipped body inspection, or a body read timeout (at most once a minute per kind). |
 | 1003 | Config problem: an invalid line, the module disabled or init failed, `appsec_url` uses a host name or plain http to another machine. **Alert on it.** |
 | 1004 | Module started, with its version, the active settings and whether AppSec answered. |
-| 1005 | From the daily hub task, not the module: rules updated, or the update, config test or CrowdSec restart failed. |
-| 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). |
+| 1005 | From the daily hub task, not the module: rules updated, the update, config test or CrowdSec restart failed, or the run was skipped because others can change CrowdSec's files. **Alert on errors:** any local user can stop rule updates by adding a file to CrowdSec's folders. |
+| 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). Rate-limited, see [docs/how-it-works.md](docs/how-it-works.md#event-log). |
 | 1007 | Totals of a worker process (requests, blocked, detected, passed uninspected), every 15 minutes under traffic and when it stops. |
 | 1008 | Protection lost (AppSec does not answer, gives no verdicts, or refuses the API key) or restored. **Alert on it.** |
 
@@ -278,9 +288,12 @@ The most important ones; [docs/limits.md](docs/limits.md) has all of them.
 - **Query strings made by URL Rewrite (or ARR) rules are never inspected.**
   [Details](docs/limits.md#request-inspection).
 - **Only the first `max_body_bytes` of a body are inspected.** Event 1006 shows when that happened;
-  `body_limit_action: block` refuses such requests.
+  `body_limit_action: block` (new installs with `-Enforce`) refuses such requests.
 - **Large bodies can make AppSec time out, and timeouts block.** Size `appsec_timeout_ms` for
-  `max_body_bytes`. [Details](docs/limits.md#timeouts-and-body-size).
+  `max_body_bytes`. One client that keeps sending slow requests can make AppSec time out for everyone: limit
+  request rates in front of the module. [Details](docs/limits.md#timeouts-and-body-size).
+- **The module does not check who listens on AppSec's port.** While CrowdSec is stopped, any local process can
+  take it, read every request and allow all of them. [Details](docs/limits.md#deployment-and-trust).
 - **Some legitimate requests are blocked:** compressed request bodies (`Content-Encoding: gzip`),
   unusual charsets and non-canonical multipart uploads. Run in `log_only` mode first.
   [Known cases](docs/limits.md#known-legitimate-senders-that-are-blocked).
@@ -306,18 +319,44 @@ checks, fuzzing, CI and live test results are in [docs/testing.md](docs/testing.
 a turn. The build and every Windows check stay in CI. [REVIEW.md](REVIEW.md) says what code review
 treats as Important here.
 
-**Unreleased:** 
-- Fixed: repeated multipart fields were not joined for AppSec, so a payload split over them passed; a
-  request whose AppSec connection failed right after a timeout passed under `passthrough`; longer bodies
-  were allowed without an event.
-- Changed: `appsec_failure_action` defaults to `ban` (a config that names a value keeps it); query values in
-  events are masked; client values in events are quoted; install.ps1 refuses invalid config lines, and
-  a config or config folder other users can change, and exits 3 when AppSec does not answer.
-- Added: `body_limit_action`, `override`, `trusted_proxies`, `client_ip_header`, `log_query`,
-  `max_concurrent_bodies(_per_client)`; events 1006 to 1008 and request IDs; `-NoHubTask`,
-  `-ValidateConfig`, `-AllowInsecureAppsecUrl` and a way back after an upgrade; DLL version info, an SBOM and
-  the scripts in the release zip; releases wait for the live test and the fuzz run.
-- `scripts/check.sh`, the Claude Code Stop hook and deny rules, `REVIEW.md`, and more paths in CODEOWNERS.
+### What's new in v0.5.0
+
+New installs behave differently in two ways:
+
+- `appsec_failure_action` is `ban` by default: while AppSec is down, requests are blocked. An existing config that
+  names a value keeps it, and v0.4.0's install.ps1 wrote `passthrough`.
+- `install.ps1 -Enforce` writes `body_limit_action: block` into a new config: bodies over 64 KB get 403 until an
+  override allows them for their path. An existing config is kept, with a warning if it does not say `block`.
+
+After an upgrade you will notice:
+
+- More requests are detected: XML that AppSec's parser fails on after the root element or for an invalid name,
+  `us-ascii` bodies with other bytes, and paths with more than four handler segments (reason `path`). Run with
+  `log_only: true` first if you accept XML from many clients.
+- JSON or XML without a `Content-Type`, or with one AppSec does not parse, takes a second AppSec call. AppSec also
+  sees more names (PHP, MVC collections, cookies), so its rules can match more.
+- Bodies longer than `max_body_bytes` log event 1006. Query values in events are masked and client values are quoted.
+- install.ps1 refuses invalid config lines, a config or config folder other users can change, and files in CrowdSec's
+  `config` or `hub` folder that belong to, or can be changed by, others; the daily hub task then does nothing but
+  log event 1005. install.ps1 exits 3 when AppSec does not answer, and registers the hub task anew on every install.
+
+Added: `body_limit_action`, `override`, `trusted_proxies`, `client_ip_header`, `log_query`,
+`max_concurrent_bodies(_per_client)`; events 1006 to 1008 and request IDs; `-NoHubTask`, `-ValidateConfig`,
+`-AllowInsecureAppsecUrl` and a way back after an upgrade; DLL version info, an SBOM and the scripts in the
+release zip, which is attested and verified before unzipping; releases wait for the live test and the fuzz run.
+
+Fixed:
+
+- Payloads AppSec did not see as the application does: split over repeated multipart fields, cookies or pairs
+  without a name; in JSON names with an empty value, headers with an empty value and hop-by-hop headers; behind
+  a control byte; under a handler segment that is not the first; with the method in lower case.
+- One request to a stopped AppSec could make small requests fail closed for 150 s under `passthrough`; a request whose
+  AppSec connection failed right after a timeout passed.
+- Four clients with stalled uploads could take every place for requests with a body. Longer bodies were allowed
+  without an event.
+- install.ps1 with a relative `-SourceDir` could read DLLs from the folder PowerShell was started in; a local user
+  could redirect the work of both scripts in an empty `bouncers` folder; `uninstall.ps1 -RemoveConfig` reported a key
+  as removed that another bouncer owned, and ran cscli on files a local user could have added.
 
 ## Security
 

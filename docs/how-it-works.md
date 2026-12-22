@@ -23,15 +23,24 @@ IP, raw URI, host, verb, user agent, HTTP version, the client's headers and (up 
 `max_body_bytes`) the request body.
 
 When IIS's decoded path differs from the raw one (for example `%u002E`, `\`, `..`), AppSec is asked
-a second time with the decoded path, shown as `cooked_uri`, also when the first call failed.
+a second time with the decoded path, shown as `cooked_uri`, also when the first call failed (but not when
+AppSec could not be reached at all).
 
 When the decoded path has more after a segment ending in a handler extension (`.aspx`, `.asmx`,
 `.ashx`, `.axd`, `.svc`, `.cshtml`, `.vbhtml`, `.cshtm`, `.vbhtm`, `.rem`, `.soap`, `.xamlx`, `.xoml`,
-`.rules`, `.php`, `.asp`; any case), the handler runs and reads the rest as PATH_INFO
-(`/upload.aspx/a` runs `/upload.aspx`). One more call then sends the path cut after that segment, so
-rules anchored on `/upload.aspx` see it. A request can therefore take up to three AppSec calls (raw,
-decoded, handler path), all within one `appsec_timeout_ms`, so PATH_INFO requests with large bodies are
-likelier to time out (which fails closed). A block (403 or 431) from any call blocks.
+`.rules`, `.php`, `.asp`, `.dll`, `.exe`, `.cfm`, `.cfc`, `.cfml`; any case), the handler runs and reads the
+rest as PATH_INFO (`/upload.aspx/a` runs `/upload.aspx`). AppSec is then also asked about the path cut after
+each such segment (`/x.php/T.axd/z`: `/x.php` and `/x.php/T.axd`), since which one runs depends on the
+handlers mapped on the server. When a cookieless group (`/(S(x))`) is still in the path, AppSec is also asked
+about the path without it, as System.Web may run that.
+
+A request can therefore take up to seven AppSec calls: the raw path, five other spellings, and a
+[body of a recognised type](#content-type-normalization). All share one `appsec_timeout_ms`, so such requests
+with large bodies are likelier to time out (which fails closed). Ordinary requests take one. A path with more
+spellings than that is a detection (event reason `path`). A block (403 or 431) from any call blocks.
+
+A standard method in another letter case (`post`) is sent in upper case, as ASP.NET Core and MVC route it;
+events show it as sent. Headers with an empty value are forwarded.
 
 ## Verdicts
 
@@ -64,14 +73,14 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 | 1002 | AppSec failure or a bouncer failure (no memory, internal error, init failed, config file unreadable), logged at most once a minute for each outcome (passed, blocked); or inspection skipped because too many requests with a body were in progress; or a body read timed out (408 unless `log_only`); or the body could not be put back (500, also with `log_only`). |
 | 1003 | Config problem: a line that was ignored or a key set twice, the module disabled or init failed (with the Windows error code), or a warning at start that `appsec_url` uses a host name instead of an IP address or plain http to another machine. |
 | 1004 | Module started: version, active settings, number of config errors, and `appsec_check=ok` or `failed` for a test call made at start. |
-| 1005 | From the daily hub task, not the module: rules updated, or the update, config test or CrowdSec restart failed. |
-| 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). |
+| 1005 | From the daily hub task, not the module: rules updated; the update, config test or CrowdSec restart failed; or skipped, because others own or can change files in CrowdSec's `config` or `hub` folder. |
+| 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). At most 10 a minute, then the first of each client and path, up to 100. |
 | 1007 | Totals of a worker process (requests, blocked, detected, passed uninspected), every 15 minutes under traffic and when it stops. |
 | 1008 | Protection lost (AppSec cannot be reached, refuses the API key, or gave no verdict during a minute of failing requests) or restored. **Alert on it.** |
 
 - A verdict event reads `blocked[: text] reason=R ip=... request_id=... site="..." verb="..." host="..."
   uri="..." appsec_status=... appsec_us=...`. `reason` lists everything that matched: `appsec`, `charset`,
-  `multipart`, `encoding`, `body_type`, `structured`, `form_copy`, `body_limit`, `header` or
+  `multipart`, `encoding`, `body_type`, `structured`, `form_copy`, `body_limit`, `path`, `header` or
   `invalid_header`.
 - **Every value a client controls is in double quotes**, with `"`, `\`, control and non-ASCII bytes escaped, so a
   request cannot forge another field. Parse the unquoted fields before the first quote as trusted. When the
@@ -96,7 +105,10 @@ The URI is adjusted so that AppSec's Go URL parser reads it the way IIS and ASP.
 - `#` is sent as `%23` (Go would put the rest in the fragment, which is not inspected).
 
 Everything sent to AppSec in headers is 7-bit ASCII: bytes 0x80-0xFF in the URI, host, user agent
-and forwarded header values are sent as `%XX`. If WinHTTP still refuses to send a request's
+and forwarded header values are sent as `%XX`. Each control byte in those values is sent as a space, so
+`union<0x0B>select` does not reach AppSec as one word. Hop-by-hop headers (`Connection`, `Keep-Alive`,
+`Transfer-Encoding`, `TE`, `Trailer`, `Upgrade`, `Expect`, `Proxy-Connection`) are not forwarded; one with an
+unusual value is sent as `X-Client-<name>`, because the application can read it. If WinHTTP still refuses to send a request's
 headers, the request is treated as a detection (event 1000/1001), not a failure.
 
 ## Request bodies
@@ -113,13 +125,16 @@ ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `
 `Request.Query` too) join the values of a repeated name with `,`, so `id=1/*&id=*/union` is
 `1/*,*/union` to the application while AppSec sees each value alone. So for each name given more
 than once in the query string or form body, AppSec also gets one more `name=v1,v2` pair at the end
-(names compared decoded, ignoring ASCII case). AppSec's `REQUEST_URI` and the URI in its alerts
-then end with that pair.
+(names compared decoded and ignoring case; where Go and .NET disagree on case, as for U+0130 and the Kelvin
+sign, AppSec gets the join for both). Pairs without `=` are one nameless value to System.Web
+(`Request.QueryString[null]`), so two or more are sent joined as `=v1,v2`. AppSec's `REQUEST_URI` and the URI in
+its alerts then end with those pairs.
 
 System.Web's `Request.Params["id"]` joins the query string, form and cookie values of a name
 (`?id=1/*`, form `id=*/union/*`, cookie `id=*/select/*` read `1/*,*/union/*,*/select/*`). For each
-name in more than one of them, AppSec gets that joined pair too: in the form copy, or in the URI
-when there is no form body (cookie names and values `%XX`-encoded). Server
+name in more than one of them, or in more than one cookie, AppSec gets that joined pair too: in the form copy,
+or in the URI when there is no form body, also when the URL has no query string (cookie names and values
+`%XX`-encoded). Server
 variables, which `Request.Params` also holds, are not joined, and a cookie value with
 repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
 
@@ -127,7 +142,10 @@ AppSec keeps one spelling of a form name that differs only in case, chosen at ra
 `cmd=whoami&CMD=b` lost the payload most of the time. The form copy therefore writes each name in
 one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the plain name
 (`x[]=` and `[x]=` to `x`, `x[y]=` to `x.y`), so the query string and the form copy also carry the
-name it binds, and rules keyed to `x` see the value.
+name it binds, and rules keyed to `x` see the value. ASP.NET MVC binds `ids[0]` to the collection `ids` and
+`items[0].cmd` to its elements, so AppSec also gets the name without the index. For a path with a `.php` segment
+AppSec also gets the name PHP registers (`+cmd` as `cmd`, `my.param` as `my_param`), and for one with an `.asp`
+segment each pair without its stray `%` (`%S%E%LECT` is `SELECT` to classic ASP).
 
 ### Form copy size limit
 
@@ -176,6 +194,13 @@ through, while .NET may still read the payload. So a body that AppSec would read
   unclosed CDATA section; a body cut at `max_body_bytes` inside a CDATA section or inside an entity
   reference (`&am`), where AppSec drops the last text node or fails the whole document (a body cut
   inside a UTF-8 character is sent without that partial character, so it is not refused for that);
+- anything AppSec's parser (Go) fails on, before or after the root element: an end tag that closes no open
+  element, `]]>` in text, `--` in a comment, a processing instruction without a valid name, `<` in an attribute
+  value, a malformed tag, or a name outside XML 1.0 fourth edition (the names .NET accepts). `XmlSerializer` and
+  `DataContractSerializer` stop reading at the end of the root element, so they would accept such a body. A
+  second root element or text after the root is not refused: AppSec sees it;
+- a non-ASCII character directly before a `>` inside a processing instruction: ASMX reads `text/xml` without a
+  charset as us-ascii, where `<?a é>` is `<?a ??>`, a complete instruction;
 - any `<!DOCTYPE` or other `<!` declaration (an internal entity is expanded by XmlDocument, kept
   literal by AppSec);
 - an `<?xml?>` declaration with a version other than 1.0 or an encoding other than utf-8;
@@ -186,6 +211,12 @@ through, while .NET may still read the payload. So a body that AppSec would read
   HTML and then fails the whole document.
 
 The legitimate senders this blocks are in [Limits](limits.md#json-and-xml-bodies).
+
+AppSec makes no argument of a JSON member whose value is `{}` or `[]`, so a name such as `$ne` in
+`{"password":{"$ne":{}}}` would go unseen. When the path to such a member holds a name with anything but
+letters, digits, `-` and single `_`, AppSec gets a copy of the body with `"$ne":"",` in front of the member
+(once per path). When these would take the body over 1000 arguments, one member carries all unusual names. The
+application gets the original body. The copy limit of form bodies applies.
 
 ## Content-Type normalization
 
@@ -212,6 +243,9 @@ So the module rewrites, for AppSec only:
 - A form type with spaces around `/` is sent as `application/x-www-form-urlencoded` (ASP.NET Core
   and Web API 2 read `application / x-www-form-urlencoded` as a form; AppSec would see a raw body).
 
+JSON or XML under a missing or unlisted type is sent as declared and once more with its real type; so is JSON
+declared as XML ([Limits](limits.md#json-and-xml-bodies)).
+
 The application still gets the original header, but AppSec rules that match the original media
 type (say `vnd.api+json`) no longer see it.
 
@@ -228,7 +262,8 @@ ASP.NET would decode the body and the query string with a declared charset that 
 So these are treated as a detection without asking AppSec (event reason `charset AppSec cannot
 read`):
 
-- A request with a body (inspected or not, so also with `max_body_bytes: 0`) whose `Content-Type`:
+- A request with a body (inspected or not, so also with `max_body_bytes: 0`), or with any `Content-Length`
+  other than exactly `0` or any `Transfer-Encoding`, whose `Content-Type`:
   - names a charset other than `utf-8`, `us-ascii`, `iso-8859-1` or `windows-1252` (or the aliases
     `utf8`, `ascii`, `latin1`, `cp1252`). Any other label is blocked, such as `ibm037`, `utf-16`,
     `utf-7`, `UTF_8`;
@@ -247,6 +282,10 @@ read`):
   .NET's `StreamReader` and `XmlReader` decode such a body even with no charset in
   `Content-Type`. So a valid XML body declared as `Shift_JIS`, `ISO-8859-15` or any other label is
   blocked (unless `log_only`).
+
+- `us-ascii` (in `Content-Type`, `x-up-devcap-post-charset` or the XML declaration) when the inspected body holds
+  a byte over 0x7F, raw or as `%XX` in a form, or (for the two headers) the decoded query string is not valid
+  UTF-8: .NET reads every such byte as `?`, so `<%FFphp` is `<?php` to the application.
 
 A UTF-8 byte-order mark is fine.
 

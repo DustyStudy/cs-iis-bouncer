@@ -19,7 +19,7 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 
 | Version | Supported |
 |---|---|
-| `v0.4.x` and `main` | yes |
+| `v0.5.x` and `main` | yes |
 | anything older | no |
 
 ## Security model you should know about
@@ -34,7 +34,8 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   random time between 03:00 and 07:00, but an attacker who keeps sending a request AppSec blocks can
   notice when it passes. Only `ban` closes that window. The task tests the new config (`crowdsec -t`)
   every night, also when nothing changed, restarts only with a config that loads, kills CrowdSec if it does not
-  stop within 60 s, and logs event 1005 if any step fails.
+  stop within 60 s, and logs event 1005 if any step fails, or if others can change CrowdSec's `config` or `hub`
+  files (it then does nothing).
   With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
   WinHTTP failure) and when a request body cannot be read (read error, a body that ends before its
   `Content-Length`, or an allocation failure; the URI, headers and the part that arrived are still
@@ -51,15 +52,22 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   still ban a client's IP for its AppSec hits, and other bouncers enforce that.
 - An `override` with `off`, `log_only`, `allow` or a lower body limit weakens protection for its site or
   path on purpose. It is matched on the path IIS decoded; when the URL was sent in another form (dot
-  segments, `%u` escapes), a path override that weakens a setting does not apply.
+  segments, `%u` escapes, a `;` or `%2F` that can lead to another folder), a path override that weakens a
+  setting does not apply.
 - `trusted_proxies` decides whose `X-Forwarded-For` is believed. List only your own proxies, and make
   sure clients cannot reach IIS except through them if you rely on it.
 - When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read, or, above
   16 KiB, being inspected, further requests with a body get 503 (in `log_only` mode they pass
-  uninspected). Both numbers can be configured.
+  uninspected). Both numbers can be configured. A few clients cannot hold all places, but enough addresses
+  with stalled uploads can.
+- One client sending requests that are slow to inspect can make AppSec time out for others: see
+  [docs/limits.md](docs/limits.md#timeouts-and-body-size).
+- The AppSec listener is not authenticated: while CrowdSec is stopped, any local process can take its port, read
+  every request with the API key, and allow them all. See [docs/limits.md](docs/limits.md#deployment-and-trust).
 - It is a mitigation, not a patch. It cannot see attacks on http.sys itself, responses served from
   the kernel cache, query strings made by URL Rewrite (or ARR) rules, or anything past the first
-  `max_body_bytes` of a request body (event 1006; `body_limit_action: block` refuses those). See [docs/limits.md](docs/limits.md).
+  `max_body_bytes` of a request body (event 1006; `body_limit_action: block` refuses
+  those, and is what `install.ps1 -Enforce` writes into a new config). See [docs/limits.md](docs/limits.md).
 - The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
 - Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
   (x64) and a static CRT, and CI checks those flags on every build. Builds pushed to `main` and
