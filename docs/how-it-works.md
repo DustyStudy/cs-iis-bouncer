@@ -143,7 +143,8 @@ AppSec keeps one spelling of a form name that differs only in case, chosen at ra
 one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the plain name
 (`x[]=` and `[x]=` to `x`, `x[y]=` to `x.y`), so the query string and the form copy also carry the
 name it binds, and rules keyed to `x` see the value. ASP.NET MVC binds `ids[0]` to the collection `ids` and
-`items[0].cmd` to its elements, so AppSec also gets the name without the index. For a path with a `.php` segment
+`items[0].cmd` to its elements, so AppSec also gets the name without the index, and `ids` for `ids[k]`, because a
+pair `ids.index=k` makes `k` an index. For a path with a `.php` segment
 AppSec also gets the name PHP registers (`+cmd` as `cmd`, `my.param` as `my_param`), and for one with an `.asp`
 segment each pair without its stray `%` (`%S%E%LECT` is `SELECT` to classic ASP).
 
@@ -215,8 +216,8 @@ The legitimate senders this blocks are in [Limits](limits.md#json-and-xml-bodies
 AppSec makes no argument of a JSON member whose value is `{}` or `[]`, so a name such as `$ne` in
 `{"password":{"$ne":{}}}` would go unseen. When the path to such a member holds a name with anything but
 letters, digits, `-` and single `_`, AppSec gets a copy of the body with `"$ne":"",` in front of the member
-(once per path). When these would take the body over 1000 arguments, one member carries all unusual names. The
-application gets the original body. The copy limit of form bodies applies.
+(once per path). When these would take the body over 1000 arguments or Coraza's budget, one member carries all
+unusual names. The application gets the original body. The copy limit of form bodies applies.
 
 ## Content-Type normalization
 

@@ -12,7 +12,6 @@
 #include <random>
 #include <set>
 #include <sstream>
-#include <unordered_set>
 
 namespace csb {
 namespace {
@@ -1094,8 +1093,9 @@ std::string CanonicalNames(std::string_view args) {
 // ASP.NET Core MVC's jQuery value providers (form and query, on by default) read "x[]" as x and "x[f]" as x.f
 // ("[]" dropped, "[f]" with f not starting with a digit as ".f", "[0]" kept); a leading "." is the top level
 // (so "[jk]" binds jk). "&name=v" with that name for each pair it changes, so rules keyed on the name see it.
-// *indexed gets the same with the indexes left out: MVC binds "ids[0]" as an element of ids and "items[0].cmd" as an
-// element's cmd, and with a pair "ids.index=k" also "ids[k]" (any "index" adds the name without its "[f]"s).
+// *indexed gets the names that keep an index, and those with the indexes left out: MVC binds "ids[0]" as an element of
+// ids and "items[0].cmd" as an element's cmd, and with a pair "ids.index=k" also "ids[k]": the name without its "[f]"s.
+// That pair can be in the other of query and form, so only nested names ("x[a][b]", mostly jQuery's) need one in args.
 std::string JQueryArgs(std::string_view args, std::string* indexed) {
     std::string out;
     auto each = [args](auto f) {
@@ -1127,8 +1127,8 @@ std::string JQueryArgs(std::string_view args, std::string* indexed) {
         for (std::string* name : {&mvc, &flat, &bare}) {
             *name += key.substr(pos);
             if (!name->empty() && (*name)[0] == '.') name->erase(0, 1);
-            if (name->empty() || *name == key || (name != &mvc && *name == mvc) || (name == &bare && (!anyIndex || bare == flat))) continue;
-            std::string& to = name == &mvc ? out : *indexed;
+            if (name->empty() || *name == key || (name != &mvc && *name == mvc) || (name == &bare && (bare == flat || (!anyIndex && key.find("][") != std::string::npos)))) continue;
+            std::string& to = name == &mvc && mvc.find('[') == std::string::npos ? out : *indexed;
             to += '&';
             PctEncode(&to, *name);
             to.append("=").append(value);
@@ -1255,18 +1255,21 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
 size_t Pairs(std::string_view extra) { return static_cast<size_t>(std::count(extra.begin(), extra.end(), '&')); }
 
 // The aliases ("&name=v...") for a request with have other arguments: each apart, or, when AppSec's limit of 1000
-// would refuse the request for them, one per name with its values joined, or none.
+// would refuse the request for them, one per name with its values joined, then without the names that keep an index, or
+// none (all: every name, also over the limit).
 // shortcut: padding to about 1000 arguments hides them from AppSec, refuse such requests if a rule must have them.
-std::string FitAliases(const std::string& aliases, size_t have) {
+std::string FitAliases(const std::string& aliases, size_t have, bool all = false) {
     auto fits = [have](const std::string& s) { return have + Pairs(s) <= 1000; };
     if (aliases.empty() || fits(aliases)) return aliases;
-    std::string joined;
+    std::string joined, plain;
     EachRepeated({std::string_view(aliases).substr(1)}, 1, [](const Arg& a) { return GoLower(DecodeName(a.name)); },
-                 [&joined](size_t count, const auto& nth) {
+                 [&](size_t count, const auto& nth) {
+                     const size_t at = joined.size();
                      joined.append("&").append(nth(0).first.name).append("=");
                      for (size_t i = 0; i < count; ++i) joined.append(i ? "," : "").append(nth(i).first.value);
+                     if (nth(0).first.name.find("%5B") == std::string_view::npos) plain.append(joined, at);
                  });
-    return fits(joined) ? joined : std::string();
+    return all || fits(joined) ? joined : fits(plain) ? plain : std::string();
 }
 
 // What applications read in args (raw before EscapeStrayPercent) besides its pairs one by one: repeated names joined,
@@ -1277,12 +1280,12 @@ std::string AliasArgs(std::string_view raw, std::string_view args, unsigned scri
                       std::string* optional) {
     std::string indexed;
     std::string out = JoinRepeated({args}, 1, optional);
-    out += JQueryArgs(args, &indexed);
+    const size_t have = Pairs(args) + 1 + Pairs(params) + Pairs(*optional);
+    out += FitAliases(JQueryArgs(args, &indexed), have + Pairs(out), true);
     if (script & kScriptAsp) {
         const std::string asp = EscapePercent(raw, escapeHash, "");
         if (asp != args) out += NewPairs(asp + RepeatedArgs(asp), std::string(args) + out);
     }
-    const size_t have = Pairs(args) + 1 + Pairs(params) + Pairs(*optional);
     if (script & kScriptPhp) {
         const std::string php = PhpArgs(args);
         out += FitAliases(php + JQueryArgs(php, &indexed), have + Pairs(out));
@@ -1802,7 +1805,7 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
             if (step == 2) return JoinParams(queryArgs, f, headers, true);
             std::string indexed;
             std::string names = JQueryArgs(f, &indexed);
-            if (step == 1) return names;
+            if (step == 1) return FitAliases(names, sentFields, true);
             names.clear();
             if (script & kScriptPhp) {
                 const std::string php = PhpArgs(f);
@@ -1911,6 +1914,7 @@ struct JsonNames {
     std::vector<std::pair<size_t, size_t>> hidden;  // the keys (start and end, quotes included) to repeat, each path once
     std::vector<std::string_view> odd;              // every name that is not plain, without its quotes
     size_t entries = 0;                             // values and arrays: at least what counts towards SecArgumentsLimit
+    bool merge = false;                             // with a member per path the copy could exceed Coraza's budget
 };
 bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) {
     const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
@@ -1922,9 +1926,9 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
     };
     std::vector<Level> stack;
     std::string names;  // the current path without array indexes
-    std::unordered_set<std::string> seen;
-    size_t key = 0, keyEnd = 0;
-    bool odd = false;
+    std::set<std::string> seen;  // std::hash is not seeded: in a hash set, a client can make every name collide
+    size_t key = 0, keyEnd = 0, looked = 0;
+    bool odd = false, any = false;
     auto plain = [](std::string_view k) {
         return std::all_of(k.begin(), k.end(), [](char c) { return IsAlnum(c) || c == '-' || c == '_'; }) &&
                k.find("__") == std::string_view::npos;  // __proto__
@@ -1956,9 +1960,10 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
             if (!opened) {  // empty: no entry
                 ++i;
                 stack.pop_back();
-                if (odd && stack.back().object) {  // JsonCopy adds one; each counts, which bounds the lookups too
-                    total += path;
-                    if (found && total <= budget && seen.insert(names).second) found->hidden.push_back({key, keyEnd});
+                if (odd && stack.back().object) {  // JsonCopy adds the first; more only while they fit, which bounds the lookups
+                    (any ? looked : total) += path;
+                    if (found && (!any || total + looked <= budget) && seen.insert(names).second) found->hidden.push_back({key, keyEnd});
+                    any = true;
                 }
             }
         } else {
@@ -1973,6 +1978,7 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
         // After a value: ',' or the container's end, which is itself a value of the level above.
         while (!opened) {
             if (total > budget) return true;
+            if (found) found->merge = total + looked > budget;
             ws();
             if (stack.empty()) return i != n;
             if (i == n) return !truncated;
@@ -2302,8 +2308,8 @@ bool JsonCopy(const std::string& contentType, std::string_view body, bool trunca
         found.hidden.empty())
         return true;
     const auto& hidden = found.hidden;
-    if (found.entries + hidden.size() > 1000) {
-        // Apart they would take the body over SecArgumentsLimit: every unusual name once, in one member.
+    if (found.merge || found.entries + hidden.size() > 1000) {
+        // Apart they would take the body over SecArgumentsLimit or the budget: every unusual name once, in one member.
         std::sort(found.odd.begin(), found.odd.end());
         found.odd.erase(std::unique(found.odd.begin(), found.odd.end()), found.odd.end());
         std::string member = "\"";

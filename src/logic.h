@@ -151,9 +151,9 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 // The copy of a strict JSON body AppSec inspects. Coraza makes no argument of a member whose value is {} or [], so
 // for {"password":{"$ne":{}}} no rule sees "$ne": such a member gets "name":"", in front of it (last wins in .NET's
 // parsers and schema checks), once per path (array indexes aside), when its path has a name that is not plain: letters,
-// digits, '-' and single '_'. When those members would take the body over AppSec's limit of 1000 arguments, one member
-// carries all the unusual names, joined with ','. *out stays empty when there is nothing to add. False when the copy
-// would be over limit.
+// digits, '-' and single '_'. When those members would take the body over AppSec's limit of 1000 arguments or 8x its size
+// flattened, one member carries all the unusual names, joined with ','. *out stays empty when there is nothing to add.
+// False when the copy would be over limit.
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out);
 
 // The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
@@ -248,8 +248,9 @@ bool UnsafeStructuredBody(const std::string& contentType, std::string_view body,
 // raw stream parses it anyway, and AppSec should too. Also JSON under an XML type, which no XML reader takes. Else "":
 // AppSec is asked about the body as sent only. Never a detection. body: the whole body (one cut short is not complete
 // JSON); loses its UTF-8 byte-order mark when recognised.
-// shortcut: lenient JSON, malformed XML, over 1000 values and a cut body under such a type, and JSON declared as a form,
-// stay raw text to AppSec, detect them if a client uses it.
+// shortcut: whatever UnsafeStructuredBody refuses under its own type (lenient JSON, deep arrays, malformed XML, but also a
+// DOCTYPE, text split by a comment, a <br> or <param> with an end tag), over 1000 values, a cut body, and JSON declared
+// as a form stay raw text to AppSec, without an event, detect them if a client uses it.
 std::string SniffBodyType(const std::string& contentType, std::string_view* body);
 
 // The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer

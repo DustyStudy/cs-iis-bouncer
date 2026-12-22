@@ -74,11 +74,16 @@ points; this page has all of them.
   later**. The [joined pairs](how-it-works.md#repeated-names) count too, so a form or query string
   just under 1000 arguments with repeated names can cross it (blocked on 1.8.3; on older versions
   the joined pairs are lost). A `pre_eval` hook that allows `too_many_args` has the same effect.
-  The aliases for indexed names (`ids[0]`) and, on `.php` paths, PHP names are joined per name, or left out,
-  when they would take a request over 1000 arguments. The names of empty JSON members then go in one member,
-  joined with commas, so a rule that compares a whole name misses them. The aliases of indexed names and the join
+  The aliases for bracketed names (`ids[]`, `rows[0][qty]`) and, on `.php` paths, PHP names are joined per name when
+  they would take a request over 1000 arguments; those for indexed and PHP names are left out when that is not
+  enough. A name with a text key (`perm[read]`, bound as `perm.read`) always counts twice, so more than about 500
+  different ones are refused. The names of empty JSON members go in one member, joined with commas, when one each
+  would take the body over 1000 arguments or over Coraza's budget (many of them under long names): a rule that
+  compares a whole name then misses them. The aliases of indexed names and the join
   of pairs without a name are also left out when they would push the form copy over its limit. A client can cause
   any of these by padding.
+- MVC also binds `lists[k][0]` to `lists` when a pair `lists.index=k` exists. AppSec gets that name only when both
+  pairs are in the query string, or both in the form.
 - A value that `Request.Params["x"]` or `Request["x"]` reads from a single cookie is not given to AppSec as an
   argument, only as a cookie: rules keyed to an argument name do not see it there. Repeated cookies, and names
   also in the query or form, are joined and sent as arguments.
@@ -198,10 +203,14 @@ when:
 - it has more than 1000 values (CrowdSec 1.8.3 would block it as JSON);
 - it is longer than `max_body_bytes`;
 - it is lenient JSON (single quotes, comments, a trailing record separator) or malformed XML;
+- it is valid, but would be refused under its own type (see the list above): XML with a `DOCTYPE`, with text split
+  by a comment or CDATA, or with an element such as `<br></br>` or `<param>1</param>`; or JSON over Coraza's budget,
+  for example about 70 nested arrays;
 - or it is declared as `application/x-www-form-urlencoded`, as `curl -d` does by default: that is inspected as a
   form.
 
-If a handler reads JSON or XML from the raw stream, let it accept only `application/json` or `application/xml`.
+No event is logged for these, and a client can choose any of them. If a handler reads JSON or XML from the raw
+stream, let it accept only `application/json` or `application/xml`.
 The additional call uses the decoded path, not each handler path, so a rule that needs both a cut path (`/x.ashx`
 of `/x.ashx/a`) and a JSON field does not match such a body.
 

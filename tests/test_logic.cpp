@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <set>
 
 #include "../src/logic.h"
 
@@ -486,12 +487,15 @@ int main() {
         CHECK(copy("a&A=1") == "a&a=1" && copy("id=1") == "id=1");
         // ASP.NET Core's jQuery names: x[] and [x] bind x, x[y] binds x.y; indexes and malformed names stay.
         CHECK(copy("jk[]=1") == "jk[]=1&jk=1" && copy("jk%5B%5D=1") == "jk%5B%5D=1&jk=1" && copy("[jk]=1") == "[jk]=1&jk=1");
-        CHECK(copy("a[b]=1") == "a[b]=1&a.b=1" && copy("a[b=1") == "a[b=1" && copy(".x=1") == ".x=1");
+        CHECK(copy("a[b]=1") == "a[b]=1&a.b=1&a=1" && copy("a[b=1") == "a[b=1" && copy(".x=1") == ".x=1");
         // MVC binds ids[0] to the collection ids, items[0].cmd to its elements' cmd; after an "ids.index" any key does.
         CHECK(copy("ids[0]=1&ids%5B1%5D=2") == "ids[0]=1&ids%5B1%5D=2&ids=1&ids=2");
         CHECK(copy("items[0].cmd=1") == "items[0].cmd=1&items.cmd=1" && copy("[0].cmd=1") == "[0].cmd=1&cmd=1" && copy("[0]=1") == "[0]=1");
         CHECK(copy("m[0][1]=1") == "m[0][1]=1&m=1" && copy("i[0][n]=1") == "i[0][n]=1&i%5B0%5D.n=1&i.n=1");
         CHECK(copy("ids.Index=k&ids[k]=1") == "ids.Index=k&ids[k]=1&ids.k=1&ids=1");
+        // That pair can be in the URL and the element in the form, or the other way around. jQuery's nested names stay.
+        CHECK(copy("items[k].cmd=1") == "items[k].cmd=1&items.k.cmd=1&items.cmd=1" && copy("ids[k]=1") == "ids[k]=1&ids.k=1&ids=1");
+        CHECK(copy("c[0][s][v]=1") == "c[0][s][v]=1&c%5B0%5D.s.v=1&c.s.v=1" && copy("c[a][b]=1") == "c[a][b]=1&c.a.b=1");
         // An "index" of something else takes no property's name away.
         CHECK(copy("items[0][cmd]=1&index=1") == "items[0][cmd]=1&index=1&items%5B0%5D.cmd=1&items.cmd=1&items=1");
         {  // a grid of 1000 fields: aliases joined by name, so that AppSec does not refuse it for its arguments
@@ -502,6 +506,19 @@ int main() {
             std::string wide;  // no room even for those
             for (int i = 0; i < 995; ++i) wide += (i ? "&c" : "c") + std::to_string(i) + "[0]=1";
             CHECK(copy(wide.c_str()) == wide);
+            // jQuery's names for a long list or a grid do not take it over 1000 arguments either.
+            std::string ids = "x=1", rows = "x=1", pad = "x=1";
+            for (int i = 0; i < 600; ++i) {
+                ids += "&ids%5B%5D=7";
+                rows += "&rows[" + std::to_string(i) + "][qty]=7";
+                pad += "&p[k" + std::to_string(i) + "]=1";
+            }
+            const std::string list = copy(ids.c_str()), table = copy(rows.c_str());
+            CHECK(std::count(list.begin(), list.end(), '&') == 602 && Has(list, "&ids=7,7,"));
+            CHECK(std::count(table.begin(), table.end(), '&') == 601 && Has(table, "&rows.qty=7,7,"));
+            CHECK(Has(copy(rows.substr(0, rows.find("&rows[300]")).c_str()), "&rows%5B299%5D.qty=7&rows.qty=7"));
+            // Padding does not take the name of cmd[] away.
+            CHECK(Has(copy((pad + "&cmd[]=id").c_str()), "&cmd=id"));
             // Nor do they push a form that fits over the limit.
             CHECK(FormCopy("ids[0]=" + std::string(1000, 'x'), "", {}, 1500, &out) && out == "ids[0]=" + std::string(1000, 'x'));
         }
@@ -1242,12 +1259,44 @@ int main() {
         CHECK(JsonCopy("text/json", "{\"$\":{}}", false, 15, &out) && out.size() == 15);
         out.clear();
         CHECK(!JsonCopy("text/json", "{\"$\":{}}", false, 14, &out) && out.empty());
-        // Linear: a long name over many small records is refused like other JSON that flattens to over 8x its size.
+        // Linear: a long name over many small records is looked up only while its paths fit AppSec's budget.
         const std::string small = "{\"a\":[]},", longName(200000, '$');
         std::string wide = "{\"" + longName + "\":[";
         for (int k = 0; k < 50000; ++k) wide += small;
-        CHECK(Seconds([&] { CHECK(UnsafeStructuredBody("application/json", wide + "{}]}", false) && JsonCopy("application/json", wide + "{}]}", false, 1 << 22, &out)); }) < 5);
-        CHECK(out.empty());
+        CHECK(Seconds([&] { CHECK(!UnsafeStructuredBody("application/json", wide + "{}]}", false) && JsonCopy("application/json", wide + "{}]}", false, 1 << 22, &out)); }) < 5);
+        CHECK(out.size() == wide.size() + 4 + longName.size() + 6);  // the name once
+        // Many empty lists under long names are fine for AppSec, so not refused; their paths would not be: one member.
+        std::string roles;
+        for (int k = 0; k < 150; ++k) roles += (k ? ",\"r" : "\"r") + std::to_string(k) + "\":[]";
+        const std::string url = "https://example.com/identity/claims/department/finance/region/emea";
+        CHECK(Has(copy("{\"acl\":{\"" + url + "\":{" + roles + "}}}"), "{\"" + url + "\":\"\",\"r0\":[],"));
+        // Linear too for names that share the low 20 bits of std::hash (FNV-1a, not seeded): "\0$", 4 characters, and the
+        // 3 that take that state to 0, from a table built backwards.
+        {
+            const char* const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            const size_t mask = (1 << 20) - 1, prime = sizeof(size_t) == 8 ? 0x1B3 : 0x193;  // its low 20 bits
+            size_t inverse = 1;
+            for (int k = 0; k < 5; ++k) inverse = (inverse * (2 - prime * inverse)) & mask;
+            std::vector<std::string> need(mask + 1);
+            for (int k = 0; k < 64 * 64 * 64; ++k) {
+                const std::string tail = {abc[k & 63], abc[(k >> 6) & 63], abc[k >> 12]};
+                size_t state = 0;
+                for (int at = 2; at >= 0; --at) state = ((state * inverse) & mask) ^ static_cast<unsigned char>(tail[at]);
+                need[state] = tail;
+            }
+            std::string clash = "{";
+            std::set<size_t> hashes;
+            for (int k = 0; k < 64 * 64 * 64 * 64 && clash.size() < 1 << 20; ++k) {
+                const std::string name = {'\0', '$', abc[k & 63], abc[(k >> 6) & 63], abc[(k >> 12) & 63], abc[k >> 18]};
+                const std::string& tail = need[std::hash<std::string>()(name) & mask];
+                if (tail.empty()) continue;
+                clash += "\"" + name.substr(1) + tail + "\":{},";
+                hashes.insert(std::hash<std::string>()(name + tail) & mask);
+            }
+            CHECK(clash.size() >= 1 << 20 && hashes.size() == 1);
+            clash += "\"z\":1}";
+            CHECK(Seconds([&] { CHECK(JsonCopy("application/json", clash, false, 1 << 22, &out)); }) < 5);
+        }
         std::string ids = "{";  // a map of 5000 e-mail addresses to empty lists
         for (int k = 0; k < 5000; ++k) ids += "\"user" + std::to_string(k) + "@example.com\":[],";
         CHECK(!UnsafeStructuredBody("application/json", ids + "\"z\":1}", false));
@@ -1274,7 +1323,8 @@ int main() {
             CHECK(sniff(ct, "\xEF\xBB\xBF" + j) == "application/json" && sniff(ct, "\xEF\xBB\xBF" + x) == "application/xml");  // .NET skips the mark
             // Not JSON or XML that AppSec's parsers read (or neither): as sent, and never a detection.
             for (const char* other : {"", " ", "hello", "a=1&b={}", "12", "\"x\"", "{'a':1}", "{a:1}", "{\"a\":1}\x1E", "{\"a\":1}\n{\"b\":2}", "[link](x)",
-                                  "\xEF\xBB\xBF", "\xEF\xBB\xBF{'a':1}", "\xEF\xBB\xBF\xEF\xBB\xBF{}", "<3 you", "<!DOCTYPE html><p>x</p>", "<p>a<br>b</p>", "<a>x</a></b>", "{\"a\":1"}) {
+                                  "\xEF\xBB\xBF", "\xEF\xBB\xBF{'a':1}", "\xEF\xBB\xBF\xEF\xBB\xBF{}", "<3 you", "<!DOCTYPE html><p>x</p>", "<p>a<br>b</p>", "<a>x</a></b>", "{\"a\":1",
+                                  "<!DOCTYPE a><a>x</a>", "<a><q>x</q><param>1</param></a>"}) {
                 CHECK(sniff(ct, other).empty());
                 CHECK(!UnsafeStructuredBody(ct, other, false));
             }
@@ -1500,6 +1550,14 @@ int main() {
             };
             CHECK(count(copy(grid + end)) == 999 && count(copy(grid + fld("x", "1") + end, "Id=5")) == 503);
             CHECK(MultipartCopy(ct, dotted + end, false, "", {}, 1 << 20, &out, kScriptPhp) && out.empty());
+            std::string ids, rows;  // jQuery's names for a long list and a grid
+            for (int i = 0; i < 600; ++i) {
+                ids += fld("ids[]", "7");
+                rows += fld("rows[" + std::to_string(i) + "][qty]", "7");
+            }
+            const std::string list = copy(ids + end), table = copy(rows + end);
+            CHECK(count(list) == 602 && Has(list, "name=\"ids\"\r\n\r\n7,7,"));
+            CHECK(count(table) == 601 && Has(table, "name=\"rows.qty\"\r\n\r\n7,7,"));
         }
         CHECK(copy(fld("a", "1") + end, "", {{"Cookie", "s=1; s=2"}}).empty());  // that join is in the URI
         CHECK(copy(hpp + "--b1\r\nContent-Dispo", "", {}, true).find(fld("id", "1/*,*/union/*,*/select 1")) == 0);
