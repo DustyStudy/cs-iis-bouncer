@@ -21,7 +21,7 @@ $AppCmd = "$env:windir\system32\inetsrv\appcmd.exe"
 $Cfg = Join-Path $env:ProgramData 'CrowdSec\bouncers\crowdsec-iis-bouncer.yaml'
 $Pool = 'CsSoak'
 $Dir = 'C:\cs-proof\soak'
-$Page = 'http://127.0.0.1/soak/a.htm'
+$Page = 'http://localhost/soak/a.htm'  # a numeric host or an odd charset costs points in the OWASP core rule set
 $Xss = "${Page}?q=%3Cscript%3Ealert(1)%3C/script%3E"
 
 Add-Type -ReferencedAssemblies System.Net.Http -TypeDefinition @'
@@ -51,8 +51,8 @@ public static class LoadGen {
         if (kind == 0) return new HttpRequestMessage(HttpMethod.Get, page + "?n=" + n);
         if (kind == 1) return new HttpRequestMessage(HttpMethod.Get, page + "?q=%3Cscript%3Ealert(1)%3C/script%3E");
         var m = new HttpRequestMessage(HttpMethod.Post, page);
-        if (kind == 2) m.Content = new StringContent("name=anna&city=oslo&note=" + new string('x', 2000), Encoding.ASCII, Form);
-        else if (kind == 4) m.Content = new StringContent(Hpp, Encoding.ASCII, Form);
+        if (kind == 2) m.Content = new StringContent("name=anna&city=oslo&note=" + new string('x', 2000), Encoding.UTF8, Form);
+        else if (kind == 4) m.Content = new StringContent(Hpp, Encoding.UTF8, Form);
         else {
             m.Content = new ByteArrayContent(Encoding.ASCII.GetBytes(
                 "--b1\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\na\r\n--b1\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\nb\r\n--b1--\r\n"));
