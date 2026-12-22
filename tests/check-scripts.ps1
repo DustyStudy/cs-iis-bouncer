@@ -77,7 +77,7 @@ else {
 # 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
 $fns = @{}
 foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
-    'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor') {
+    'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor', 'Get-UntrustedItem') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -281,7 +281,7 @@ if ($trig.Count -eq 1 -and $trig[0].Extent.Text -match '-RandomDelay \(New-TimeS
 else { $fail++; 'FAIL install.ps1 hub task needs one trigger with -RandomDelay and one action running the full powershell.exe path' }
 # SYSTEM runs the hub script: folder and script get the admin-only ACL. It tests the config before a restart and logs a failed one.
 $hubAt = $iText.IndexOf('$hubTouched = $true')
-if ($iText.IndexOf('Set-LockedAcl $InstallDir -Directory') -in 0..$hubAt -and $iText.IndexOf('Set-LockedAcl $hubScript') -gt $hubAt -and
+if ($iText.IndexOf('Set-LockedAcl $InstallDir -Directory') -in 0..$hubAt -and $iText.IndexOf('Set-LockedAcl $hubScript -AdminOnly') -gt $hubAt -and
     $iText.IndexOf('Set-LockedAcl $hubScript') -lt $iText.LastIndexOf('Register-ScheduledTask -TaskName') -and
     $iText.IndexOf('& ''$Crowdsec'' -c ''$CrowdsecConfig'' -t *> `$null') -in ($hubAt + 1)..$iText.IndexOf('`$svc.Stop()') -and
     $iText.IndexOf('if (`$LASTEXITCODE -ne 0) { Stop-WithEvent ''crowdsec -t rejects') -in ($hubAt + 1)..$iText.IndexOf('`$svc.Stop()') -and
@@ -299,9 +299,25 @@ $getTask = $top | Where-Object { $_ -is [System.Management.Automation.Language.T
 $ownIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq "`$oldTask -and `$oldTask.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18'" -and $_.Clauses[0].Item2.Extent.Text -match '^\{ throw ' }
 $txStart = ($top | Where-Object { $_.Extent.Text -eq '$installed = $false' } | Select-Object -First 1).Extent.StartOffset
 if ($getTask -and $ownIf -and $getTask.Extent.StartOffset -lt $ownIf.Extent.StartOffset -and $ownIf.Extent.EndOffset -lt $txStart -and
-    @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' -and $_.Extent.Text -match '-Force:\(\[bool\]\$oldTask\) \| Out-Null$|-Force:\(\[bool\]\$oldTask\)$' }).Count -eq 1 -and
-    @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' }).Count -eq 1) { 'ok   install.ps1 refuses an existing hub task that does not run as SYSTEM' }
-else { $fail++; 'FAIL install.ps1 must refuse an existing non-SYSTEM hub task and use -Force only over the SYSTEM task it checked' }
+    @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' -and $_.Extent.Text -match '-Force' }).Count -eq 0) { 'ok   install.ps1 refuses an existing hub task that does not run as SYSTEM' }
+else { $fail++; 'FAIL install.ps1 must refuse an existing non-SYSTEM hub task and never register over a task (-Force)' }
+# An update in place keeps the rights of whoever created the old task: it is removed first, and put back by the rollback if the new one fails.
+$regAll = @($cmds | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' })
+$swap = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$oldTask' -and $n.Extent.Text -match 'Export-ScheduledTask' }, $true)
+$back = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$oldTaskXml' }, $true)
+$got = if ($regAll.Count -eq 2 -and $swap -and $back) {
+    $steps = $swap.Extent.Text + "`n" + $regAll[0].Extent.Text + "`n`$oldTaskXml = `$null"
+    foreach ($c in @('upgrade', $true, 'none'), @('first install', $false, 'none'), @('register fails', $true, 'new'), @('unregister fails', $true, 'un'), @('put back fails', $true, 'both')) {
+        & { $oldTask = $c[1]; $mode = $c[2]; $TaskName = 't'; $oldTaskXml = $null; $failed = @(); $action = $trigger = 1; $script:log = @()
+            function Export-ScheduledTask { 'oldxml' }
+            function Unregister-ScheduledTask { if ($mode -eq 'un') { throw 'x' }; $script:log += 'un' }
+            function Register-ScheduledTask { param($TaskName, $TaskPath, $Action, $Trigger, $User, $RunLevel, $Xml, $ErrorAction) if (($mode -eq 'new' -and -not $Xml) -or $mode -eq 'both') { throw 'x' }; $script:log += "reg$Xml-$User-$ErrorAction" }
+            try { . ([scriptblock]::Create($steps)) } catch { $script:log += 'threw' }
+            . ([scriptblock]::Create($back.Extent.Text)) 3>$null
+            "$($c[0])=$($script:log -join ' ') $($failed.Count)" }
+    } }
+if (($got -join ';') -eq 'upgrade=un reg-SYSTEM-Stop 0;first install=reg-SYSTEM-Stop 0;register fails=un threw regoldxml-SYSTEM-Stop 0;unregister fails=threw 0;put back fails=un threw 1') { 'ok   install.ps1 replaces its old hub task with a new one and puts it back on rollback' }
+else { $fail++; "FAIL install.ps1 hub task swap: $($got -join ';')" }
 # Cmdlets of modules not loaded yet are looked up on PATH before autoloading: both scripts and the hub script set a
 # System32-only PATH before any command, and no param default runs a command.
 $pathLine = "`$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'"
@@ -460,6 +476,11 @@ else {
         if ($ok) { "ok   Set-LockedAcl -Directory:$dir gives IIS_IUSRS no inheritable access" }
         else { $fail++; "FAIL Set-LockedAcl -Directory:${dir}: $($rules | ForEach-Object { "$($_.IdentityReference) $($_.InheritanceFlags)" })" }
     }
+    # The hub script: an app pool that may read it can hold it open without sharing, and the daily task could not start.
+    $script:lockedAcl = $null
+    try { Set-LockedAcl 'x' -AdminOnly } catch { Write-Verbose "$_" }
+    $ids = if ($script:lockedAcl) { @($script:lockedAcl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }) }
+    if (($ids -join ',') -eq 'S-1-5-18,S-1-5-32-544') { 'ok   Set-LockedAcl -AdminOnly leaves out IIS_IUSRS' } else { $fail++; "FAIL Set-LockedAcl -AdminOnly: $($ids -join ',')" }
     Remove-Item function:Set-Acl
 }
 $reg = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Register-ScheduledTask' }, $true)
@@ -818,15 +839,57 @@ $got = Get-OtherBouncer "name,ip,revoked,last_pull,type,version,auth_type`ncrowd
 if (($got -join ',') -eq 'fw' -and -not (Get-OtherBouncer '')) { 'ok   install.ps1 finds other bouncers in cscli''s list' } else { $fail++; "FAIL Get-OtherBouncer: $($got -join ',')" }
 # IIS stops for the whole server: said before it happens.
 if ($iText -match "Write-Warning 'Stopping IIS on the whole server[^\r\n]*\r?\n[^\r\n]*\r?\n\s*& \`$IisReset /stop") { 'ok   install.ps1 warns before it stops IIS' } else { $fail++; 'FAIL install.ps1 must warn right before iisreset /stop' }
+# cscli and crowdsec run elevated with what is in CrowdSec's folders, where any user can add files: Get-UntrustedItem names what an
+# administrator did not put there. The folders get ProgramData's default entries, with the current user for Administrators.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function New-CrowdsecTree([string]$At) {
+    New-Item -ItemType Directory $At | Out-Null
+    $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetAccessRuleProtection($true, $false)
+    foreach ($e in @($me, 'FullControl', 'ContainerInherit, ObjectInherit', 'None'), @('S-1-3-0', 'FullControl', 'ContainerInherit, ObjectInherit', 'InheritOnly'),
+        @('S-1-5-32-545', 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None'), @('S-1-5-32-545', 'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes', 'ContainerInherit', 'None')) {
+        $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$e[0], $e[1], $e[2], $e[3], 'Allow'))) }
+    Set-Acl -LiteralPath $At -AclObject $a
+    New-Item -ItemType Directory "$At\config\collections", "$At\hub\collections" | Out-Null
+    foreach ($f in 'config\config.yaml', 'config\acquis.yaml', 'hub\.index.json', 'hub\collections\a.yaml') { Set-Content -LiteralPath "$At\$f" 'x' }
+}
+function Add-UserWrite([string]$File) { $a = Get-Acl -LiteralPath $File; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'WriteData', 'Allow'))); Set-Acl -LiteralPath $File -AclObject $a }
+if ($fns['Get-UntrustedItem']) {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "cs-$([guid]::NewGuid())"
+    New-CrowdsecTree $tmp
+    $dirs = "$tmp\config", "$tmp\hub", "$tmp\none"
+    $gotOther = @(Get-UntrustedItem $dirs | ForEach-Object { $_.Replace($tmp, '') -replace ' \(S-.*\)$', '' })
+    $elevated = (Get-Acl -LiteralPath "$tmp\config").GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me  # then the owner is Administrators
+    . ([scriptblock]::Create($fns['Get-UntrustedItem'].Extent.Text.Replace("'S-1-5-32-544'", "'S-1-5-32-544', '$me'")))
+    $gotClean = @(Get-UntrustedItem $dirs)
+    Add-UserWrite "$tmp\hub\collections\a.yaml"
+    Set-Content -LiteralPath "$tmp\config\config.yaml.local" 'x'; Add-UserWrite "$tmp\config\config.yaml.local"
+    cmd /c "mklink /J `"$tmp\config\loop`" `"$tmp\config`"" | Out-Null  # listed as an item, not followed
+    $gotBad = @(Get-UntrustedItem $dirs | ForEach-Object { $_.Replace($tmp, '') } | Sort-Object)
+    # Everything there belongs to the current user: with that user not trusted, the two folders themselves are named.
+    if (($elevated -or ($gotOther | Sort-Object) -join ',' -eq '\config,\hub') -and $gotOther -and -not $gotClean -and
+        ($gotBad -join ',') -eq '\config\config.yaml.local (S-1-5-32-545),\hub\collections\a.yaml (S-1-5-32-545)') { 'ok   Get-UntrustedItem passes a normal CrowdSec tree and names what others own or can change' }
+    else { $fail++; "FAIL Get-UntrustedItem: other owner '$($gotOther -join ',')', normal '$($gotClean -join ',')', planted '$($gotBad -join ',')'" }
+    cmd /c "rmdir `"$tmp\config\loop`""
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+}
+# install.ps1 refuses them only when cscli would run with them: to create the key, or daily.
+$csIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match '^\$csUntrusted -and ' -and $_.Clauses[0].Item2.Extent.Text -match '^\{\s*throw ' }
+$got = if ($csIf) { foreach ($c in @('x', $false, '', $true), @('x', $true, '', $false), @('x', $true, 'k', $false), @('x', $true, '', $true), @('', $false, '', $false)) {
+    $csUntrusted = @($c[0] | Where-Object { $_ }); $NoHubTask = $c[1]; $ApiKeyFile = $c[2]; $haveConfig = $c[3]; [int][bool](& ([scriptblock]::Create($csIf.Clauses[0].Item1.Extent.Text))) } }
+if (($got -join '') -eq '11000' -and $csIf.Extent.EndOffset -lt $firstChange -and $iText -match '\(Test-Path \$Cscli\) -and -not \$csUntrusted\)') { 'ok   install.ps1 refuses untrusted files in CrowdSec''s folders before anything changes' }
+else { $fail++; "FAIL install.ps1 must refuse untrusted files in CrowdSec's folders when it will run cscli: $($got -join '')" }
 # The hub script itself, against stand-ins for cscli, crowdsec, the service and the event log. cscli writes to stderr, as the real one.
 $hubStr = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match 'function Stop-WithEvent' }, $true))
 if ($hubStr.Count -ne 1) { $fail++; 'FAIL install.ps1: hub script text not found' }
 else {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "hub $([guid]::NewGuid())"
     New-Item -ItemType Directory $tmp | Out-Null
-    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@exit /b 0'
+    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%2"=="update" if "%HUBNEW%"=="plant" copy "%~dp0planted" "%~dp0cs\config\config.yaml.local" >nul & icacls "%~dp0cs\config\config.yaml.local" /grant *S-1-5-32-545:W >nul', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@exit /b 0'
     Set-Content "$tmp\crowdsec.cmd" -Encoding Ascii '@echo level=fatal 1>&2', '@exit /b %BADCFG%'
-    $Cscli = "$tmp\cscli.cmd"; $Crowdsec = "$tmp\crowdsec.cmd"; $CrowdsecConfig = 'c.yaml'
+    New-CrowdsecTree "$tmp\cs"
+    Set-Content "$tmp\planted" 'x'
+    $Cscli = "$tmp\cscli.cmd"; $Crowdsec = "$tmp\crowdsec.cmd"; $CrowdsecConfig = "$tmp\cs\config\config.yaml"; $CrowdsecDirs = "$tmp\cs\config", "$tmp\cs\hub"
+    # Get-UntrustedItem is the copy above, which takes the current user for an administrator.
     Set-Content "$tmp\hub.ps1" -Encoding UTF8 (& ([scriptblock]::Create($hubStr[0].Extent.Text)))
     Set-Content "$tmp\run.ps1" -Encoding Ascii @'
 param($HubFail, $HubNew, $BadCfg, $Svc)
@@ -856,7 +919,9 @@ exit $LASTEXITCODE
         @('upgrade fails', 'upgrade 0 0 ok', '1 EVENT 1005 Error cscli hub upgrade'),
         @('list fails', 'list 0 0 ok', '1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list'),
         @('bad config, no change', 'none 0 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
-        @('bad config, new rules', 'none 1 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'))
+        @('bad config, new rules', 'none 1 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
+        @('a user adds config.yaml.local during the update', 'none plant 0 ok', '1 EVENT 1005 Error skipped, because others'),
+        @('a user''s config.yaml.local is there', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
     foreach ($c in $hubCases) {
         Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
         $a = $c[1] -split ' '

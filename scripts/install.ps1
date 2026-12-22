@@ -71,6 +71,7 @@ $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 $Crowdsec   = Join-Path $ProgramFiles 'CrowdSec\crowdsec.exe'
 $CrowdsecConfig = Join-Path $ProgramData 'CrowdSec\config\config.yaml'
+$CrowdsecDirs = (Join-Path $ProgramData 'CrowdSec\config'), (Join-Path $ProgramData 'CrowdSec\hub')
 # System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $RegExe     = Join-Path $WinDir 'System32\reg.exe'
@@ -229,8 +230,34 @@ if ($haveConfig) {
 $needCrowdsec = -not (($ApiKeyFile -or $haveConfig) -and $NoHubTask -and -not (Test-LoopbackUrl $url))
 if ($needCrowdsec -and -not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found). To use another server's AppSec, pass -AppsecUrl, -ApiKeyFile and -NoHubTask." }
 if ($needCrowdsec -and (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig))) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
-# A standard user can create a task with this name in the root folder; Register-ScheduledTask -Force would update it
-# and keep that user's rights on it (run it at a chosen time, disable it). Only ours runs as SYSTEM, which a user cannot set.
+# What someone other than Administrators, SYSTEM or TrustedInstaller owns or can change in these folders. cscli and crowdsec take
+# settings and rules from them (config.yaml.local can move the hub and data folders, say), and CrowdSec leaves them with
+# ProgramData's default ACL, under which any user can add files: then the owner tells. The hub script gets this function too.
+# shortcut: only the default folders are checked, and an admin's own links are not followed; read config_paths if installs move them.
+function Get-UntrustedItem([string[]]$Roots) {
+    $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $todo = New-Object Collections.Stack
+    foreach ($r in $Roots) { $i = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue; if ($i) { $todo.Push($i) } }
+    while ($todo.Count) {
+        $i = $todo.Pop()
+        try {
+            # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE (adding files is the default). Files: also write and append.
+            $mask = if ($i.PSIsContainer) { 0x500D0040L } else { 0x500D0006L }
+            $acl = Get-Acl -LiteralPath $i.FullName  # of a link: the link's own
+            $who = @(@($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) + @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne 'S-1-3-0' -and ([int64]$r.FileSystemRights -band $mask)) { $r.IdentityReference.Value }
+            }) | Where-Object { $_ -notin $trusted } | Select-Object -Unique)
+            if ($who) { "$($i.FullName) ($($who -join ', '))" }
+            elseif ($i.PSIsContainer -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
+        } catch { if (Test-Path -LiteralPath $i.FullName) { "$($i.FullName) (cannot be checked: $($_.Exception.Message))" } }  # else CrowdSec's own temporary file, gone again
+    }
+}
+$csUntrusted = @(if (Test-Path -LiteralPath $CrowdsecConfig) { Get-UntrustedItem $CrowdsecDirs })
+if ($csUntrusted -and (-not $NoHubTask -or -not ($ApiKeyFile -or $haveConfig))) {
+    throw "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, and this script and its daily task run cscli with them:`n  $($csUntrusted -join "`n  ")`nCheck what each one is. Delete it, or make Administrators its owner (icacls <path> /setowner *S-1-5-32-544) and remove the others' rights to change it, then rerun. -NoHubTask, with -ApiKeyFile or an existing config, installs without cscli."
+}
+# A standard user can create a task with this name in the root folder and keeps rights on it (run it at a chosen time,
+# disable it). Only ours runs as SYSTEM, which a user cannot set.
 $oldTask = $null
 try { $oldTask = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop }
 catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw "Cannot read scheduled task '$TaskName' ($_); check who made it, delete it and rerun." } }
@@ -316,15 +343,17 @@ Assert-TrustedOwner $ConfigDir 'folder'
 # Owner Administrators and a protected ACL holding only SYSTEM:F, Administrators:F, IIS_IUSRS:RX;
 # every other entry, explicit or inherited, is dropped. On the folder, IIS_IUSRS is not inherited: other
 # bouncers keep their API keys in this shared folder, and app pools must not read them. Our config gets its own ACL.
-function Set-LockedAcl([string]$Path, [switch]$Directory) {
-    Set-Acl -LiteralPath $Path -AclObject (Get-LockedAcl -Directory:$Directory)
+# -AdminOnly: without IIS_IUSRS.
+function Set-LockedAcl([string]$Path, [switch]$Directory, [switch]$AdminOnly) {
+    Set-Acl -LiteralPath $Path -AclObject (Get-LockedAcl -Directory:$Directory -AdminOnly:$AdminOnly)
 }
-function Get-LockedAcl([switch]$Directory) {
+function Get-LockedAcl([switch]$Directory, [switch]$AdminOnly) {
     if ($Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity; $inherit = 'ContainerInherit, ObjectInherit' }
     else { $acl = New-Object Security.AccessControl.FileSecurity; $inherit = 'None' }
     $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($r in @(@('S-1-5-18', 'FullControl', $inherit), @('S-1-5-32-544', 'FullControl', $inherit), @('S-1-5-32-568', 'ReadAndExecute', 'None'))) {
+        if ($AdminOnly -and $r[0] -eq 'S-1-5-32-568') { continue }
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(
             [Security.Principal.SecurityIdentifier]$r[0], $r[1], $r[2], 'None', 'Allow')))
     }
@@ -509,6 +538,7 @@ $installDirExisted = $true  # until step 3 looks: the rollback removes the folde
 $iisStopped = $false
 $iisDown = $null
 $anchor = $null
+$oldTaskXml = $null  # set while the old hub task is removed and the new one is not registered yet
 $installed = $false
 $failed = @()
 try {
@@ -672,8 +702,7 @@ log_query: names
     Write-Host "Registered IIS module $Name (locked)"
 
     # 5. Daily hub update so new virtual-patching rules arrive without manual work. Last step of the
-    #    transaction: Register-ScheduledTask is one call, so if it fails the previous task is unchanged and
-    #    only the hub script needs restoring; the whole install is rolled back.
+    #    transaction: if it fails, the previous task and hub script are put back and the whole install is rolled back.
     if ($NoHubTask) {
         # $oldTask is ours (SYSTEM, checked at the start). Last step too: a failure before it leaves the old task as it was.
         if ($oldTask) {
@@ -698,6 +727,13 @@ function Write-HubEvent([string]`$Message, [string]`$Type) {
     Write-EventLog -LogName 'CrowdSec IIS Bouncer' -Source crowdsec-iis-bouncer -EventId 1005 -EntryType `$Type -Message "CrowdSec hub upgrade: `$Message"
 }
 function Stop-WithEvent([string]`$Message) { Write-HubEvent `$Message Error; exit 1 }
+# See install.ps1. Any user can add files to CrowdSec's folders, which cscli and crowdsec would read here as SYSTEM.
+# shortcut: a user can still add one between a check and the command after it; only CrowdSec locking its own folders ends that.
+function Get-UntrustedItem {${function:Get-UntrustedItem}}
+function Assert-CrowdsecFile {
+    `$bad = @(Get-UntrustedItem '$($CrowdsecDirs -join "', '")')
+    if (`$bad) { Stop-WithEvent "skipped, because others than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from: `$(`$bad[0..4] -join '; ') (`$(`$bad.Count) in all). The AppSec rules are no longer updated. Check what each one is, then delete it, or make Administrators its owner (icacls <path> /setowner *S-1-5-32-544) and remove the others' rights to change it." }
+}
 # A server without egress would otherwise keep its old rules silently.
 `$failed = 0
 function Test-Hub([string]`$What) {
@@ -705,15 +741,18 @@ function Test-Hub([string]`$What) {
     `$script:failed = 1
     Write-HubEvent "cscli hub `$What failed (exit code `$LASTEXITCODE): the AppSec rules may be out of date. Run it by hand to see why (no internet access?)." Error
 }
+Assert-CrowdsecFile
 & '$Cscli' hub update
 Test-Hub update
 `$before = & '$Cscli' hub list -o raw | Out-String
 Test-Hub list
+Assert-CrowdsecFile
 & '$Cscli' hub upgrade
 Test-Hub upgrade
 `$after = & '$Cscli' hub list -o raw | Out-String
 Test-Hub list
 # Every night, also when nothing changed: a config CrowdSec cannot load is reported until someone fixes it.
+Assert-CrowdsecFile
 & '$Crowdsec' -c '$CrowdsecConfig' -t *> `$null
 if (`$LASTEXITCODE -ne 0) { Stop-WithEvent 'crowdsec -t rejects the config; CrowdSec was not restarted and runs the old rules, and it will not start again with this config. Fix it (cscli hub list, crowdsec -t), then restart CrowdSec.' }
 # Restart CrowdSec only when the upgrade changed something: a restart leaves AppSec down for ~20 s
@@ -735,12 +774,19 @@ Write-HubEvent 'CrowdSec was restarted and runs the upgraded rules.' Information
 exit `$failed
 "@ | Set-Content -Encoding UTF8 $hubScript
         Assert-NoLink $hubScript
-        Set-LockedAcl $hubScript
+        Set-LockedAcl $hubScript -AdminOnly  # an app pool that may read it could hold it open without sharing: the task would not start
         $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
         # Each run starts at another random time, so an outage does not come at a fixed hour (it can still be noticed once it starts).
         $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
-        # -Force only over the SYSTEM task checked at the start: a task a user creates since then makes this fail (rollback).
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force:([bool]$oldTask) | Out-Null
+        # A new task, not an update of the old one, which would keep the rights of whoever created it: v0.2.0 to v0.3.0 took over any
+        # task of this name. No -Force: a task a user creates meanwhile makes this fail (rollback).
+        if ($oldTask) {
+            $xml = Export-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
+            Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+            $oldTaskXml = $xml
+        }
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -ErrorAction Stop | Out-Null
+        $oldTaskXml = $null
         Write-Host "Scheduled task '$TaskName' runs daily at a random time between 03:00 and 07:00"
     }
     $installed = $true
@@ -775,6 +821,10 @@ exit `$failed
                 if ($hubExisted) { [IO.File]::WriteAllBytes($hubScript, $prevHub) }
                 elseif (Test-Path -LiteralPath $hubScript) { Remove-Item -LiteralPath $hubScript -Force }
             } catch { $failed += "$hubScript (restore the previous version, or delete it if it was new)"; Write-Warning "Could not restore $hubScript. $_" }
+        }
+        if ($oldTaskXml) {
+            try { Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Xml $oldTaskXml -User 'SYSTEM' -ErrorAction Stop | Out-Null }
+            catch { $failed += "scheduled task '$TaskName' (rerun install.ps1, which creates it)"; Write-Warning "Could not put back the scheduled task '$TaskName'. $_" }
         }
         # Config not restored: the module may still be registered and loaded. Keep what it needs, as uninstall.ps1 does
         # while registered: without its Event Log keys it logs to the readable Application log, without its config it passes everything.
@@ -857,7 +907,7 @@ foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { R
 
 # log_only covers this module only: the alerts AppSec raises meanwhile can still become IP bans.
 $log = if ($configExisted -and -not $Enforce) { @(Get-ConfigValue $prevText 'log_only') } else { @($logOnly) }
-if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli)) {
+if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli) -and -not $csUntrusted) {
     $others = @(Get-OtherBouncer (& $CmdExe /c "`"$Cscli`" bouncers list -o raw 2>nul" | Out-String))
     if ($others) { Write-Warning "log_only is true here, but CrowdSec has other bouncers ($($others -join ', ')): AppSec hits made meanwhile can still create IP bans, which those bouncers enforce." }
 }
