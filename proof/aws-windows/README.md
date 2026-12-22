@@ -28,7 +28,7 @@ Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `ap
 | `/core/home/json`, `/core/home/form`, `/core/min` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
 | `/mvc5/home/json` | CsMvc5 (x64, .NET 4) | classic MVC 5 (App_Code compiled at runtime) |
 
-`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the 25-test live plan against
+`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 32) against
 `http://localhost` on the instance, including the tests that change the bouncer config, the AppSec
 body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSec, and restores all of
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
@@ -96,11 +96,11 @@ curl.exe -s -o NUL -w "%{http_code}`n" "http://$h/.env"    # 403 from the bounce
 
 On the instance: `Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 20`.
 
-Run the live-test plan (about 10-15 minutes) and read the table:
+Run the live tests (about 15 minutes) and read the table:
 
 ```powershell
 $iid = terraform output -raw instance_id
-./ssm-files.ps1   # writes setup-check.json, reinstall.json (new build onto a running box) and run-tests.json
+./ssm-files.ps1   # writes setup-check.json, reinstall.json (new build onto a running box), fetch-runner.json and run-tests.json
 $cid = aws ssm send-command --instance-ids $iid --document-name AWS-RunPowerShellScript --parameters file://run-tests.json --timeout-seconds 600 --query Command.CommandId --output text
 aws ssm get-command-invocation --instance-id $iid --command-id $cid --query '[Status,StandardOutputContent]' --output text
 ```
