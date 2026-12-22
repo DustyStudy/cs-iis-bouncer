@@ -109,15 +109,17 @@ std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
 bool IsFormUrlencoded(const std::string& contentType);
 
 // For a query string or form body: "&name=v1,v2" for each name given more than once (names compared
-// decoded, ignoring ASCII case; pairs without '=' skipped), else "". ASP.NET's Request.Form["name"] and
+// decoded, ignoring case as Go and as .NET do: when those differ, both joins), else "". Pairs without '=' are one name,
+// null, to System.Web: "&=v1,v2". ASP.NET's Request.Form["name"] and
 // Request.QueryString["name"] (ASP.NET Core's too) join repeated values with ',', so "id=1/*&id=*/union"
 // is "1/*,*/union" to the application while AppSec sees each value alone.
 std::string RepeatedArgs(std::string_view args);
 
-// "&name=v1,v2,v3" for each name given in more than one of query, form and the Cookie headers, the
-// values in that order, else "". System.Web's Request.Params["name"] joins them so: "?id=1/*", a form
+// "&name=v1,v2,v3" for each name given in more than one of query, form and the Cookie headers, or in more than one
+// cookie, the values in that order, else "". System.Web's Request.Params["name"] joins them so: "?id=1/*", a form
 // "id=*/union/*" and a cookie "id=*/select/*" read "1/*,*/union/*,*/select/*". Cookies go out %XX-encoded.
-// shortcut: server variables (also in Request.Params) are not joined. Multipart fields: see MultipartCopy.
+// shortcut: server variables (also in Request.Params) are not joined, and a name only one cookie has is no argument to
+// AppSec, which sees it as a cookie: add those if rules on arguments must cover them. Multipart fields: see MultipartCopy.
 std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers);
 
 // The copy of a form body AppSec inspects: the body through EscapeStrayPercent (no '#' escape), then its

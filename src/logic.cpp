@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <random>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -20,6 +20,7 @@ namespace {
 std::string JQueryArgs(std::string_view args);  // defined with the other argument helpers below
 std::string GoLower(std::string_view s);
 std::string OrdinalUpper(std::string_view s);
+bool UnicodeWs(std::string_view s);
 
 std::string Trim(const std::string& s) {
     const char* ws = " \t\r\n";
@@ -572,12 +573,13 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     if (slashes == std::string::npos) slashes = uri.size();
     if (slashes > 1) uri.erase(0, slashes - 1);
     uri = EscapeStrayPercent(uri);
-    size_t q = uri.find('?');
-    if (q != std::string::npos) {
-        std::string_view query = std::string_view(uri).substr(q + 1);
-        // Both built before uri changes. With a form copy, the full Params join (form values included) is there.
-        uri += RepeatedArgs(query) + JQueryArgs(query) + (formCopy ? std::string() : ParamsArgs(query, {}, original));
-    }
+    const size_t q = uri.find('?');
+    const std::string_view query = q == std::string::npos ? std::string_view() : std::string_view(uri).substr(q + 1);
+    std::string extra = RepeatedArgs(query) + JQueryArgs(query);
+    // With a form copy, the full Params join (form values included) is there.
+    if (!formCopy) extra += ParamsArgs(query, {}, original);
+    if (q == std::string::npos && !extra.empty()) extra[0] = '?';  // cookies alone
+    uri += extra;
     add("X-Crowdsec-Appsec-Uri", uri);
     add("X-Crowdsec-Appsec-Host", r.host);
     add("X-Crowdsec-Appsec-Verb", r.verb);
@@ -929,29 +931,114 @@ void PctEncode(std::string* out, std::string_view s) {
     }
 }
 
+// One pair of an argument string.
+struct Arg {
+    std::string_view name, value;
+    bool named;  // no '=': all value, under a null name, to System.Web; all name to Coraza
+};
+
+// The pair at args[b], up to the next '&'.
+Arg ArgAt(std::string_view args, size_t b) {
+    std::string_view pair = args.substr(b, args.find('&', b) - b);
+    size_t eq = pair.find('=');
+    if (eq == std::string_view::npos) return {{}, pair, false};
+    return {pair.substr(0, eq), pair.substr(eq + 1), true};
+}
+
+// Calls use(count, nth) for each key that at least min pairs of the parts have, in the order the keys first occur;
+// nth(i) is the i-th of those pairs and the index of its part. A client can send a name every 3 bytes, so a pair costs
+// 8 bytes here: half a hash of its key (seeded, so that nobody can craft collisions) and its offset, sorted.
+template <class Key, class Use>
+void EachRepeated(const std::vector<std::string_view>& parts, size_t min, Key key, Use use) {
+    static const unsigned seed = std::random_device{}();
+    auto arg = [&parts](unsigned long long entry) {
+        size_t at = static_cast<unsigned>(entry);  // in the parts laid end to end, a byte apart
+        unsigned part = 0;
+        while (at > parts[part].size()) at -= parts[part++].size() + 1;
+        return std::make_pair(ArgAt(parts[part], at), part);
+    };
+    std::vector<unsigned long long> index;
+    size_t base = 0;
+    for (std::string_view args : parts) {
+        for (size_t b = 0; !args.empty() && b <= args.size(); b = std::min(args.find('&', b), args.size()) + 1) {
+            unsigned long long h = seed;
+            for (unsigned char c : key(ArgAt(args, b))) {
+                h = (h ^ c) * 0x9E3779B97F4A7C15ull;
+                h ^= h >> 32;
+            }
+            index.push_back(h << 32 | (base + b));
+        }
+        base += args.size() + 1;
+    }
+    std::sort(index.begin(), index.end());
+    struct Group {
+        unsigned first;  // offset of its first pair
+        size_t begin, end;
+    };
+    std::vector<Group> groups;
+    for (size_t b = 0, e; b < index.size(); b = e) {
+        for (e = b + 1; e < index.size() && index[e] >> 32 == index[b] >> 32;) ++e;
+        if (e - b < min) continue;
+        auto keyOf = [&](unsigned long long entry) { return key(arg(entry).first); };
+        const std::string k = keyOf(index[b]);
+        if (std::any_of(index.begin() + b, index.begin() + e, [&](unsigned long long x) { return keyOf(x) != k; }))
+            std::sort(index.begin() + b, index.begin() + e, [&](unsigned long long x, unsigned long long y) {
+                const int c = keyOf(x).compare(keyOf(y));
+                return c ? c < 0 : x < y;
+            });
+        for (size_t g = b, h; g < e; g = h) {
+            const std::string same = keyOf(index[g]);
+            for (h = g + 1; h < e && keyOf(index[h]) == same;) ++h;
+            if (h - g >= min) groups.push_back({static_cast<unsigned>(index[g]), g, h});
+        }
+    }
+    std::sort(groups.begin(), groups.end(), [](const Group& x, const Group& y) { return x.first < y.first; });
+    for (const Group& g : groups) use(g.end - g.begin, [&](size_t i) { return arg(index[g.begin + i]); });
+}
+
+// The pairs of extra that have does not hold, each with a '&' in front.
+std::string NewPairs(std::string_view extra, std::string_view have) {
+    auto each = [](std::string_view args, auto f) {
+        for (size_t b = 0, e; b < args.size(); b = e + 1) {
+            e = std::min(args.find('&', b), args.size());
+            if (e > b) f(args.substr(b, e - b));
+        }
+    };
+    std::vector<std::string_view> seen;
+    each(have, [&](std::string_view pair) { seen.push_back(pair); });
+    std::sort(seen.begin(), seen.end());
+    std::string out;
+    each(extra, [&](std::string_view pair) {
+        if (!std::binary_search(seen.begin(), seen.end(), pair)) out.append("&").append(pair);
+    });
+    return out;
+}
+
 // Coraza's form body processor stores each decoded name with Set into a map keyed by strings.ToLower(name), so
 // of names that differ only in case ("cmd" and "CMD", "k" and the Kelvin sign) one spelling's values, picked in
 // Go's random map order, replace the others'. Each pair is rewritten to the first spelling of its name.
 std::string CanonicalNames(std::string_view args) {
-    struct First {
-        std::string_view raw;
-        std::string decoded;
-    };
-    std::map<std::string, First> first;
+    auto nameOf = [](const Arg& a) { return a.named ? a.name : a.value; };  // a pair without '=' is a name to Coraza too
+    std::vector<std::pair<size_t, size_t>> respelled;  // the offsets of a pair and of the first one with its name
+    EachRepeated({args}, 2, [&](const Arg& a) { return GoLower(DecodeName(nameOf(a))); }, [&](size_t count, const auto& nth) {
+        const std::string_view first = nameOf(nth(0).first);
+        const std::string decoded = DecodeName(first);
+        for (size_t i = 1; i < count; ++i) {
+            const std::string_view name = nameOf(nth(i).first);
+            if (name != first && DecodeName(name) != decoded)
+                respelled.emplace_back(name.data() - args.data(), first.data() - args.data());
+        }
+    });
+    std::sort(respelled.begin(), respelled.end());
     std::string out;
     out.reserve(args.size());
-    for (size_t b = 0; b <= args.size();) {
-        size_t e = std::min(args.find('&', b), args.size());
-        std::string_view pair = args.substr(b, e - b);
-        if (b) out += '&';
-        b = e + 1;
-        size_t eq = std::min(pair.find('='), pair.size());  // a pair without '=' is a name to Coraza too
-        std::string_view raw = pair.substr(0, eq);
-        std::string decoded = DecodeName(raw);
-        auto it = first.emplace(GoLower(decoded), First{raw, decoded}).first;
-        out += it->second.decoded == decoded ? raw : it->second.raw;
-        out += pair.substr(eq);
+    size_t at = 0;
+    for (const auto& r : respelled) {
+        out += args.substr(at, r.first - at);
+        out += nameOf(ArgAt(args, r.second));
+        at = r.first + nameOf(ArgAt(args, r.first)).size();
     }
+    out += args.substr(at);
     return out;
 }
 
@@ -992,99 +1079,120 @@ std::string JQueryArgs(std::string_view args) {
     return out;
 }
 
-// "&name=v1,v2" for each name given more than once in all parts (spanning: in more than one part).
-std::string JoinRepeated(std::initializer_list<std::string_view> parts, bool spanning) {
-    struct Arg {
-        std::string_view name;
-        std::vector<std::string_view> values;
-        unsigned parts = 0;  // a bit per part the name is in
+// "&name=v1,v2" for each name given more than once in all parts, when it is in more than one part or in a part whose
+// bit is in own. The pairs without '=' count as one name, joined as "&=v1,v2" (into *nameless when given).
+// Go's lower case and .NET's OrdinalIgnoreCase make different names equal (U+0130 and i): then the joins of both.
+std::string JoinRepeated(const std::vector<std::string_view>& parts, unsigned own, std::string* nameless = nullptr) {
+    std::string go, net;
+    bool high = false;  // some name is not ASCII: only then can the two differ
+    auto joinInto = [&](std::string* to) {
+        return [&, to](size_t count, const auto& nth) {
+            const Arg first = nth(0).first;
+            unsigned in = 0;
+            size_t filled = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const auto a = nth(i);
+                in |= 1u << a.second;
+                filled += !a.first.value.empty();
+            }
+            if (!(in & own) && (in & (in - 1)) == 0) return;
+            if (!first.named && (filled < 2 || to == &net)) return;  // "a=1&&b=2&" holds two empty ones
+            std::string& out = !first.named && nameless ? *nameless : *to;
+            out += '&';
+            out += first.name;
+            out += '=';
+            for (size_t i = 0; i < count; ++i) {
+                if (i) out += ',';
+                out += nth(i).first.value;
+            }
+        };
     };
-    // Names match as Go's strings.ToLower makes them equal: .NET's OrdinalIgnoreCase for nearly all letters.
-    // shortcut: a few letters .NET folds and Go does not (and back) are not joined; widen if a rule needs it.
-    std::map<std::string, Arg> byName;
-    unsigned bit = 1;
-    for (std::string_view args : parts) {
-        for (size_t b = 0; b <= args.size();) {
-            size_t e = std::min(args.find('&', b), args.size());
-            std::string_view pair = args.substr(b, e - b);
-            b = e + 1;
-            size_t eq = pair.find('=');
-            if (eq == std::string_view::npos) continue;  // System.Web: a null name, Coraza: a name; left as is
-            Arg& a = byName[GoLower(DecodeName(pair.substr(0, eq)))];
-            if (a.values.empty()) a.name = pair.substr(0, eq);
-            a.values.push_back(pair.substr(eq + 1));
-            a.parts |= bit;
+    auto key = [&high](const Arg& a, auto fold) {
+        if (!a.named) return std::string("\xFF");  // no folded name holds this byte
+        const std::string name = DecodeName(a.name);
+        high = high || std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
+        return fold(name);
+    };
+    EachRepeated(parts, 2, [&](const Arg& a) { return key(a, GoLower); }, joinInto(&go));
+    if (!high) return go;
+    EachRepeated(parts, 2, [&](const Arg& a) { return key(a, OrdinalUpper); }, joinInto(&net));
+    return go + NewPairs(net, go);
+}
+
+// See ParamsArgs. fieldsOnly: leaves out the names only cookies repeat, whose join is in the URI.
+std::string JoinParams(std::string_view query, std::string_view form, const Headers& headers, bool fieldsOnly,
+                       std::string* nameless = nullptr) {
+    // System.Web's cookies: split on ';', trimmed, the name before the first '=', neither part URL-decoded.
+    // They go to AppSec %XX-encoded, so it decodes them back to the bytes the application reads.
+    // Trimmed of the whitespace .NET's Trim removes; loose: of any control or non-ASCII byte, as it reads them in a
+    // code page where such a byte is whitespace.
+    auto trim = [](std::string_view s, bool loose) {
+        auto ws = [&s, loose](bool front) -> size_t {
+            if (s.empty()) return 0;
+            const unsigned char c = front ? s.front() : s.back();
+            if (loose) return c <= 0x20 || c >= 0x7F;
+            if (c == ' ' || (c >= '\t' && c <= '\r')) return 1;
+            for (size_t n = 2; n <= 3 && n <= s.size(); ++n)
+                if (UnicodeWs(front ? s.substr(0, n) : s.substr(s.size() - n))) return n;
+            return 0;
+        };
+        while (size_t n = ws(true)) s.remove_prefix(n);
+        while (size_t n = ws(false)) s.remove_suffix(n);
+        return s;
+    };
+    auto jar = [&](bool loose) {
+        std::string out;
+        for (const auto& h : headers) {
+            if (Lower(h.first) != "cookie") continue;
+            for (size_t b = 0; b <= h.second.size();) {
+                size_t e = std::min(h.second.find(';', b), h.second.size());
+                std::string_view one = trim(std::string_view(h.second).substr(b, e - b), loose);
+                b = e + 1;
+                size_t eq = one.find('=');
+                if (eq == std::string_view::npos) continue;
+                if (!out.empty()) out += '&';
+                PctEncode(&out, one.substr(0, eq));
+                out += '=';
+                PctEncode(&out, one.substr(eq + 1));
+            }
         }
-        bit <<= 1;
-    }
-    std::string out;
-    for (const auto& kv : byName) {
-        const Arg& a = kv.second;
-        if (a.values.size() < 2 || (spanning && (a.parts & (a.parts - 1)) == 0)) continue;
-        out += '&';
-        out += a.name;
-        out += '=';
-        for (size_t i = 0; i < a.values.size(); ++i) {
-            if (i) out += ',';
-            out += a.values[i];
-        }
-    }
-    return out;
+        return out;
+    };
+    const unsigned own = fieldsOnly ? 0 : 4;  // the cookies
+    const std::string strict = jar(false), loose = jar(true);
+    const std::string out = JoinRepeated({query, form, strict}, own, nameless);
+    if (loose == strict) return out;
+    std::string again;
+    return out + NewPairs(JoinRepeated({query, form, loose}, own, &again), out);
 }
 }  // namespace
 
-std::string RepeatedArgs(std::string_view args) { return JoinRepeated({args}, false); }
+std::string RepeatedArgs(std::string_view args) { return JoinRepeated({args}, 1); }
 
 std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers) {
-    // System.Web's cookies: split on ';', trimmed, the name before the first '=', neither part URL-decoded.
-    // They go to AppSec %XX-encoded, so it decodes them back to the bytes the application reads.
-    static const char hex[] = "0123456789ABCDEF";
-    auto encode = [](std::string* out, std::string_view s) {
-        for (unsigned char c : s) {
-            if ((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '-' || c == '.' ||
-                c == '_' || c == '~') {
-                *out += static_cast<char>(c);
-                continue;
-            }
-            *out += '%';
-            *out += hex[c >> 4];
-            *out += hex[c & 0x0F];
-        }
-    };
-    std::string jar;
-    for (const auto& h : headers) {
-        if (Lower(h.first) != "cookie") continue;
-        for (size_t b = 0; b <= h.second.size();) {
-            size_t e = std::min(h.second.find(';', b), h.second.size());
-            std::string_view one = std::string_view(h.second).substr(b, e - b);
-            b = e + 1;
-            // .NET's Trim takes more than Trim does here (\v, \f, U+0085, U+00A0...): any control or non-ASCII byte.
-            auto ws = [](unsigned char c) { return c <= 0x20 || c >= 0x7F; };
-            while (!one.empty() && ws(one.front())) one.remove_prefix(1);
-            while (!one.empty() && ws(one.back())) one.remove_suffix(1);
-            size_t eq = one.find('=');
-            if (eq == std::string_view::npos) continue;
-            jar += '&';
-            encode(&jar, one.substr(0, eq));
-            jar += '=';
-            encode(&jar, one.substr(eq + 1));
-        }
-    }
-    return JoinRepeated({query, form, jar}, true);
+    return JoinParams(query, form, headers, false);
 }
 
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out) {
     std::string form = EscapeStrayPercent(body, false);
     if (form.size() > limit) return false;  // checked after each step: each can add up to 3x
-    std::string extra = RepeatedArgs(form) + JQueryArgs(form);
+    // Left out when the copy would be over the limit with it: a long text or JSON sent as a form ("curl -d @file") is
+    // one or more pairs without '=', and their join would double it.
+    // shortcut: padding to max_body_bytes hides that join, refuse such a body if an application reads Request.Form[null].
+    std::string optional;
+    std::string extra = JoinRepeated({form}, 1, &optional) + JQueryArgs(form);
     if (extra.size() > limit - form.size()) return false;
-    extra += ParamsArgs(EscapeStrayPercent(query), form, headers);
+    extra += JoinParams(EscapeStrayPercent(query), form, headers, false, &optional);
     if (extra.size() > limit - form.size()) return false;
-    // One spelling per name: a name's first spelling (in the body) replaces its others, which can be longer.
-    std::string copy = CanonicalNames(form + extra);
-    if (copy.size() > limit) return false;
-    *out = std::move(copy);
-    return true;
+    for (const std::string& opt : {optional, std::string()}) {
+        if (opt.size() > limit - form.size() - extra.size()) continue;
+        // One spelling per name: a name's first spelling (in the body) replaces its others, which can be longer.
+        std::string copy = CanonicalNames(form + extra + opt);
+        if (copy.size() > limit) continue;
+        *out = std::move(copy);
+        return true;
+    }
+    return false;
 }
 
 size_t FormCopyLimit(unsigned maxBodyBytes) {
@@ -1561,7 +1669,7 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
     // One join at a time, each checked against the limit: all three at once cost 15x the body.
     for (int step = 0; step < 3; ++step) {
         auto join = [&](const std::string& f) {
-            return step == 0 ? RepeatedArgs(f) : step == 1 ? JQueryArgs(f) : ParamsArgs(queryArgs, f, headers);
+            return step == 0 ? RepeatedArgs(f) : step == 1 ? JQueryArgs(f) : JoinParams(queryArgs, f, headers, true);
         };
         const std::string all = join(form);
         if (!append(all, {})) return false;

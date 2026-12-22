@@ -401,7 +401,22 @@ int main() {
     // Repeated names: ASP.NET joins their values with ','; AppSec gets the joined value too.
     CHECK(RepeatedArgs("id=1(&ID=)union(&i%64=)select&x=1") == "&id=1(,)union(,)select");
     CHECK(RepeatedArgs("a=1&b=2&c") == "");
-    CHECK(RepeatedArgs("c&c&=1&=2") == "&=1,2");
+    // Pairs without '=' have a null name to System.Web, which joins them (checked on .NET 4.8), apart from "=v".
+    CHECK(RepeatedArgs("c&c&=1&=2") == "&=c,c&=1,2");
+    CHECK(RepeatedArgs("1/*&*/u&&x=1&*/s") == "&=1/*,*/u,,*/s");
+    CHECK(RepeatedArgs("123&x=1&") == "" && RepeatedArgs("&a=1&&b=2&") == "" && RepeatedArgs("1697&_=2") == "");
+    // .NET (OrdinalIgnoreCase) keeps U+0130 and the Kelvin sign apart from i and k, Go does not: both joins.
+    CHECK(RepeatedArgs("id=a&%C4%B0d=x&id=b") == "&id=a,x,b&id=a,b");
+    CHECK(RepeatedArgs("k=a&%E2%84%AA=x&k=b&z=1") == "&k=a,x,b&k=a,b");
+    CHECK(RepeatedArgs("%C3%A9=1&%C3%89=2") == "&%C3%A9=1,2" && RepeatedArgs("%C3%A9=1&b=2") == "");
+    {  // memory and time: one entry of 8 bytes a pair, and sorting
+        std::string many, same;
+        for (int i = 0; i < 300000; ++i) many += "a" + std::to_string(i) + "=&", same += i % 2 ? "%C3%A9=&" : "\xE2\x84\xAA=&";
+        CHECK(Seconds([&] { CHECK(RepeatedArgs(many) == ""); }) < 5);
+        CHECK(Seconds([&] { RepeatedArgs(same); }) < 5);
+        std::string out;
+        CHECK(Seconds([&] { CHECK(FormCopy(many, "", {}, 1 << 24, &out) && out == many); }) < 5);
+    }
     CHECK(RepeatedArgs("a+b=1&a%20b=2&a=%41") == "&a+b=1,2");
     CHECK(RepeatedArgs("") == "" && RepeatedArgs("&&&") == "" && RepeatedArgs("%=1&%=2") == "&%=1,2");
     CHECK(RepeatedArgs("k=1&k=") == "&k=1," && RepeatedArgs("k%4=1&k%4=2&k%=3") == "&k%4=1,2");
@@ -419,15 +434,27 @@ int main() {
         CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "x=1; ID=)select("}}, "KEY", true),
                   "X-Crowdsec-Appsec-Uri: /s?id=1(&q=a&q=b&q=a,b\r\n"));
         rq.uri = "/s";
-        CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "id=1"}}, "KEY"), "X-Crowdsec-Appsec-Uri: /s\r\n"));
+        CHECK(Has(BuildAppsecHeaders(rq, {{"Cookie", "id=1; b=2"}}, "KEY"), "X-Crowdsec-Appsec-Uri: /s\r\n"));
+        // One cookie name twice is one Request.Params value, also without a query.
+        const Headers twice = {{"Cookie", "id=1/*; b=2; ID=*/union"}};
+        CHECK(Has(BuildAppsecHeaders(rq, twice, "KEY"), "X-Crowdsec-Appsec-Uri: /s?id=1%2F%2A,%2A%2Funion\r\n"));
+        CHECK(Has(BuildAppsecHeaders(rq, twice, "KEY", true), "X-Crowdsec-Appsec-Uri: /s\r\n"));  // in the form copy
+        rq.uri = "/s?q=1";
+        CHECK(Has(BuildAppsecHeaders(rq, twice, "KEY"), "X-Crowdsec-Appsec-Uri: /s?q=1&id=1%2F%2A,%2A%2Funion\r\n"));
     }
-    // Request.Params joins across query, form and cookies (System.Web, .NET 4.8): only names in 2+ of them.
+    // Request.Params joins across query, form and cookies (System.Web, .NET 4.8): names in 2+ of them, or in 2+ cookies.
     CHECK(ParamsArgs("id=1(", "ID=)union(", {{"Cookie", "id=)select("}}) == "&id=1(,)union(,%29select%28");
-    CHECK(ParamsArgs("a=1&a=2", "b=1&b=2", {{"Cookie", "c=1; c=2"}}) == "");
+    CHECK(ParamsArgs("a=1&a=2", "b=1&b=2", {{"Cookie", "c=1; c=2"}}) == "&c=1,2");
     CHECK(ParamsArgs("", "a=1", {{"cookie", " a = x ; \x0B" "a=%41+&b; =z"}, {"Cookie", "a=y"}}) ==
           "&a=1,%2541%2B%26b,y");  // "a " is another name; cookies are not URL-decoded
     CHECK(ParamsArgs("i%64=1", "", {{"Cookie", "%69d=2;id=3"}}) == "&i%64=1,3");
-    CHECK(ParamsArgs("", "", {{"Cookie", "a=1;a=2"}}) == "" && ParamsArgs("a=1", "a=2", {}) == "&a=1,2");
+    CHECK(ParamsArgs("", "", {{"Cookie", "a=1;a=2;b=3"}}) == "&a=1,2" && ParamsArgs("a=1", "a=2", {}) == "&a=1,2");
+    CHECK(ParamsArgs("1&a=2", "3&b=4", {{"Cookie", "c=5"}}) == "&=1,3" && ParamsArgs("1", "b=4&", {}) == "");
+    // A cookie whose name starts with a non-ASCII letter or a control byte is another name to .NET, which trims
+    // whitespace only: the join without it goes too.
+    CHECK(ParamsArgs("id=1", "", {{"Cookie", "\xC3\xA9id=x; id=2"}}) == "&id=1,2&id=1,x,2");
+    CHECK(ParamsArgs("id=1", "", {{"Cookie", "\x01id=x; \xC2\xA0\t id=2\xE3\x80\x80"}}) == "&id=1,2&id=1,x,2");
+    CHECK(ParamsArgs("id=1", "", {{"Cookie", "\xA0id=2"}}) == "&id=1,2");  // Latin-1's no-break space
     // The form copy, capped: past AppSec's body limit it would be dropped, cut (joins lost) or skipped.
     {
         const std::string want = "id=1&id=%41&x=%25&id=1,%41&id=q%25,1,%41&x=%25,c";
@@ -449,6 +476,12 @@ int main() {
         CHECK(copy("i=1&%C4%B0=2") == "i=1&i=2&i=1,2");                       // U+0130: Go's i, not .NET's
         CHECK(copy("%C3%A9=1&%C3%89=2") == "%C3%A9=1&%C3%A9=2&%C3%A9=1,2");
         CHECK(copy("x%FF=1&X%FF=2") == "x%FF=1&x%FF=2&x%FF=1,2");             // invalid UTF-8: U+FFFD for both
+        CHECK(copy("id=a&%C4%B0d=x&id=b") == "id=a&id=x&id=b&id=a,x,b&id=a,b");
+        CHECK(copy("cmd=1&x&CMD=2&%63md=3&X=4") == "cmd=1&x&cmd=2&%63md=3&x=4&cmd=1,2,3");
+        // The join of pairs without '=' is left out rather than refuse a long text sent as a form (curl -d @file).
+        CHECK(copy("a b&c") == "a b&c&=a b,c");
+        const std::string text = std::string(500, 'x') + "&" + std::string(499, 'y');
+        CHECK(FormCopy(text, "", {}, 2000, &out) && out == text);
         CHECK(copy("a&A=1") == "a&a=1" && copy("id=1") == "id=1");
         // ASP.NET Core's jQuery names: x[] and [x] bind x, x[y] binds x.y; indexes and malformed names stay.
         CHECK(copy("jk[]=1") == "jk[]=1&jk=1" && copy("jk%5B%5D=1") == "jk%5B%5D=1&jk=1" && copy("[jk]=1") == "[jk]=1&jk=1");
@@ -1356,6 +1389,7 @@ int main() {
         CHECK(copy(fld("x[cmd]", "who&=%41+\r\nami") + end).find(fld("x.cmd", "who&=%41+\r\nami")) == 0);  // bytes kept
         CHECK(copy(fld("id", "*/b") + end, "id=1%2F*").find(fld("id", "1/*,*/b")) == 0);  // Request.Params
         CHECK(copy(fld("id", "1/*") + end, "", {{"Cookie", "id=*/b"}}).find(fld("id", "1/*,*/b")) == 0);
+        CHECK(copy(fld("a", "1") + end, "", {{"Cookie", "s=1; s=2"}}).empty());  // that join is in the URI
         CHECK(copy(hpp + "--b1\r\nContent-Dispo", "", {}, true).find(fld("id", "1/*,*/union/*,*/select 1")) == 0);
         const std::string file = "--b1\r\nContent-Disposition: form-data; name=\"id\"; filename=\"f\"\r\n\r\nzz\r\n";
         // filename="": a field to ASP.NET Core, a file to System.Web. AppSec gets both joins.
@@ -1366,7 +1400,7 @@ int main() {
         // Two empty file inputs with one name change only their own join: the others are not sent twice.
         const std::string noFile = "--b1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\n\r\n\r\n";
         const std::string both = fld("n", "1") + fld("n", "2") + noFile + noFile + end;
-        CHECK(copy(both) == fld("f", ",") + fld("n", "1,2") + both);
+        CHECK(copy(both) == fld("n", "1,2") + fld("f", ",") + both);
         CHECK(copy(fld("id", "1") + file + end).empty());  // a file is not a form field
         CHECK(copy(fld("a", "1") + end, "%22%0D%0A=1", {{"Cookie", "\"%0D=2"}}).empty());
         std::string out;
