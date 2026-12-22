@@ -662,12 +662,31 @@ else { $fail++; 'FAIL install.ps1 must throw on Get-ConfigProblem of a kept conf
 $urls = 'http://127.0.0.1:7422/', 'http://127.9.9.9/', 'http://[::1]:7422/', 'http://LocalHost:7422/', 'http://10.0.0.5:7422/', 'http://127.0.0.1@evil.example/', 'http://127.0.0.1.evil.example/',
     'http://localhost.evil.example/', "http://$env:COMPUTERNAME/", 'http://[2001:db8::1]/', 'http://[/'
 $got = @($urls | ForEach-Object { [int](Test-LoopbackUrl $_) }) -join ''
-$httpIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match 'AllowInsecureAppsecUrl' -and $_.Clauses[0].Item2.Extent.Text -match '^\{\s*throw ' }
+$httpIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match '^\$insecureUrl -and ' -and $_.Clauses[0].Item2.Extent.Text -match '^\{\s*throw ' }
+$httpSet = $top | Where-Object { $_.Extent.Text -match '^\$insecureUrl = ' }
 $ref = if ($httpIf) { foreach ($c in @('http://10.0.0.5/', $false, 'none'), @('http://10.0.0.5/', $true, 'none'), @('http://10.0.0.5/', $false, $PSCommandPath), @('https://10.0.0.5/', $false, 'none'), @('http://127.0.0.1/', $false, 'none')) {
     $AppsecUrl = $c[0]; $AllowInsecureAppsecUrl = $c[1]; $ConfigPath = Join-Path $PSScriptRoot $c[2]; if ($c[2] -ne 'none') { $ConfigPath = $c[2] }
-    [int][bool](& ([scriptblock]::Create($httpIf.Clauses[0].Item1.Extent.Text))) } }
+    . ([scriptblock]::Create($httpSet.Extent.Text)); [int][bool](& ([scriptblock]::Create($httpIf.Clauses[0].Item1.Extent.Text))) } }
 if ($got -eq '11110000000' -and ($ref -join '') -eq '10000' -and $httpIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses plain http to another host for a new config' }
 else { $fail++; "FAIL install.ps1 plain-http check: loopback $got, refused $($ref -join '')" }
+# Again where the new config is decided: something a user planted at its path could be gone by then, with the first refusal skipped.
+$keptIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$configExisted' }
+$got = if ($httpSet -and $keptIf -and $keptIf.Clauses.Count -eq 2) { foreach ($c in @('http://10.0.0.5/', $false), @('http://10.0.0.5/', $true), @('https://10.0.0.5/', $false), @('http://127.0.0.1/', $false)) {
+    $AppsecUrl = $c[0]; $AllowInsecureAppsecUrl = $c[1]; $configExisted = $false; $insecureText = 'refused'; . ([scriptblock]::Create($httpSet.Extent.Text))
+    try { . ([scriptblock]::Create($keptIf.Extent.Text)); 0 } catch { [int]("$_" -eq 'refused') } } }
+if (($got -join '') -eq '1000') { 'ok   install.ps1 refuses plain http again when it decides to write a new config' } else { $fail++; "FAIL install.ps1 must refuse plain http where `$configExisted is final: $($got -join '')" }
+# A relative -SourceDir means the shell's location, not the folder powershell.exe was started in (where a user may have put DLLs).
+$srcSet = $top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$SourceDir' }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "sd-$([guid]::NewGuid())"
+New-Item -ItemType Directory "$tmp\here\out", "$tmp\start\out" | Out-Null
+$oldCd = [Environment]::CurrentDirectory
+Push-Location "$tmp\here"
+try {
+    [Environment]::CurrentDirectory = "$tmp\start"
+    $got = foreach ($SourceDir in '.\out', 'out', "$tmp\here\scripts\..\out") { if ($srcSet) { . ([scriptblock]::Create($srcSet.Extent.Text)) }; $SourceDir }
+} finally { [Environment]::CurrentDirectory = $oldCd; Pop-Location; Remove-Item -LiteralPath $tmp -Recurse }
+if (@($got | Where-Object { $_ -eq "$tmp\here\out" }).Count -eq 3 -and $srcSet.Extent.EndOffset -lt $iText.IndexOf('Join-Path $SourceDir')) { 'ok   install.ps1 resolves -SourceDir once, from the shell''s location' }
+else { $fail++; "FAIL install.ps1 -SourceDir in $tmp\here: $($got -join ', ')" }
 # No local CrowdSec needed only for a remote AppSec with a key (given, or in a kept config) and without the hub task.
 $need = $top | Where-Object { $_.Extent.Text -match '^\$needCrowdsec = ' }
 $got = if ($need) { foreach ($c in @('k', $true, 'https://waf/', $false), @('', $true, 'https://waf/', $false), @('k', $false, 'https://waf/', $false), @('k', $true, 'http://127.0.0.1:7422/', $false), @('', $true, 'https://waf/', $true)) {

@@ -213,9 +213,9 @@ function Test-LoopbackUrl([string]$Url) {
 }
 $clearText = 'is plain http to another host: the API key, cookies and request bodies cross the network in clear text'
 if (-not (Test-ConfigSetting 'appsec_url' $AppsecUrl)) { throw "-AppsecUrl '$AppsecUrl' is not a valid URL." }
-if (-not $AllowInsecureAppsecUrl -and $AppsecUrl -cmatch '\Ahttp:' -and -not (Test-LoopbackUrl $AppsecUrl) -and -not (Test-Path -LiteralPath $ConfigPath)) {
-    throw "-AppsecUrl '$AppsecUrl' $clearText. Use https://, or pass -AllowInsecureAppsecUrl to accept that."
-}
+$insecureUrl = -not $AllowInsecureAppsecUrl -and $AppsecUrl -cmatch '\Ahttp:' -and -not (Test-LoopbackUrl $AppsecUrl)
+$insecureText = "-AppsecUrl '$AppsecUrl' $clearText. Use https://, or pass -AllowInsecureAppsecUrl to accept that."
+if ($insecureUrl -and -not (Test-Path -LiteralPath $ConfigPath)) { throw $insecureText }
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
 # Nothing here runs the local CrowdSec when AppSec is another server's, the key is known and there is no hub task. A kept
@@ -259,6 +259,8 @@ function Assert-PeDll([string]$Path, [int]$Machine) {
     if (-not ([BitConverter]::ToUInt16($b, $pe + 22) -band 0x2000)) { throw "$Path is not a DLL." }
     , $b
 }
+# Once, before any use: .NET resolves a relative path from the folder powershell.exe was started in, where a user may have put DLLs.
+$SourceDir = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceDir))
 $Targets = @(@{ arch = 'x64'; dir = 'System32'; machine = 0x8664 }, @{ arch = 'x86'; dir = 'SysWOW64'; machine = 0x14C })
 foreach ($t in $Targets) {
     $t.src = Join-Path $SourceDir "$($t.arch)\crowdsec-iis-bouncer.dll"
@@ -412,6 +414,8 @@ if ($configExisted) {
     if ($Enforce -and $failAction -and $failAction[-1] -eq 'passthrough') { Write-Warning "$ConfigPath (kept) has appsec_failure_action: passthrough: with -Enforce, small requests still pass uninspected while AppSec is down or rejects the key. Set it to ban to block them." }
     $AppsecUrl = $cfgUrl  # the reachability check at the end tests the URL the module will use
 }
+# Again, now that a new config is certain: a user could have planted something at its path to skip the first refusal, and removed it.
+elseif ($insecureUrl) { throw $insecureText }
 # The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
 # exist on it, not even one with only WRITE_DAC, and a file someone else created first makes this fail.
 function New-LockedFile([string]$Path, [byte[]]$Bytes) {
@@ -823,7 +827,7 @@ if ($iisDown) {
 try { Invoke-AppCmd delete backup $Backup } catch { Write-Warning "Could not delete IIS config backup '$Backup'. $_" }
 # Not when going back from it: 'previous' stays the good version, so running the same command again changes nothing.
 $previous = Join-Path $InstallDir 'previous'
-if ([IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceDir)).TrimEnd('\') -ine $previous) { Save-PreviousDll $Targets $previous }
+if ($SourceDir.TrimEnd('\') -ine $previous) { Save-PreviousDll $Targets $previous }
 if ($NoHubTask) { Remove-Item -LiteralPath $hubScript -Force -ErrorAction SilentlyContinue }  # its task is gone
 foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 
