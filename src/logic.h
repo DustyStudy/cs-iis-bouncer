@@ -207,7 +207,10 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
 // XML: not UTF-8, or a character XML 1.0 forbids (also as &#N;); a <!DOCTYPE or other <! declaration; an <?xml?>
 // whose version is not 1.0 or encoding not utf-8; more than one text piece (text or CDATA, split by a comment,
 // processing instruction or CDATA) between two tags; an element Go's HTML mode auto-closes (param, input, link,
-// base...) that is not self-closed. body is the inspected part; truncated means it is only a prefix.
+// base...) that is not self-closed; and what Go fails on, also after the root element, where XmlSerializer and
+// DataContractSerializer no longer read: an end tag that closes nothing, "]]>" in text, "--" in a comment, '<' in an
+// attribute value, a malformed tag, or a name (element, attribute, processing instruction) outside XML 1.0 fourth
+// edition's, which are the names .NET reads. A second root or text after the root is fine: AppSec sees it. body is the inspected part; truncated means it is only a prefix.
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated);
 
 // The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer

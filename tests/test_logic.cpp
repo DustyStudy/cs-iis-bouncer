@@ -1026,7 +1026,45 @@ int main() {
         CHECK(!xml("<a><b>saml2 &amp; x", true) && !xml("<a><b>saml2 &amp;", true) && !xml("<a>&amp;</a>x", true));
         CHECK(xml("<a>t\xC3", true) &&xml("<a>saml2</a>tail\xE4\xB8", true) &&!xml("<a><!--\xC3", true) && !xml("<a><?p \xC3", true));
         CHECK(!xml("<a>x</a><!", true) && !xml("<a>x</a><![CD", true) && xml("<a>x</a><!x", true));
-        CHECK(!xml(std::string(1 << 20, '<'), true) && !xml("<" + std::string(1 << 20, '"'), true));
+        CHECK(xml(std::string(1 << 20, '<'), true) && xml("<" + std::string(1 << 20, '"'), true));
+        // What Go fails on after the root element: XmlSerializer and DataContractSerializer (run on .NET Framework 4.8)
+        // stop at most one node past it and return PAYLOAD, while Coraza then has no XML value at all.
+        const std::string item = "<Item><x>PAYLOAD</x></Item>";
+        for (const char* after : {"</z>", "<!--x--></z>", "\n</Item>", " ]]>", "\n]]>", "<!--a--><!-- -- -->", "<!--a--><!--b--->",
+                                  "<!--a--><? ?>", "<!--a--><??>", "<!--a--><?1?>", "<!--a--><1>", "<!--a--><>", "<!--a--></>",
+                                  "<!--a--><b x='<'/>", "<!--a--><b 1='x'/>", "<!--a--><b / >", "<!--a--><b x=\"1\"\"/>",
+                                  "<!--a--><a:b:c/>", "<!--a--><b a:b:c='1'/>", "<!--a--></b c>"})
+            CHECK(xml(item + after) && xml(item + after, true));
+        // Go reads a second root and text after the root, so AppSec sees them: no detection.
+        for (const char* after : {"", "\r\n\t", "<!-- end -->\n", "<?pi x?>", "<y>q</y>", " tail", "<!--a - b-->", "<!---->"})
+            CHECK(!xml(item + after) && !xml(item + after, true));
+        // The same inside the root.
+        CHECK(xml("<a>x]]>y</a>") && !xml("<a>x]]y</a>") && !xml("<a x=']]>'>x</a>") && !xml("<a>x]]&gt;y</a>"));
+        CHECK(xml("<a><!-- b -- c --><d>x</d></a>") && xml("<a><!-- c ---></a>") && !xml("<a><!-- b - c --><d>x</d></a>"));
+        // Ends inside a comment, a name or a tag are "unexpected EOF", which Coraza tolerates.
+        for (const char* cut : {"<a>x<!-- y", "<a>x<!-- y -", "<a>x<!-- y --", "<a>x<", "<a>x</", "<a>x</a", "<a>x<b c", "<a>x<b c=", "<a>x<b c='", "<a>x<?", "<a>x<?p"})
+            CHECK(!xml(cut) && !xml(cut, true));
+        // End tags as Go matches them (not Strict): one may close the elements inside the one it names.
+        CHECK(!xml("<a><b>x</a>") && !xml("<a><b>x") && !xml("<x:a xmlns:x='u'><b y='z'/>t</x:a>") && !xml("<x:a><y:b>t</y:b\n></x:a>"));
+        CHECK(xml("<a><b>x</c></a>") && xml("<a><b xmlns='u'>x</a>") && xml("<a><b xmlns:p='u'>x</a>") && xml("<x:a>x</a>") && xml("<a>x</x:a>"));
+        CHECK(!xml("<a b>x</a>") && !xml("<a b=c d = 'e'\tf=\"g\">x</a>") && !xml("<a b=c/>"));  // read by Go when not Strict
+        CHECK(xml("<?xml?version=\"2\"?><a/>") && !xml("<?xmlx version=\"2\"?><a/>"));  // Go ends the target at the '?'
+        // Names: Go's tables (XML 1.0 fourth edition), which are System.Xml's too; libxml2 takes more.
+        CHECK(!xml("<\xD0\xB8\xD0\xBC\xD1\x8F \xE5\x90\x8D='x'>y</\xD0\xB8\xD0\xBC\xD1\x8F>") && !xml("<caf\xC3\xA9-1.b_c/>") && !xml("<_a a\xC2\xB7='1'/>"));
+        CHECK(!xml("<\xED\x95\x9C\xEA\xB8\x80>x</\xED\x95\x9C\xEA\xB8\x80>") && !xml("<?p\xC3\xA9 x?><a/>"));
+        for (const char* name : {"\xC4\xB2", "\xF0\x90\x80\x80", "\xC2\xB7x", "a\xC3\x97", "-a", ".a", "1a", "a\xE2\x80\x83"}) {
+            const std::string bad(name);
+            CHECK(xml("<r><" + bad + "/><id>P</id></r>") && xml("<r><a " + bad + "='1'/><id>P</id></r>"));
+            CHECK(xml("<r><id>P</id></r><!--a--></" + bad + ">") && xml("<?" + bad + " x?><r>P</r>"));
+        }
+        // Linear: a name of Kelvin signs, nested elements closed one by one and all at once, many attributes.
+        std::string kelvin = "<", open, close, attrs = "<a";
+        for (int k = 0; k < 350000; ++k) kelvin += "\xE2\x84\xAA";
+        for (int k = 0; k < 150000; ++k) open += "<a>", close += "</a>", attrs += " b='c'";
+        CHECK(Seconds([&] {
+            CHECK(!xml(kelvin + "/>") && !xml(kelvin + ">"));
+            CHECK(!xml(open + close) && !xml("<b>" + open + "</b>") && xml(open + "</b>") && !xml(attrs + "/>"));
+        }) < 5);
     }
 
     // Utf8CutLength: only a trailing incomplete character is dropped.

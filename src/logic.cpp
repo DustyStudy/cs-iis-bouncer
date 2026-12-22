@@ -91,9 +91,10 @@ int HexVal(char c) {
     return -1;
 }
 
+bool IsAlnum(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+
 bool IsTokenChar(char c) {
-    bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-    return alnum || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
+    return IsAlnum(c) || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
 }
 
 // RFC 7230 token (tchar): what a header field name may contain.
@@ -1611,6 +1612,115 @@ bool XmlChar(unsigned long c) {
            (c >= 0x10000 && c <= 0x10FFFF);
 }
 
+// One UTF-8 character at s[i] as Go decodes it (no overlong form, surrogate or code point over U+10FFFF): its
+// length, 0 when it is not one.
+size_t Utf8Char(std::string_view s, size_t i, unsigned long* cp) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    if (!len || i + len > s.size()) return 0;
+    *cp = len == 1 ? c : c & (0x7F >> len);
+    for (size_t k = 1; k < len; ++k) {
+        unsigned char t = static_cast<unsigned char>(s[i + k]);
+        if ((t & 0xC0) != 0x80) return 0;
+        *cp = *cp << 6 | (t & 0x3F);
+    }
+    if ((len == 3 && *cp < 0x800) || (len == 4 && *cp < 0x10000) || *cp > 0x10FFFF || (*cp >= 0xD800 && *cp <= 0xDFFF)) return 0;
+    return len;
+}
+
+// The characters over U+007F that Go's encoding/xml takes in a name: anywhere (kNameStart) or not first (kNameRest).
+// Generated from its tables (go1.27, XML 1.0 fourth edition, Appendix B); .NET's XmlConvert.IsStartNCNameChar and
+// IsNCNameChar give the same sets. libxml2 (PHP) follows the fifth edition and takes more.
+const unsigned short kNameStart[][2] = {
+    {0xC0, 0xD6}, {0xD8, 0xF6}, {0xF8, 0x131}, {0x134, 0x13E}, {0x141, 0x148}, {0x14A, 0x17E}, {0x180, 0x1C3},
+    {0x1CD, 0x1F0}, {0x1F4, 0x1F5}, {0x1FA, 0x217}, {0x250, 0x2A8}, {0x2BB, 0x2C1}, {0x386, 0x386}, {0x388, 0x38A},
+    {0x38C, 0x38C}, {0x38E, 0x3A1}, {0x3A3, 0x3CE}, {0x3D0, 0x3D6}, {0x3DA, 0x3DA}, {0x3DC, 0x3DC}, {0x3DE, 0x3DE},
+    {0x3E0, 0x3E0}, {0x3E2, 0x3F3}, {0x401, 0x40C}, {0x40E, 0x44F}, {0x451, 0x45C}, {0x45E, 0x481}, {0x490, 0x4C4},
+    {0x4C7, 0x4C8}, {0x4CB, 0x4CC}, {0x4D0, 0x4EB}, {0x4EE, 0x4F5}, {0x4F8, 0x4F9}, {0x531, 0x556}, {0x559, 0x559},
+    {0x561, 0x586}, {0x5D0, 0x5EA}, {0x5F0, 0x5F2}, {0x621, 0x63A}, {0x641, 0x64A}, {0x671, 0x6B7}, {0x6BA, 0x6BE},
+    {0x6C0, 0x6CE}, {0x6D0, 0x6D3}, {0x6D5, 0x6D5}, {0x6E5, 0x6E6}, {0x905, 0x939}, {0x93D, 0x93D}, {0x958, 0x961},
+    {0x985, 0x98C}, {0x98F, 0x990}, {0x993, 0x9A8}, {0x9AA, 0x9B0}, {0x9B2, 0x9B2}, {0x9B6, 0x9B9}, {0x9DC, 0x9DD},
+    {0x9DF, 0x9E1}, {0x9F0, 0x9F1}, {0xA05, 0xA0A}, {0xA0F, 0xA10}, {0xA13, 0xA28}, {0xA2A, 0xA30}, {0xA32, 0xA33},
+    {0xA35, 0xA36}, {0xA38, 0xA39}, {0xA59, 0xA5C}, {0xA5E, 0xA5E}, {0xA72, 0xA74}, {0xA85, 0xA8B}, {0xA8D, 0xA8D},
+    {0xA8F, 0xA91}, {0xA93, 0xAA8}, {0xAAA, 0xAB0}, {0xAB2, 0xAB3}, {0xAB5, 0xAB9}, {0xABD, 0xABD}, {0xAE0, 0xAE0},
+    {0xB05, 0xB0C}, {0xB0F, 0xB10}, {0xB13, 0xB28}, {0xB2A, 0xB30}, {0xB32, 0xB33}, {0xB36, 0xB39}, {0xB3D, 0xB3D},
+    {0xB5C, 0xB5D}, {0xB5F, 0xB61}, {0xB85, 0xB8A}, {0xB8E, 0xB90}, {0xB92, 0xB95}, {0xB99, 0xB9A}, {0xB9C, 0xB9C},
+    {0xB9E, 0xB9F}, {0xBA3, 0xBA4}, {0xBA8, 0xBAA}, {0xBAE, 0xBB5}, {0xBB7, 0xBB9}, {0xC05, 0xC0C}, {0xC0E, 0xC10},
+    {0xC12, 0xC28}, {0xC2A, 0xC33}, {0xC35, 0xC39}, {0xC60, 0xC61}, {0xC85, 0xC8C}, {0xC8E, 0xC90}, {0xC92, 0xCA8},
+    {0xCAA, 0xCB3}, {0xCB5, 0xCB9}, {0xCDE, 0xCDE}, {0xCE0, 0xCE1}, {0xD05, 0xD0C}, {0xD0E, 0xD10}, {0xD12, 0xD28},
+    {0xD2A, 0xD39}, {0xD60, 0xD61}, {0xE01, 0xE2E}, {0xE30, 0xE30}, {0xE32, 0xE33}, {0xE40, 0xE45}, {0xE81, 0xE82},
+    {0xE84, 0xE84}, {0xE87, 0xE88}, {0xE8A, 0xE8A}, {0xE8D, 0xE8D}, {0xE94, 0xE97}, {0xE99, 0xE9F}, {0xEA1, 0xEA3},
+    {0xEA5, 0xEA5}, {0xEA7, 0xEA7}, {0xEAA, 0xEAB}, {0xEAD, 0xEAE}, {0xEB0, 0xEB0}, {0xEB2, 0xEB3}, {0xEBD, 0xEBD},
+    {0xEC0, 0xEC4}, {0xF40, 0xF47}, {0xF49, 0xF69}, {0x10A0, 0x10C5}, {0x10D0, 0x10F6}, {0x1100, 0x1100},
+    {0x1102, 0x1103}, {0x1105, 0x1107}, {0x1109, 0x1109}, {0x110B, 0x110C}, {0x110E, 0x1112}, {0x113C, 0x113C},
+    {0x113E, 0x113E}, {0x1140, 0x1140}, {0x114C, 0x114C}, {0x114E, 0x114E}, {0x1150, 0x1150}, {0x1154, 0x1155},
+    {0x1159, 0x1159}, {0x115F, 0x1161}, {0x1163, 0x1163}, {0x1165, 0x1165}, {0x1167, 0x1167}, {0x1169, 0x1169},
+    {0x116D, 0x116E}, {0x1172, 0x1173}, {0x1175, 0x1175}, {0x119E, 0x119E}, {0x11A8, 0x11A8}, {0x11AB, 0x11AB},
+    {0x11AE, 0x11AF}, {0x11B7, 0x11B8}, {0x11BA, 0x11BA}, {0x11BC, 0x11C2}, {0x11EB, 0x11EB}, {0x11F0, 0x11F0},
+    {0x11F9, 0x11F9}, {0x1E00, 0x1E9B}, {0x1EA0, 0x1EF9}, {0x1F00, 0x1F15}, {0x1F18, 0x1F1D}, {0x1F20, 0x1F45},
+    {0x1F48, 0x1F4D}, {0x1F50, 0x1F57}, {0x1F59, 0x1F59}, {0x1F5B, 0x1F5B}, {0x1F5D, 0x1F5D}, {0x1F5F, 0x1F7D},
+    {0x1F80, 0x1FB4}, {0x1FB6, 0x1FBC}, {0x1FBE, 0x1FBE}, {0x1FC2, 0x1FC4}, {0x1FC6, 0x1FCC}, {0x1FD0, 0x1FD3},
+    {0x1FD6, 0x1FDB}, {0x1FE0, 0x1FEC}, {0x1FF2, 0x1FF4}, {0x1FF6, 0x1FFC}, {0x2126, 0x2126}, {0x212A, 0x212B},
+    {0x212E, 0x212E}, {0x2180, 0x2182}, {0x3007, 0x3007}, {0x3021, 0x3029}, {0x3041, 0x3094}, {0x30A1, 0x30FA},
+    {0x3105, 0x312C}, {0x4E00, 0x9FA5}, {0xAC00, 0xD7A3},
+};
+const unsigned short kNameRest[][2] = {
+    {0xB7, 0xB7}, {0x2D0, 0x2D1}, {0x300, 0x345}, {0x360, 0x361}, {0x387, 0x387}, {0x483, 0x486}, {0x591, 0x5A1},
+    {0x5A3, 0x5B9}, {0x5BB, 0x5BD}, {0x5BF, 0x5BF}, {0x5C1, 0x5C2}, {0x5C4, 0x5C4}, {0x640, 0x640}, {0x64B, 0x652},
+    {0x660, 0x669}, {0x670, 0x670}, {0x6D6, 0x6E4}, {0x6E7, 0x6E8}, {0x6EA, 0x6ED}, {0x6F0, 0x6F9}, {0x901, 0x903},
+    {0x93C, 0x93C}, {0x93E, 0x94D}, {0x951, 0x954}, {0x962, 0x963}, {0x966, 0x96F}, {0x981, 0x983}, {0x9BC, 0x9BC},
+    {0x9BE, 0x9C4}, {0x9C7, 0x9C8}, {0x9CB, 0x9CD}, {0x9D7, 0x9D7}, {0x9E2, 0x9E3}, {0x9E6, 0x9EF}, {0xA02, 0xA02},
+    {0xA3C, 0xA3C}, {0xA3E, 0xA42}, {0xA47, 0xA48}, {0xA4B, 0xA4D}, {0xA66, 0xA71}, {0xA81, 0xA83}, {0xABC, 0xABC},
+    {0xABE, 0xAC5}, {0xAC7, 0xAC9}, {0xACB, 0xACD}, {0xAE6, 0xAEF}, {0xB01, 0xB03}, {0xB3C, 0xB3C}, {0xB3E, 0xB43},
+    {0xB47, 0xB48}, {0xB4B, 0xB4D}, {0xB56, 0xB57}, {0xB66, 0xB6F}, {0xB82, 0xB83}, {0xBBE, 0xBC2}, {0xBC6, 0xBC8},
+    {0xBCA, 0xBCD}, {0xBD7, 0xBD7}, {0xBE7, 0xBEF}, {0xC01, 0xC03}, {0xC3E, 0xC44}, {0xC46, 0xC48}, {0xC4A, 0xC4D},
+    {0xC55, 0xC56}, {0xC66, 0xC6F}, {0xC82, 0xC83}, {0xCBE, 0xCC4}, {0xCC6, 0xCC8}, {0xCCA, 0xCCD}, {0xCD5, 0xCD6},
+    {0xCE6, 0xCEF}, {0xD02, 0xD03}, {0xD3E, 0xD43}, {0xD46, 0xD48}, {0xD4A, 0xD4D}, {0xD57, 0xD57}, {0xD66, 0xD6F},
+    {0xE31, 0xE31}, {0xE34, 0xE3A}, {0xE46, 0xE4E}, {0xE50, 0xE59}, {0xEB1, 0xEB1}, {0xEB4, 0xEB9}, {0xEBB, 0xEBC},
+    {0xEC6, 0xEC6}, {0xEC8, 0xECD}, {0xED0, 0xED9}, {0xF18, 0xF19}, {0xF20, 0xF29}, {0xF35, 0xF35}, {0xF37, 0xF37},
+    {0xF39, 0xF39}, {0xF3E, 0xF3F}, {0xF71, 0xF84}, {0xF86, 0xF8B}, {0xF90, 0xF95}, {0xF97, 0xF97}, {0xF99, 0xFAD},
+    {0xFB1, 0xFB7}, {0xFB9, 0xFB9}, {0x20D0, 0x20DC}, {0x20E1, 0x20E1}, {0x3005, 0x3005}, {0x302A, 0x302F},
+    {0x3031, 0x3035}, {0x3099, 0x309A}, {0x309D, 0x309E}, {0x30FC, 0x30FE},
+};
+
+template <size_t N>
+bool InRanges(const unsigned short (&t)[N][2], unsigned long c) {
+    auto it = std::upper_bound(t, t + N, c, [](unsigned long v, const unsigned short(&r)[2]) { return v < r[0]; });
+    return it != t && c <= (*(it - 1))[1];
+}
+
+// Past the name at s[i], read as Go does: up to the first ASCII byte no name can hold. kBad when that is no valid
+// name (Go fails the document), kCut when the input ends first.
+size_t SkipXmlName(std::string_view s, size_t i) {
+    size_t e = i;
+    while (e < s.size() && (static_cast<unsigned char>(s[e]) >= 0x80 || IsAlnum(s[e]) || s[e] == '_' || s[e] == ':' ||
+                            s[e] == '.' || s[e] == '-'))
+        ++e;
+    if (e == s.size()) return kCut;
+    if (e == i) return kBad;
+    for (size_t k = i; k < e;) {
+        unsigned long c = 0;
+        size_t len = Utf8Char(s, k, &c);
+        bool start = c < 0x80 ? c >= ':' : InRanges(kNameStart, c);  // digits, '-' and '.' sort below ':'
+        if (!len || (!start && (k == i || (c >= 0x80 && !InRanges(kNameRest, c))))) return kBad;
+        k += len;
+    }
+    return e;
+}
+
+// The same for an element or attribute name: "prefix:local", or all local when either side is empty.
+size_t SkipXmlQName(std::string_view s, size_t i, std::string_view* prefix, std::string_view* local) {
+    size_t e = SkipXmlName(s, i);
+    if (e >= kCut) return e;
+    std::string_view name = s.substr(i, e - i);
+    size_t c = name.find(':');
+    if (c != std::string_view::npos && name.find(':', c + 1) != std::string_view::npos) return kBad;
+    const bool split = c != std::string_view::npos && c > 0 && c + 1 < name.size();
+    *prefix = split ? name.substr(0, c) : std::string_view();
+    *local = split ? name.substr(c + 1) : name;
+    return e;
+}
+
 // Go's procInst: the value of the first `param=` followed by a quote, else "".
 std::string_view GoProcInst(std::string_view s, std::string_view param) {
     for (size_t i = 0;;) {
@@ -1636,21 +1746,13 @@ bool UnsafeXml(std::string_view s, bool truncated) {
     // UTF-8 as Go decodes it (no overlong form, surrogate or code point over U+10FFFF), XML characters only.
     bool midChar = false;  // truncated inside a character: Go fails on it anywhere but in a comment or a PI
     for (size_t i = 0; i < n;) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
-        if (!len) return true;
-        if (i + len > n) {  // cut inside a character
-            if (!truncated) return true;
+        unsigned long cp = 0;
+        size_t len = Utf8Char(s, i, &cp);
+        if (!len && truncated && i == Utf8CutLength(s)) {
             midChar = true;
             break;
         }
-        unsigned long cp = len == 1 ? c : c & (0x7F >> len);
-        for (size_t k = 1; k < len; ++k) {
-            unsigned char t = static_cast<unsigned char>(s[i + k]);
-            if ((t & 0xC0) != 0x80) return true;
-            cp = cp << 6 | (t & 0x3F);
-        }
-        if ((len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || !XmlChar(cp)) return true;
+        if (!len || !XmlChar(cp)) return true;
         i += len;
     }
     for (size_t a = s.find("&#"); a != npos; a = s.find("&#", a + 2)) {
@@ -1665,12 +1767,19 @@ bool UnsafeXml(std::string_view s, bool truncated) {
     }
     static const char* const kAutoClose[] = {"basefont", "br",  "area",    "link", "img",  "param", "hr",
                                              "input",    "col", "frame",   "isindex", "base", "meta"};
+    // The open elements, as offsets into s (a body is at most 16 MiB) so that "<a><a>..." costs little memory.
+    struct Open {
+        unsigned at, prefix, local;  // the local name's start; the lengths of the prefix and the local name
+        bool ns;                     // declares a namespace
+    };
+    std::vector<Open> open;
     int pieces = 0;  // text pieces (non-blank text, CDATA) since the last tag: .NET joins them, Coraza does not
     for (size_t i = 0; i < n;) {
         if (s[i] != '<') {
             size_t e = (std::min)(s.find('<', i), n);
             std::string_view text = s.substr(i, e - i);
             if (text.find_first_not_of(" \t\r\n") != npos && ++pieces > 1) return true;
+            if (text.find("]]>") != npos) return true;  // Go: an error in text; allowed in quotes
             // Ending inside an entity reference (&am), Go drops the whole last text node, not just the reference.
             if (e == n && text.rfind('&') != npos && text.find(';', text.rfind('&')) == npos) return true;
             i = e;
@@ -1683,45 +1792,95 @@ bool UnsafeXml(std::string_view s, bool truncated) {
         };
         int comment = starts("<!--"), cdata = starts("<![CDATA[");
         if (comment < 0 || cdata < 0) break;
-        if (comment || cdata) {
-            size_t e = s.find(comment ? "-->" : "]]>", i + (comment ? 4 : 9));
-            if (cdata && ++pieces > 1) return true;
-            if (e == npos && cdata) return true;  // Go fails at EOF inside CDATA, unlike an unclosed tag or comment
-            if (e == npos) return false;
+        if (comment) {
+            size_t e = s.find("--", i + 4);  // Go: only the end of a comment may hold "--"
+            if (e == npos || e + 2 == n) return false;
+            if (s[e + 2] != '>') return true;
+            i = e + 3;
+            continue;
+        }
+        if (cdata) {
+            size_t e = s.find("]]>", i + 9);
+            // Go fails at EOF inside CDATA, unlike an unclosed tag or comment.
+            if (++pieces > 1 || e == npos) return true;
             i = e + 3;
             continue;
         }
         if (r.substr(0, 2) == "<!") return true;  // DOCTYPE and its entities: XmlDocument expands them, Go does not
         if (r.substr(0, 2) == "<?") {
-            size_t e = s.find("?>", i + 2);
+            size_t t = SkipXmlName(s, i + 2);  // the target
+            if (t == kBad) return true;
+            if (t == kCut) return false;
+            size_t e = s.find("?>", t);
             if (e == npos) return false;
-            std::string_view pi = s.substr(i + 2, e - i - 2);
-            size_t t = pi.find_first_of(" \t\r\n");
-            if (pi.substr(0, t) == "xml") {  // Go checks every <?xml?>, not just the declaration
+            if (s.substr(i + 2, t - i - 2) == "xml") {  // Go checks every <?xml?>, not just the declaration
+                std::string_view pi = s.substr(t, e - t);
                 std::string_view ver = GoProcInst(pi, "version"), enc = GoProcInst(pi, "encoding");
                 if ((!ver.empty() && ver != "1.0") || (!enc.empty() && Lower(std::string(enc)) != "utf-8")) return true;
             }
             i = e + 2;
             continue;
         }
-        // A tag, up to '>' outside quotes.
+        // A tag, read as Go reads it.
         pieces = 0;
-        size_t j = i + 1;
-        for (char q = 0; j < n && (q || s[j] != '>'); ++j)
-            if (q ? s[j] == q : s[j] == '"' || s[j] == '\'') q = q ? 0 : s[j];
-        if (j == n) return midChar;
-        if (s[i + 1] != '/' && s[j - 1] != '/') {
+        const bool end = i + 1 < n && s[i + 1] == '/';
+        std::string_view prefix, local;
+        size_t j = SkipXmlQName(s, i + 1 + end, &prefix, &local);
+        auto blank = [&] {
+            while (j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n')) ++j;
+            return j == n;
+        };
+        if (j == kBad) return true;
+        if (j == kCut || blank()) return midChar;
+        if (end) {
+            if (s[j] != '>') return true;
+            // Not Strict, an end tag also closes the open elements inside the one it names; Go fails when it names
+            // none, when only the prefix differs, or when one of those it closes declares a namespace.
+            for (bool found = false; !found; open.pop_back()) {
+                if (open.empty()) return true;
+                const Open& top = open.back();
+                found = s.substr(top.at, top.local) == local;
+                if (found ? s.substr(top.at - (top.prefix ? top.prefix + 1 : 0), top.prefix) != prefix : top.ns) return true;
+            }
+            i = j + 1;
+            continue;
+        }
+        bool empty = false, ns = false;
+        while (s[j] != '>') {
+            if (s[j] == '/') {
+                if (++j == n) return midChar;
+                if (s[j] != '>') return true;
+                empty = true;
+                break;
+            }
+            std::string_view attrPrefix, attr;
+            j = SkipXmlQName(s, j, &attrPrefix, &attr);
+            if (j == kBad) return true;
+            if (j == kCut || blank()) return midChar;
+            ns |= attrPrefix == "xmlns" || (attrPrefix.empty() && attr == "xmlns");
+            if (s[j] != '=') continue;  // no value: Go takes the name
+            ++j;
+            if (blank()) return midChar;
+            if (s[j] == '"' || s[j] == '\'') {
+                const char q = s[j++];
+                while (j < n && s[j] != q && s[j] != '<') ++j;
+                if (j < n && s[j] == '<') return true;
+                j += j < n;
+            } else {  // unquoted: these bytes, maybe none
+                while (j < n && (IsAlnum(s[j]) || s[j] == '_' || s[j] == ':' || s[j] == '-')) ++j;
+            }
+            if (blank()) return midChar;
+        }
+        if (!empty) {
             // Go's HTML mode closes these as soon as they open: an end tag after content then fails the document.
-            std::string_view name = s.substr(i + 1, j - i - 1);
-            name = name.substr(0, name.find_first_of(" \t\r\n/"));
-            name = name.substr(name.find(':') + 1);  // the local name (npos + 1 == 0)
-            // Go compares with strings.EqualFold, where the Kelvin sign is 'k' and U+017F (long s) is 's'.
-            std::string folded = Lower(std::string(name));
-            for (auto [from, to] : {std::pair<const char*, char>{"\xE2\x84\xAA", 'k'}, {"\xC5\xBF", 's'}})
-                for (size_t at = 0; (at = folded.find(from, at)) != std::string::npos; ++at)
-                    folded.replace(at, std::char_traits<char>::length(from), 1, to);
+            // It compares with strings.EqualFold, where the Kelvin sign is 'k' (and U+017F 's', but no name holds it).
+            std::string folded;
+            if (local.size() <= 24) folded = Lower(std::string(local));  // the longest is 8 characters, 3 bytes each
+            for (size_t at = 0; (at = folded.find("\xE2\x84\xAA", at)) != std::string::npos; ++at) folded.replace(at, 3, 1, 'k');
             for (const char* a : kAutoClose)
                 if (folded == a) return true;
+            open.push_back({static_cast<unsigned>(local.data() - s.data()), static_cast<unsigned>(prefix.size()),
+                            static_cast<unsigned>(local.size()), ns});
         }
         i = j + 1;
     }
