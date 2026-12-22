@@ -18,6 +18,7 @@
 
 #include "appsec_client.h"
 #include "logic.h"
+#include "module_logic.h"
 #include "version.h"
 
 namespace {
@@ -623,19 +624,21 @@ private:
         const csb::Policy& pol = *policy;
         if (pol.off) return RQ_NOTIFICATION_CONTINUE;
         ri.host = RoutedHost(raw);
-        ri.verb = req->GetHttpMethod();
+        const std::string verb = req->GetHttpMethod();  // as sent, for the events
+        ri.verb = csb::StandardVerb(verb);
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
         ri.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
 
         csb::Headers headers;
         for (int i = 0; i < HttpHeaderRequestMaximum; ++i) {
             const HTTP_KNOWN_HEADER& kh = raw->Headers.KnownHeaders[i];
-            if (kh.pRawValue && kh.RawValueLength) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
+            if (kh.pRawValue) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
         }
         for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i) {
             const HTTP_UNKNOWN_HEADER& uh = raw->Headers.pUnknownHeaders[i];
-            if (uh.pName && uh.pRawValue)
-                headers.emplace_back(std::string(uh.pName, uh.NameLength), std::string(uh.pRawValue, uh.RawValueLength));
+            if (uh.pName)  // pRawValue can be null for an empty value; the application still finds the header
+                headers.emplace_back(std::string(uh.pName, uh.NameLength),
+                                     uh.pRawValue ? std::string(uh.pRawValue, uh.RawValueLength) : std::string());
         }
 
         ri.ip = csb::ClientIp(peer, g_cfg, headers);
@@ -643,7 +646,7 @@ private:
         // Trusted fields first; every client-controlled value is quoted (LogValue), so none can forge a field.
         auto where = [&]() {
             return " ip=" + ri.ip + (ri.ip == peer ? std::string() : " peer=" + peer) + " request_id=" + id +
-                   " site=" + csb::LogValue(site) + " verb=" + csb::LogValue(ri.verb) + " host=" + csb::LogValue(ri.host) +
+                   " site=" + csb::LogValue(site) + " verb=" + csb::LogValue(verb) + " host=" + csb::LogValue(ri.host) +
                    " uri=" + csb::LogValue(csb::LogUri(ri.uri, g_cfg.log_query));
         };
 
@@ -780,11 +783,14 @@ private:
         // The checks that read the body say nothing about compressed bytes.
         const std::string_view text = compressed ? std::string_view() : seen;
         // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
-        // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
+        // body (inspected or not, "Content-Length: 00" too), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
         // bytes and would see nothing, so a charset it cannot read is a detection.
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
+        const HTTP_KNOWN_HEADER* kh = raw->Headers.KnownHeaders;
+        const bool charsetApplies = hasBody || csb::SystemWebHasBody(kh[HttpHeaderContentLength].pRawValue != nullptr, cl,
+                                                                     kh[HttpHeaderTransferEncoding].pRawValue != nullptr);
         bool badCharset = !allowed(csb::kCheckCharset) &&
-                          ((hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
+                          ((charsetApplies && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
                            (!text.empty() && csb::UnsafeBodyEncoding(text)));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
         // files; a multipart body not in the canonical form browsers send is a detection.

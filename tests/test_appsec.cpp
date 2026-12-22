@@ -1,5 +1,6 @@
 // Tests for src/appsec_client.cpp against local stand-ins for a slow, stuck or absent AppSec engine:
 // the whole call must end by its deadline (plus kSlackMs) and keep its error classification.
+// Also for src/module_logic.h, the parts of module.cpp that need no IIS.
 // Build and run with build.cmd; exits non-zero on failure.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "../src/appsec_client.h"
+#include "../src/module_logic.h"
 
 static int g_fails = 0;
 #define CHECK(c)                                                          \
@@ -51,6 +53,8 @@ struct Server {
     std::atomic<bool> stop{false};
     std::thread acceptor;
     std::vector<std::thread> conns;  // only the acceptor adds, joined after it ends
+    bool keepHead = false;  // for a server with one connection: head gets its request line and headers
+    std::string head;       // read after Stop
 };
 
 // recv that gives up when the server stops; 0 on close, -1 on error or stop.
@@ -88,6 +92,7 @@ static void Serve(Server* sv, SOCKET s) {
         if (n <= 0) return (void)closesocket(s);
         req.append(buf.data(), n);
     }
+    if (sv->keepHead) sv->head = req.substr(0, end + 2);
     size_t want = 0, cl = req.find("Content-Length: ");
     if (cl != std::string::npos && cl < end) want = strtoul(req.c_str() + cl + 16, nullptr, 10);
     size_t have = req.size() - end - 4;
@@ -189,11 +194,55 @@ static Result Call(const char* name, const wchar_t* host, int port, DWORD bodyLe
 static bool InBounds(const Result& r, DWORD timeoutMs) { return r.ms <= timeoutMs + kSlackMs; }
 static bool NotEarly(const Result& r, DWORD timeoutMs) { return r.ms >= timeoutMs - 20.0; }
 
+// What module.cpp sends AppSec about the method, and when the Content-Type charset applies.
+static void TestRequestReading() {
+    // ASP.NET Core and MVC route "post" as POST.
+    CHECK(csb::StandardVerb("post") == "POST" && csb::StandardVerb("Get") == "GET" && csb::StandardVerb("pATCH") == "PATCH");
+    CHECK(csb::StandardVerb("GET") == "GET" && csb::StandardVerb("DELETE") == "DELETE");
+    CHECK(csb::StandardVerb("PROPFIND") == "PROPFIND" && csb::StandardVerb("propfind") == "propfind");
+    CHECK(csb::StandardVerb("POSTX") == "POSTX" && csb::StandardVerb("pos") == "pos" && csb::StandardVerb("") == "");
+    // Measured with HttpWorkerRequest.HasEntityBody of .NET Framework 4.8.
+    CHECK(csb::SystemWebHasBody(true, "00", false) && csb::SystemWebHasBody(true, "+0", false));
+    CHECK(csb::SystemWebHasBody(true, "", false) && csb::SystemWebHasBody(true, "5", false));
+    CHECK(csb::SystemWebHasBody(false, "", true) && csb::SystemWebHasBody(true, "0", true));
+    // A bodyless request may carry any charset: a plain GET, and "Content-Length: 0".
+    CHECK(!csb::SystemWebHasBody(false, "", false) && !csb::SystemWebHasBody(true, "0", false));
+}
+
+// Headers with an empty value: WinHTTP must take them all (a refusal would block the request) and send them.
+static void TestEmptyHeaders() {
+    // What BuildAppsecHeaders forwards of http.sys's known headers.
+    const char* const names[] = {
+        "Cache-Control", "Date", "Pragma", "Via", "Warning", "Allow", "Content-Type", "Content-Encoding", "Content-Language",
+        "Content-Location", "Content-MD5", "Content-Range", "Expires", "Last-Modified", "Accept", "Accept-Charset",
+        "Accept-Encoding", "Accept-Language", "Authorization", "Cookie", "From", "If-Match", "If-Modified-Since",
+        "If-None-Match", "If-Range", "If-Unmodified-Since", "Max-Forwards", "Proxy-Authorization", "Referer", "Range",
+        "Translate", "X-Internal-Auth"};
+    std::wstring headers;
+    for (const char* n : names) headers += std::wstring(n, n + strlen(n)) + L": \r\n";
+    for (DWORD bodyLen : {0ul, 100ul}) {
+        Server sv;
+        sv.keepHead = true;
+        Start(&sv, Mode::Fast);
+        Result r = Call("empty header values", L"127.0.0.1", sv.port, bodyLen, 10000, 0, headers.c_str());
+        CHECK(r.status == 200 && r.err == 0);
+        Stop(&sv);
+        std::string head = "\r\n" + sv.head;
+        for (const char* n : names) {
+            bool sent = head.find("\r\n" + std::string(n) + ":") != std::string::npos;
+            if (!sent) std::printf("not sent: %s\n", n);
+            CHECK(sent);
+        }
+    }
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     const DWORD t = 200;
 
+    TestRequestReading();
+    TestEmptyHeaders();
     {
         Server sv;
         Start(&sv, Mode::Fast);
