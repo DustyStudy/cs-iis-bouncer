@@ -674,7 +674,8 @@ else {
         New-Item -ItemType Directory $ConfigDir | Out-Null; Set-Content -LiteralPath $ConfigPath 'api_key: x'
         foreach ($p in $ConfigDir, $ConfigPath) {
             $isDir = $p -eq $ConfigDir; $inh = if ($isDir) { 'ContainerInherit, ObjectInherit' } else { 'None' }
-            $a = Get-Acl -LiteralPath $p; $a.SetAccessRuleProtection($true, $false)
+            # From scratch, not Get-Acl: where TEMP passes no entries on, a new file has explicit ones (SYSTEM), which survive the protection.
+            $a = New-Object "Security.AccessControl.$(if ($isDir) { 'Directory' } else { 'File' })Security"; $a.SetAccessRuleProtection($true, $false)
             foreach ($e in @($me, 'FullControl'), @('S-1-5-32-568', 'ReadAndExecute')) { $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$e[0], $e[1], $inh, 'None', 'Allow'))) }
             if ($isDir) {  # as ProgramData's default: users may add files, their creator owns them
                 $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'WriteData, AppendData, WriteAttributes', 'ContainerInherit', 'None', 'Allow')))
