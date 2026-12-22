@@ -6,18 +6,35 @@
   Copies the x64/x86 DLLs, writes the config (log_only: true unless -Enforce), registers the
   Event Log source, adds the native module to IIS for every site, and creates a daily task
   that updates the CrowdSec hub (Windows has no hub auto-update).
+  An upgrade stops the whole server's IIS while the DLLs are replaced, and keeps the replaced DLLs in
+  '<Program Files>\CrowdSec IIS Bouncer\previous': install.ps1 -SourceDir "<that folder>" goes back to them.
+
+  Exit codes: 0 installed, and AppSec answered 200 to a test request. 1 not installed (rolled back), or
+  installed but AppSec rejects the API key or IIS did not start. 3 installed, but requests are not being
+  inspected: AppSec does not answer, or answers with an unexpected status.
 .PARAMETER ApiKeyFile
   File holding a bouncer API key. If omitted, one is created with 'cscli bouncers add'.
   An existing config is kept: if its api_key differs, the install stops (edit api_key in the config instead).
 .PARAMETER AppsecUrl
   AppSec endpoint, default http://127.0.0.1:7422/. Like -ApiKeyFile, it must match an existing config's appsec_url.
+  With another server's AppSec, -ApiKeyFile and -NoHubTask, no local CrowdSec is needed.
+.PARAMETER AllowInsecureAppsecUrl
+  Accept a plain http:// -AppsecUrl on another host: the API key, cookies and bodies cross the network in clear text.
 .PARAMETER Enforce
   Block requests (log_only: false). Default is log only.
+.PARAMETER NoHubTask
+  Do not create the daily hub task, and remove the one an earlier run created (for fleets that roll out hub rules
+  themselves). A run without the switch creates it again.
+.PARAMETER ValidateConfig
+  Only check the existing config: exit 0 when every line is valid, else list the bad lines and exit 1. Changes nothing.
 #>
 param(
     [string]$ApiKeyFile,
     [string]$AppsecUrl = 'http://127.0.0.1:7422/',
     [switch]$Enforce,
+    [switch]$AllowInsecureAppsecUrl,
+    [switch]$NoHubTask,
+    [switch]$ValidateConfig,
     [string]$SourceDir = "$PSScriptRoot\..\out"  # a string: a command here would run before the PATH below is set
 )
 # First, before any command: PowerShell looks up a cmdlet whose module is not loaded yet (Split-Path, Get-Service...)
@@ -61,9 +78,146 @@ $Fsutil     = Join-Path $WinDir 'System32\fsutil.exe'
 $CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
 $TaskName   = 'CrowdSec hub upgrade'
 
+# The values of one key in file order, parsed as logic.cpp's ParseConfig does (the module keeps the last valid one).
+# Key case folded for A-Z only, as ParseConfig: -match would also take U+212A (Kelvin) for k or U+017F for s.
+function Get-ConfigValue([string]$Text, [string]$Key) {
+    $k = [regex]::Replace($Key, '[a-z]', { param($m) "[$($m.Value.ToUpperInvariant())$($m.Value)]" })
+    foreach ($l in $Text -split '\r\n|\r|\n') {
+        if ($l -cnotmatch "^[ \t]*$k[ \t]*:(.*)$") { continue }
+        $v = $Matches[1].Trim(" `t")
+        if ($v -match "^'((?:[^']|'')*)'[ \t]*(#.*)?$") { $v = $Matches[1] -replace "''", "'" }
+        elseif ($v -match '^"((?:[^"\\]|\\.)*)"[ \t]*(#.*)?$') { $v = $Matches[1] -replace '\\(["\\])', '$1' }
+        elseif ($v -match '^[''"]') { continue }  # bad quoting: the module skips the line
+        else { $v = ($v -replace '(^|[ \t])#.*$', '').Trim(" `t") }
+        $v
+    }
+}
+function ConvertTo-AsciiLower([string]$s) { [regex]::Replace($s, '[A-Z]', { param($m) $m.Value.ToLowerInvariant() }) }
+function Test-Cidr([string]$s) {
+    if ($s -cnotmatch '\A([0-9A-Fa-f:.]+)(?:/([0-9]{1,9}))?\z') { return $false }
+    $ip = $Matches[1]; $bits = $Matches[2]; $max = 32
+    if ($ip.Contains(':')) { $max = 128; $a = $null; if (-not [Net.IPAddress]::TryParse($ip, [ref]$a)) { return $false } }
+    # Not TryParse: it also takes '10', '10.1' and octal parts, which the module rejects.
+    elseif ($ip -cnotmatch '\A(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?!\z)|\z)){4}\z') { return $false }
+    -not $bits -or [int]$bits -le $max
+}
+# The config keys, each with what its value must be.
+$ConfigRules = @{
+    appsec_url = 'an http:// or https:// URL'; api_key = 'a single-line API key'; appsec_timeout_ms = '10-60000'
+    appsec_failure_action = 'passthrough or ban'; log_only = 'true or false'; max_body_bytes = '0-16777216'
+    body_limit_action = 'pass, log or block'; log_query = 'full, names or none'
+    trusted_proxies = 'a comma-separated list of IP addresses or CIDR ranges'; client_ip_header = 'a header name'
+    max_concurrent_bodies = '1-1000'; max_concurrent_bodies_per_client = '1-1000'
+    override = "'site=...; path=/...; setting=value' with at least a site or path and one setting, no name twice"
+}
+# Would the module (ParseConfig) take this value for this key?
+function Test-ConfigSetting([string]$Key, [string]$Value) {
+    $v = ConvertTo-AsciiLower $Value
+    $range = switch ($Key) {
+        'appsec_timeout_ms' { 10, 60000 }
+        'max_body_bytes' { 0, 16777216 }
+        'max_concurrent_bodies' { 1, 1000 }
+        'max_concurrent_bodies_per_client' { 1, 1000 }
+    }
+    if ($range) { return $v -cmatch '\A[0-9]{1,9}\z' -and [int]$v -ge $range[0] -and [int]$v -le $range[1] }
+    switch ($Key) {
+        'appsec_url' { return $v -cmatch '\Ahttps?://\S+\z' }
+        'api_key' { return $Value -cmatch '\A[A-Za-z0-9+/=_-]+\z' }  # as Assert-ApiKey
+        'appsec_failure_action' { return $v -cin 'passthrough', 'ban' }
+        'log_only' { return $v -cin 'true', 'yes', '1', 'false', 'no', '0' }
+        'body_limit_action' { return $v -cin 'pass', 'log', 'block' }
+        'log_query' { return $v -cin 'full', 'names', 'none' }
+        'client_ip_header' { return $v -cmatch '\A[a-z0-9!#$%&''*+.^_`|~-]+\z' }
+        'trusted_proxies' {
+            foreach ($i in $v -split ',') { $i = $i.Trim(" `t"); if ($i -and -not (Test-Cidr $i)) { return $false } }
+            return $true
+        }
+        'override' {
+            $scope = $setting = $false; $seen = @()
+            foreach ($i in $Value -split ';') {
+                if (-not $i.Trim(" `t")) { continue }
+                $n, $x = $i -split '=', 2
+                if ($null -eq $x) { return $false }
+                $n = ConvertTo-AsciiLower $n.Trim(" `t"); $x = $x.Trim(" `t")
+                if ($n -cin $seen) { return $false }
+                $seen += $n
+                if ($n -ceq 'site') { if (-not $x) { return $false }; $scope = $true }
+                elseif ($n -ceq 'path') { if ($x -cnotmatch '\A/') { return $false }; $scope = $true }
+                elseif ($n -ceq 'allow') {
+                    foreach ($c in (ConvertTo-AsciiLower $x) -split ',') {
+                        $c = $c.Trim(" `t")
+                        if (-not $c) { continue }
+                        if ($c -cnotin 'charset', 'multipart', 'encoding', 'body_type', 'structured', 'form_copy', 'header') { return $false }
+                        $setting = $true
+                    }
+                }
+                elseif ($n -cin 'off', 'log_only', 'appsec_failure_action', 'max_body_bytes', 'body_limit_action') {
+                    if (-not (Test-ConfigSetting ($n -creplace '\Aoff\z', 'log_only') $x)) { return $false }  # off: true or false too
+                    $setting = $true
+                }
+                else { return $false }
+            }
+            return $scope -and $setting
+        }
+    }
+    $false
+}
+# The lines the module would skip (it then runs on a default), as 'line N: why'. Never the text of a line, which may hold
+# the api_key, and no pipelines (Module Logging).
+function Get-ConfigProblem([string]$Text) {
+    $n = 0; $hasKey = $false; $seen = @()
+    foreach ($l in $Text -split '\r\n|\r|\n') {
+        $n++
+        $t = $l.Trim(" `t")
+        if (-not $t -or $t[0] -eq [char]'#') { continue }
+        $colon = $t.IndexOf([char]':')
+        if ($colon -lt 0) { "line ${n}: expected 'key: value'"; continue }
+        $k = ConvertTo-AsciiLower $t.Substring(0, $colon).Trim(" `t")
+        if ($k -cnotin $ConfigRules.Keys) { "line ${n}: unknown key$(if ($k -cmatch '\A[a-z_]{1,40}\z') { " '$k'" })"; continue }
+        $v = @(Get-ConfigValue $l $k)
+        if (-not $v.Count) { "line ${n}: bad quoting for $k"; continue }
+        if ($k -ceq 'api_key') { $hasKey = $true }
+        if (-not (Test-ConfigSetting $k $v[0])) { "line ${n}: $k must be $($ConfigRules[$k])"; continue }
+        if ($k -cne 'override' -and $k -cin $seen) { "line ${n}: $k is set twice" }
+        $seen += $k
+    }
+    if (-not $hasKey) { 'no api_key line: the module passes every request' }
+}
+# The text of a kept config as the module reads it, from the file's bytes.
+function Get-KeptConfigText([byte[]]$prevConfig) {
+    # ParseConfig reads UTF-8 only; BOM-sniffing readers would decode a UTF-16 BOM file differently (and drop api_key on rewrite).
+    if ($prevConfig.Length -ge 2 -and (($prevConfig[0] -eq 0xFF -and $prevConfig[1] -eq 0xFE) -or ($prevConfig[0] -eq 0xFE -and $prevConfig[1] -eq 0xFF))) { throw "$ConfigPath (kept) starts with a UTF-16 byte-order mark; the module reads UTF-8 only. Save it as UTF-8 and rerun." }
+    $prevText = [Text.Encoding]::UTF8.GetString($prevConfig)
+    # One BOM only, as ParseConfig. Index check, not StartsWith: on PS 5.1 that is culture-sensitive and always true for U+FEFF.
+    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { $prevText = $prevText.Substring(1) }
+    # A second BOM hides the first line from the module; the -Enforce rewrite (from $prevText, written without a BOM) would make it the only BOM and unhide that line.
+    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { throw "$ConfigPath (kept) starts with two BOMs, so the module ignores its first line. Remove one and rerun." }
+    $prevText
+}
+if ($ValidateConfig) {
+    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { Write-Warning "$ConfigPath does not exist."; exit 1 }
+    try { $bad = @(Get-ConfigProblem (Get-KeptConfigText ([IO.File]::ReadAllBytes($ConfigPath)))) } catch { $bad = @("$_") }
+    if ($bad) { Write-Warning "$ConfigPath has errors:`n  $($bad -join "`n  ")"; exit 1 }
+    Write-Host "$ConfigPath is valid"
+    exit 0
+}
+
+# AppSec on this server: 127.0.0.0/8, ::1 or localhost. Not [Uri]::IsLoopback, whose list of names is wider.
+function Test-LoopbackUrl([string]$Url) {
+    $u = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u)) { return $false }
+    $u.Host -ieq 'localhost' -or ($u.HostNameType -eq 'IPv6' -and [Net.IPAddress]::IPv6Loopback.Equals([Net.IPAddress]::Parse($u.DnsSafeHost))) -or ($u.HostNameType -eq 'IPv4' -and $u.Host -cmatch '\A127\.')
+}
+$clearText = 'is plain http to another host: the API key, cookies and request bodies cross the network in clear text'
+if (-not $AllowInsecureAppsecUrl -and $AppsecUrl -cmatch '\Ahttp:' -and -not (Test-LoopbackUrl $AppsecUrl) -and -not (Test-Path -LiteralPath $ConfigPath)) {
+    throw "-AppsecUrl '$AppsecUrl' $clearText. Use https://, or pass -AllowInsecureAppsecUrl to accept that."
+}
+
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
-if (-not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found)." }
-if (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig)) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
+# Nothing here runs the local CrowdSec when AppSec is another server's, the key is given and there is no hub task.
+$needCrowdsec = -not ($ApiKeyFile -and $NoHubTask -and -not (Test-LoopbackUrl $AppsecUrl))
+if ($needCrowdsec -and -not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found). To use another server's AppSec, pass -AppsecUrl, -ApiKeyFile and -NoHubTask." }
+if ($needCrowdsec -and (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig))) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
 # A standard user can create a task with this name in the root folder; Register-ScheduledTask -Force would update it
 # and keep that user's rights on it (run it at a chosen time, disable it). Only ours runs as SYSTEM, which a user cannot set.
 $oldTask = $null
@@ -191,20 +345,6 @@ function Assert-ApiKey([string]$Key, [string]$From) {
     # -c: with IgnoreCase, [A-Za-z] also matches U+212A (Kelvin) and U+0130.
     if ($Key -cnotmatch '\A[A-Za-z0-9+/=_-]+\z') { throw "$From does not hold a single-line API key." }
 }
-# The values of one key in file order, parsed as logic.cpp's ParseConfig does (the module keeps the last valid one).
-# Key case folded for A-Z only, as ParseConfig: -match would also take U+212A (Kelvin) for k or U+017F for s.
-function Get-ConfigValue([string]$Text, [string]$Key) {
-    $k = [regex]::Replace($Key, '[a-z]', { param($m) "[$($m.Value.ToUpperInvariant())$($m.Value)]" })
-    foreach ($l in $Text -split '\r\n|\r|\n') {
-        if ($l -cnotmatch "^[ \t]*$k[ \t]*:(.*)$") { continue }
-        $v = $Matches[1].Trim(" `t")
-        if ($v -match "^'((?:[^']|'')*)'[ \t]*(#.*)?$") { $v = $Matches[1] -replace "''", "'" }
-        elseif ($v -match '^"((?:[^"\\]|\\.)*)"[ \t]*(#.*)?$') { $v = $Matches[1] -replace '\\(["\\])', '$1' }
-        elseif ($v -match '^[''"]') { continue }  # bad quoting: the module skips the line
-        else { $v = ($v -replace '(^|[ \t])#.*$', '').Trim(" `t") }
-        $v
-    }
-}
 # One request with the headers the module sends (logic.cpp). Returns the HTTP status, or 0 when nothing answers.
 function Get-AppsecStatus([string]$Url, [string]$Key) {
     $resp = $null
@@ -235,13 +375,7 @@ $prevAcl = $null
 if ($configExisted) {
     Assert-TrustedOwner $ConfigPath 'config'
     $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
-    # ParseConfig reads UTF-8 only; BOM-sniffing readers would decode a UTF-16 BOM file differently (and drop api_key on rewrite).
-    if ($prevConfig.Length -ge 2 -and (($prevConfig[0] -eq 0xFF -and $prevConfig[1] -eq 0xFE) -or ($prevConfig[0] -eq 0xFE -and $prevConfig[1] -eq 0xFF))) { throw "$ConfigPath (kept) starts with a UTF-16 byte-order mark; the module reads UTF-8 only. Save it as UTF-8 and rerun." }
-    $prevText = [Text.Encoding]::UTF8.GetString($prevConfig)
-    # One BOM only, as ParseConfig. Index check, not StartsWith: on PS 5.1 that is culture-sensitive and always true for U+FEFF.
-    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { $prevText = $prevText.Substring(1) }
-    # A second BOM hides the first line from the module; the -Enforce rewrite (from $prevText, written without a BOM) would make it the only BOM and unhide that line.
-    if ($prevText.Length -gt 0 -and $prevText[0] -eq [char]0xFEFF) { throw "$ConfigPath (kept) starts with two BOMs, so the module ignores its first line. Remove one and rerun." }
+    $prevText = Get-KeptConfigText $prevConfig
     # No cmdlet pipelines over config text: with Module Logging on, event 4103 records their input (the api_key line).
     $urls = @(@(Get-ConfigValue $prevText 'appsec_url') -match '^https?://')
     $cfgUrl = if ($urls) { $urls[-1] } else { 'http://127.0.0.1:7422/' }  # logic.h default
@@ -256,6 +390,11 @@ if ($configExisted) {
     if ($PSBoundParameters.ContainsKey('AppsecUrl') -and $AppsecUrl -cne $cfgUrl) { $ignored += 'AppsecUrl' }
     if ($fileKey -and -not ($cfgKey -and $fileKey -ceq $cfgKey[-1])) { $ignored += 'ApiKeyFile' }
     if ($ignored) { throw "$ConfigPath exists and is kept, but holds a different value than -$($ignored -join ' and -'). Edit api_key/appsec_url in it and rerun." }
+    $bad = @(Get-ConfigProblem $prevText)
+    if ($bad) { throw "$ConfigPath (kept) has lines the module skips. Fix them in place and rerun (install.ps1 -ValidateConfig checks them):`n  $($bad -join "`n  ")" }
+    if ($cfgUrl -match '^http:' -and -not (Test-LoopbackUrl $cfgUrl)) { Write-Warning "appsec_url in $ConfigPath (kept) $clearText. Use https://." }
+    $failAction = @(Get-ConfigValue $prevText 'appsec_failure_action')
+    if ($Enforce -and $failAction -and $failAction[-1] -eq 'passthrough') { Write-Warning "$ConfigPath (kept) has appsec_failure_action: passthrough: with -Enforce, small requests still pass uninspected while AppSec is down or rejects the key. Set it to ban to block them." }
     $AppsecUrl = $cfgUrl  # the reachability check at the end tests the URL the module will use
 }
 # The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
@@ -295,6 +434,29 @@ function Invoke-AppCmd {
 function Remove-AppCmdEntry($section, $n) {  # idempotent: a missing entry is not an error
     try { & $AppCmd set config /section:$section "/-[name='$n']" /commit:apphost 2>&1 | Out-Null }
     catch { Write-Verbose "no $section entry '$n' to remove" }  # 5.1 + Stop throws on appcmd's stderr
+}
+# The way back after an upgrade: the replaced DLLs, laid out as a -SourceDir. Both or none, and not when this run installed
+# the same DLLs again (that would lose the older ones). In the locked install folder, whose ACL the new folders inherit.
+function Save-PreviousDll($Targets, [string]$Dir) {
+    try {
+        $changed = $false
+        foreach ($t in $Targets) {
+            if (-not (Test-Path -LiteralPath $t.bak)) { return }
+            if ((Get-FileHash -LiteralPath $t.bak).Hash -ne (Get-FileHash -LiteralPath $t.dst).Hash) { $changed = $true }
+        }
+        if (-not $changed) { return }
+        if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+        foreach ($t in $Targets) {
+            New-Item -ItemType Directory -Force (Join-Path $Dir $t.arch) | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $Dir "$($t.arch)\crowdsec-iis-bouncer.dll"), [IO.File]::ReadAllBytes($t.bak))
+        }
+        Write-Host "Kept the replaced DLLs; to go back: install.ps1 -SourceDir `"$Dir`""
+    } catch { Write-Warning "Could not keep the replaced DLLs in $Dir (do not install from it). $_" }
+}
+# Bouncers registered in CrowdSec besides ours, from 'cscli bouncers list -o raw' (CSV). CrowdSec adds 'name@ip' entries
+# itself for a key used from a second address.
+function Get-OtherBouncer([string]$Csv) {
+    @(ConvertFrom-Csv $Csv | ForEach-Object { $_.name } | Where-Object { $_ -and $_ -notmatch '^crowdsec-iis-bouncer(@|$)' })
 }
 # Backups stay in admin-only places (inetsrv\backup, inetsrv, the locked install folder), not in the bouncers folder (a kept one
 # keeps its ACL, which may let users replace a file there for the rollback to reg-import as SYSTEM) and never in TEMP: when
@@ -340,12 +502,22 @@ try {
 appsec_url: $AppsecUrl
 api_key: $key
 appsec_timeout_ms: 200
-# passthrough | ban : what to do when AppSec is down, times out or rejects the key
-appsec_failure_action: passthrough
+# ban | passthrough : what to do when AppSec is down or rejects the key. With log_only: false, a timeout, or any failure
+# on a request that sends AppSec more than 16 KB, blocks with either value; with log_only: true nothing is blocked
+appsec_failure_action: ban
 # true: only log what would be blocked (event log "CrowdSec IIS Bouncer")
 log_only: $logOnly
 # the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
+# pass | log | block : a longer body whose inspected part is clean
+body_limit_action: log
+# full | names | none : how much of the query string events show (values may be tokens or personal data)
+log_query: names
+# Behind a load balancer or reverse proxy: its addresses, and the header it puts the client's address in
+# trusted_proxies: 10.0.0.0/8, 192.0.2.10
+# client_ip_header: X-Forwarded-For
+# Other settings for one site or path (repeat the line for more)
+# override: site=Default Web Site; path=/api/upload; log_only=true
 "@
         Assert-NoLink $ConfigDir
         New-LockedFile $ConfigPath $utf8.GetBytes($text)
@@ -425,6 +597,7 @@ max_body_bytes: 65536
     $iisUp = @(Get-Service WAS, W3SVC, IISADMIN, FTPSVC, W3LOGSVC, WMSVC -ErrorAction SilentlyContinue | ForEach-Object { $_; $_.DependentServices } |
         Where-Object { $_.Status -eq 'Running' } | ForEach-Object { $_.Name } | Select-Object -Unique)
     if ($wasUp -and ($Targets | Where-Object { Test-Path -LiteralPath $_.dst })) {
+        Write-Warning 'Stopping IIS on the whole server to replace the DLLs: every site is down until it starts again below.'
         $iisStopped = $true  # also when /stop fails: it may have stopped some services
         & $IisReset /stop | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "iisreset /stop failed ($LASTEXITCODE)" }
@@ -459,42 +632,75 @@ max_body_bytes: 65536
     # 5. Daily hub update so new virtual-patching rules arrive without manual work. Last step of the
     #    transaction: Register-ScheduledTask is one call, so if it fails the previous task is unchanged and
     #    only the hub script needs restoring; the whole install is rolled back.
-    New-Item -ItemType Directory -Force $InstallDir | Out-Null
-    # SYSTEM runs the hub script: folder and script get the admin-only ACL, whatever an existing folder had (not rolled back).
-    Assert-NoLink $InstallDir, $hubScript
-    Set-LockedAcl $InstallDir -Directory
-    $hubExisted = Test-Path -LiteralPath $hubScript
-    $prevHub = $null
-    if ($hubExisted) { $prevHub = [IO.File]::ReadAllBytes($hubScript) }
-    $hubTouched = $true
-    @"
+    if ($NoHubTask) {
+        # $oldTask is ours (SYSTEM, checked at the start). Last step too: a failure before it leaves the old task as it was.
+        if ($oldTask) {
+            Unregister-ScheduledTask -TaskName $TaskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+            Write-Host "Removed scheduled task '$TaskName' (-NoHubTask)"
+        }
+    } else {
+        New-Item -ItemType Directory -Force $InstallDir | Out-Null
+        # SYSTEM runs the hub script: folder and script get the admin-only ACL, whatever an existing folder had (not rolled back).
+        Assert-NoLink $InstallDir, $hubScript
+        Set-LockedAcl $InstallDir -Directory
+        $hubExisted = Test-Path -LiteralPath $hubScript
+        $prevHub = $null
+        if ($hubExisted) { $prevHub = [IO.File]::ReadAllBytes($hubScript) }
+        $hubTouched = $true
+        @"
 # System folders only on PATH (SYSTEM runs this daily; see install.ps1).
 `$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
-# Restart CrowdSec only when the upgrade changed something: a restart leaves AppSec down for ~20 s (passthrough
-# lets requests through uninspected). Only with a config it can load, and an error event if it does not come back.
-function Stop-WithEvent([string]`$Message) {
-    Write-EventLog -LogName 'CrowdSec IIS Bouncer' -Source crowdsec-iis-bouncer -EventId 1005 -EntryType Error -Message "CrowdSec hub upgrade: `$Message"
-    exit 1
+# Native stderr (cscli logs there) must never end the script, whatever the host's default.
+`$ErrorActionPreference = 'Continue'
+function Write-HubEvent([string]`$Message, [string]`$Type) {
+    Write-EventLog -LogName 'CrowdSec IIS Bouncer' -Source crowdsec-iis-bouncer -EventId 1005 -EntryType `$Type -Message "CrowdSec hub upgrade: `$Message"
+}
+function Stop-WithEvent([string]`$Message) { Write-HubEvent `$Message Error; exit 1 }
+# A server without egress would otherwise keep its old rules silently.
+`$failed = 0
+function Test-Hub([string]`$What) {
+    if (`$LASTEXITCODE -eq 0) { return }
+    `$script:failed = 1
+    Write-HubEvent "cscli hub `$What failed (exit code `$LASTEXITCODE): the AppSec rules may be out of date. Run it by hand to see why (no internet access?)." Error
 }
 & '$Cscli' hub update
+Test-Hub update
 `$before = & '$Cscli' hub list -o raw | Out-String
+Test-Hub list
 & '$Cscli' hub upgrade
+Test-Hub upgrade
 `$after = & '$Cscli' hub list -o raw | Out-String
-if (`$before -eq `$after) { exit 0 }
+Test-Hub list
+# Every night, also when nothing changed: a config CrowdSec cannot load is reported until someone fixes it.
 & '$Crowdsec' -c '$CrowdsecConfig' -t *> `$null
-if (`$LASTEXITCODE -ne 0) { Stop-WithEvent 'crowdsec -t rejects the upgraded config; CrowdSec was not restarted and runs the old rules. Fix the hub items (cscli hub list) before CrowdSec restarts, or it will not start.' }
-Restart-Service crowdsec
+if (`$LASTEXITCODE -ne 0) { Stop-WithEvent 'crowdsec -t rejects the config; CrowdSec was not restarted and runs the old rules, and it will not start again with this config. Fix it (cscli hub list, crowdsec -t), then restart CrowdSec.' }
+# Restart CrowdSec only when the upgrade changed something: a restart leaves AppSec down for ~20 s
+# (requests get appsec_failure_action).
+if (`$before -eq `$after) { exit `$failed }
+# Not Restart-Service: CrowdSec's stop can hang, and it would wait forever. After 60 s its own process (by PID) is killed.
+`$svc = Get-Service crowdsec
+try { if (`$svc.Status -notin 'Stopped', 'StopPending') { `$svc.Stop() } } catch { `$null = `$_ }  # no answer to the stop: wait, then kill
+try { `$svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60)) }
+catch {
+    `$csPid = (Get-CimInstance Win32_Service -Filter "Name='crowdsec'").ProcessId
+    if (`$csPid) { Stop-Process -Id `$csPid -Force }
+    try { `$svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30)) } catch { `$null = `$_ }  # the check below decides
+}
+try { `$svc.Start() } catch { `$null = `$_ }  # may already run again (service recovery): the check below decides
 for (`$i = 0; `$i -lt 60 -and (Get-Service crowdsec).Status -ne 'Running'; `$i++) { Start-Sleep 1 }
 if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did not start after the upgrade: AppSec is down and requests get appsec_failure_action.' }
+Write-HubEvent 'CrowdSec was restarted and runs the upgraded rules.' Information
+exit `$failed
 "@ | Set-Content -Encoding UTF8 $hubScript
-    Assert-NoLink $hubScript
-    Set-LockedAcl $hubScript
-    $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
-    # Each run starts at another random time, so an outage does not come at a fixed hour (it can still be noticed once it starts).
-    $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
-    # -Force only over the SYSTEM task checked at the start: a task a user creates since then makes this fail (rollback).
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force:([bool]$oldTask) | Out-Null
-    Write-Host "Scheduled task '$TaskName' runs daily at a random time between 03:00 and 07:00"
+        Assert-NoLink $hubScript
+        Set-LockedAcl $hubScript
+        $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
+        # Each run starts at another random time, so an outage does not come at a fixed hour (it can still be noticed once it starts).
+        $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
+        # -Force only over the SYSTEM task checked at the start: a task a user creates since then makes this fail (rollback).
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Force:([bool]$oldTask) | Out-Null
+        Write-Host "Scheduled task '$TaskName' runs daily at a random time between 03:00 and 07:00"
+    }
     $installed = $true
 } catch {
     Write-Warning "Install failed, restoring what it changed: $_"
@@ -600,16 +806,28 @@ if ($iisDown) {
 }
 # Commit: everything succeeded, drop the backups.
 try { Invoke-AppCmd delete backup $Backup } catch { Write-Warning "Could not delete IIS config backup '$Backup'. $_" }
+Save-PreviousDll $Targets (Join-Path $InstallDir 'previous')
+if ($NoHubTask) { Remove-Item -LiteralPath $hubScript -Force -ErrorAction SilentlyContinue }  # its task is gone
 foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 
-# 6. Does AppSec answer, and accept the key? A rejected key (401) sends every request to appsec_failure_action.
+# log_only covers this module only: the alerts AppSec raises meanwhile can still become IP bans.
+$log = if ($configExisted -and -not $Enforce) { @(Get-ConfigValue $prevText 'log_only') } else { @($logOnly) }
+if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli)) {
+    $others = @(Get-OtherBouncer (& $CmdExe /c "`"$Cscli`" bouncers list -o raw 2>nul" | Out-String))
+    if ($others) { Write-Warning "log_only is true here, but CrowdSec has other bouncers ($($others -join ', ')): AppSec hits made meanwhile can still create IP bans, which those bouncers enforce." }
+}
+
+# 6. Does AppSec answer, and accept the key? If not, every request gets appsec_failure_action, uninspected: never exit 0.
 $code = Get-AppsecStatus $AppsecUrl $key
-if ($code -eq 0) { Write-Warning "Nothing answers on $AppsecUrl. Set up the CrowdSec AppSec component (see README); until then requests pass." }
-elseif ($code -eq 401) {
+if ($code -eq 401) {
     Write-Warning "AppSec at $AppsecUrl rejected the api_key in $ConfigPath (401): no request is inspected. Put a valid bouncer key there ('cscli bouncers add'), then recycle the app pools."
     exit 1
 }
-elseif ($code -ne 200) { Write-Warning "AppSec at $AppsecUrl answered $code to a test request; check the CrowdSec AppSec setup." }
-else { Write-Host "AppSec at $AppsecUrl accepts the API key" }
-
+if ($code -ne 200) {
+    $why = if ($code -eq 0) { "nothing answers on $AppsecUrl. Set up the CrowdSec AppSec component (see README)" } else { "AppSec at $AppsecUrl answered $code to a test request; check the CrowdSec AppSec setup" }
+    Write-Warning "Installed, but requests are not being inspected: $why."
+    exit 3
+}
+Write-Host "AppSec at $AppsecUrl accepts the API key"
 Write-Host "Done. IIS recycles app pools on config change; new worker processes load the module."
+exit 0
