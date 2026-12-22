@@ -64,8 +64,8 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 - Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
   (x64) and a static CRT, and CI checks those flags on every build. Builds pushed to `main` and
   `v*` tags come with a SHA256SUMS file and a GitHub build provenance attestation; `v*` tags are
-  also published as a GitHub Release, whose zip and SBOM are attested too, after the fuzz run and the live
-  test on that commit passed. Pull request runs (forks included) are never attested, so
+  also published as a GitHub Release, whose zip and SBOM are attested too, after the fuzz run on that commit and
+  the live test of those DLLs passed. Pull request runs (forks included) are never attested, so
   do not install DLLs from an Actions run artifact. Verify each DLL pinned to this repository's
   CI workflow, the ref it was built from (`refs/tags/<tag>` for a release, `refs/heads/main` for a
   `main` build) and a GitHub-hosted runner:

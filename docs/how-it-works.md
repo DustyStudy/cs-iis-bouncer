@@ -67,7 +67,7 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 | 1005 | From the daily hub task, not the module: rules updated, or the update, config test or CrowdSec restart failed. |
 | 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). |
 | 1007 | Totals of a worker process (requests, blocked, detected, passed uninspected), every 15 minutes under traffic and when it stops. |
-| 1008 | Protection lost (AppSec cannot be reached, refuses the API key, or gave no verdict for a minute of requests) or restored. **Alert on it.** |
+| 1008 | Protection lost (AppSec cannot be reached, refuses the API key, or gave no verdict during a minute of failing requests) or restored. **Alert on it.** |
 
 - A verdict event reads `blocked[: text] reason=R ip=... request_id=... site="..." verb="..." host="..."
   uri="..." appsec_status=... appsec_us=...`. `reason` lists everything that matched: `appsec`, `charset`,

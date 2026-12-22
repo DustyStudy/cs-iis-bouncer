@@ -51,7 +51,9 @@ volatile LONG64 g_lastTimeout = 0;
 const LONG64 kTimeoutQuietMs = 150000;  // outlasts AppSec working through abandoned bodies
 volatile LONG g_unprotected = 0;  // AppSec gives no verdicts or refuses the key (event 1008 on each change)
 volatile LONG64 g_failingSince = 0;     // tick of the first failure since AppSec's last verdict, 0 = none
+volatile LONG64 g_lastFailure = 0;
 const LONG64 kUnprotectedMs = 60000;    // no verdict for this long, whatever the failure: protection is lost
+const LONG64 kFailureGapMs = 30000;     // failures further apart than this are separate incidents
 // Requests with a body being read or inspected; each holds an IIS thread and AppSec's time, so they are capped
 // process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
 volatile LONG g_bodyReads = 0;
@@ -498,6 +500,7 @@ unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLe
     if (Protecting(status)) {
         InterlockedExchange64(&g_failingSince, 0);
     } else if (!*localReject) {
+        if (now - InterlockedExchange64(&g_lastFailure, now) > kFailureGapMs) InterlockedExchange64(&g_failingSince, 0);
         LONG64 since = InterlockedCompareExchange64(&g_failingSince, now, 0);
         if (since && now - since >= kUnprotectedMs) TrackProtection(status, err);
     }

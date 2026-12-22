@@ -200,7 +200,7 @@ jobs:
       - name: Scan full history
         run: '"$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 .'
 
-  # The real-IIS test of the tagged commit. Pull requests get it from live-test.yml's own trigger, so it is skipped
+  # The real-IIS test of the DLLs the release publishes. Pull requests get it from live-test.yml's own trigger, so it is skipped
   # here; its name must stay different from the check names there.
   live-test:
     name: Live test of the tag
@@ -209,6 +209,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/live-test.yml
+    with:
+      artifact: crowdsec-iis-bouncer
 
   provenance:
     name: Build provenance attestation

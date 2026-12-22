@@ -157,13 +157,14 @@ function Invoke-Recycle([string[]]$Names = $Pools) {
     Start-Sleep -Seconds 2
 }
 
-# key: value lines, as install.ps1 writes them. Each key must already be in the file exactly once.
+# key: value lines, as install.ps1 writes them. A key the file does not have (a kept older config) is added.
 function Set-BouncerConfig([hashtable]$Values) {
     $t = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($BouncerCfg))
     foreach ($k in $Values.Keys) {
         $re = "(?im)^[ \t]*$k[ \t]*:[^\r\n]*"
-        if ([regex]::Matches($t, $re).Count -ne 1) { throw "$BouncerCfg must hold exactly one '$k' line" }
-        $t = [regex]::Replace($t, $re, "${k}: $($Values[$k])")
+        $n = [regex]::Matches($t, $re).Count
+        if ($n -gt 1) { throw "$BouncerCfg holds more than one '$k' line" }
+        $t = if ($n) { [regex]::Replace($t, $re, "${k}: $($Values[$k])") } else { $t.TrimEnd() + "`r`n${k}: $($Values[$k])`r`n" }
     }
     Write-ConfigBytes ((New-Object Text.UTF8Encoding $false).GetBytes($t))
     Write-Detail "config: $(($Values.Keys | ForEach-Object { "$_=$($Values[$_])" }) -join ', ')"
@@ -553,9 +554,9 @@ try {
         Test-Req '28d' 'application still reads id=7,8' '/params.ashx' POST @($mp) (New-Multipart 'mp-78.txt' @(@('id', '7'), @('id', '8'))) -Want 200 -NoBlockEvent
         $got28 = (Invoke-Req '/params.ashx' POST @($mp) (Join-Path $Bodies 'mp-78.txt')).body
         Set-LastRow ($got28 -match '(?m)^form=7,8\s*$') "body '$($got28 -replace '\s+', ' ')'"
-        # filename="": a file to System.Web, a field to AppSec. Its value must not split the join.
+        # filename="": a file to System.Web, a field to AppSec. Its value must not split the join (rule 9012 needs it whole).
         $part = "--b1`r`nContent-Disposition: form-data; name=`"id`""
-        $junk = New-Body 'mp-empty-file.txt' ("$part`r`n`r`n1/*`r`n$part; filename=`"`"`r`n`r`n*/junk/*`r`n$part`r`n`r`n*/union/*`r`n$part`r`n`r`n*/select/*`r`n$part`r`n`r`n*/pw`r`n--b1--`r`n")
+        $junk = New-Body 'mp-empty-file.txt' ("$part`r`n`r`nlane28`r`n$part; filename=`"`"`r`n`r`njunk`r`n$part`r`n`r`njoin`r`n--b1--`r`n")
         Test-Req '28e' 'multipart HPP split by a filename="" part' '/params.ashx' POST @($mp) $junk -Want 403 -EventId 1000 -EventText 'reason=appsec'
     }
 

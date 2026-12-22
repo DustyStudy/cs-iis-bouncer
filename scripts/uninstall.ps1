@@ -187,7 +187,7 @@ if ($RemoveConfig -and $registered) {
             $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: $($out.Trim())"
         } else { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
     } else {
-        $left += "CrowdSec bouncer crowdsec-iis-bouncer: not deleted, $Cscli not found (its API key may still work)"
+        Write-Warning "No CrowdSec on this server ($Cscli not found): if AppSec runs on another one, delete this server's bouncer there (cscli bouncers delete); its API key still works."
     }
 } else {
     Write-Host "Kept $ConfigPath (use -RemoveConfig to delete it)"

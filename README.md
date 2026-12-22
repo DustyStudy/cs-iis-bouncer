@@ -170,8 +170,11 @@ explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the in
 .\scripts\install.ps1 -SourceDir "$env:ProgramFiles\CrowdSec IIS Bouncer\previous"
 ```
 
+Add `-NoHubTask` if you installed with it. v0.4.0 ignores the settings it does not know, overrides
+included.
+
 **AppSec on another server:** pass `-AppsecUrl`, `-ApiKeyFile` and `-NoHubTask`; CrowdSec is then not
-needed on the IIS server. IIS Shared Configuration is not supported (the install stops).
+needed on the IIS server. Later upgrades need only `-NoHubTask`. IIS Shared Configuration is not supported (the install stops).
 
 ### 4. Switch to blocking
 
@@ -299,8 +302,8 @@ treats as Important here.
   request whose AppSec connection failed right after a timeout passed under `passthrough`; longer bodies
   were allowed without an event.
 - Changed: `appsec_failure_action` defaults to `ban` (a config that names a value keeps it); query values in
-  events are masked; client values in events are quoted; install.ps1 refuses invalid config lines and exits
-  3 when AppSec does not answer.
+  events are masked; client values in events are quoted; install.ps1 refuses invalid config lines, and
+  a config or config folder other users can change, and exits 3 when AppSec does not answer.
 - Added: `body_limit_action`, `override`, `trusted_proxies`, `client_ip_header`, `log_query`,
   `max_concurrent_bodies(_per_client)`; events 1006 to 1008 and request IDs; `-NoHubTask`,
   `-ValidateConfig`, `-AllowInsecureAppsecUrl` and a way back after an upgrade; DLL version info, an SBOM and

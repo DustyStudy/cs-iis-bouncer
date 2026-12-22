@@ -17,6 +17,7 @@ namespace csb {
 namespace {
 
 std::string JQueryArgs(std::string_view args);  // defined with the other argument helpers below
+std::string GoLower(std::string_view s);
 
 std::string Trim(const std::string& s) {
     const char* ws = " \t\r\n";
@@ -192,11 +193,11 @@ bool ParseOverride(const std::string& s, Override* out) {
         if (!seen.insert(k).second) return false;  // "site=A; site=B" would silently cover only B
         if (k == "site") {
             if (v.empty()) return false;
-            o.site = Lower(v);
+            o.site = GoLower(v);
         } else if (k == "path") {
             if (v.empty() || v[0] != '/') return false;
             while (v.size() > 1 && v.back() == '/') v.pop_back();
-            o.path = Lower(v);
+            o.path = GoLower(v);
         } else if (k == "off") {
             if (!ParseBool(v, &o.set.off)) return false;
             o.has_off = true;
@@ -361,15 +362,12 @@ static std::string PlainPath(const std::string& path) {
 }
 
 Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous) {
-    const std::string s = Lower(site), cooked = Lower(cookedPath), plain = PlainPath(cooked);
-    auto resolve = [&](bool withPaths, const std::string& path) {
+    const std::string s = GoLower(site), cooked = GoLower(cookedPath), plain = PlainPath(cooked);
+    auto resolve = [&](auto pathMatches) {
         Policy p = c;
         for (const Override& o : c.overrides) {
             if (!o.site.empty() && o.site != s) continue;
-            if (!o.path.empty() &&
-                (!withPaths || path.compare(0, o.path.size(), o.path) != 0 ||
-                 (o.path != "/" && path.size() > o.path.size() && path[o.path.size()] != '/')))
-                continue;
+            if (!o.path.empty() && !pathMatches(o)) continue;
             if (o.has_off) p.off = o.set.off;
             if (o.has_failure) p.failure_blocks = o.set.failure_blocks;
             if (o.has_log_only) p.log_only = o.set.log_only;
@@ -379,7 +377,13 @@ Policy PolicyFor(const Config& c, const std::string& site, const std::string& co
         }
         return p;
     };
-    Policy p = resolve(true, cooked);
+    auto under = [](const std::string& path) {
+        return [&path](const Override& o) {
+            return path.compare(0, o.path.size(), o.path) == 0 &&
+                   (o.path == "/" || path.size() == o.path.size() || path[o.path.size()] == '/');
+        };
+    };
+    Policy p = resolve(under(cooked));
     auto stricter = [&p](const Policy& q) {
         p.off = p.off && q.off;
         p.failure_blocks = p.failure_blocks || q.failure_blocks;
@@ -388,8 +392,13 @@ Policy PolicyFor(const Config& c, const std::string& site, const std::string& co
         p.body_limit = std::max(p.body_limit, q.body_limit);
         p.allow &= q.allow;
     };
-    if (plain != cooked) stricter(resolve(true, plain));
-    if (pathAmbiguous) stricter(resolve(false, cooked));
+    if (plain != cooked) stricter(resolve(under(plain)));
+    if (pathAmbiguous) {
+        // ASP.NET Core routes "/admin/x\..\..\public" (cooked: /public) under /admin: any path override may be meant.
+        stricter(resolve([](const Override&) { return false; }));
+        for (const Override& only : c.overrides)
+            if (!only.path.empty()) stricter(resolve([&only](const Override& o) { return &o == &only; }));
+    }
     return p;
 }
 
@@ -1397,11 +1406,12 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
             if (!f.empty_file) add(&classic, f);
     const std::string queryArgs = EscapeStrayPercent(query);
     std::string parts;
-    auto append = [&](std::string_view extra) {
+    auto append = [&](std::string_view extra, const std::set<std::string_view>& sent) {
         for (size_t b = 1; b < extra.size();) {  // extra is empty or starts with '&'
             size_t e = std::min(extra.find('&', b), extra.size());
             std::string_view pair = extra.substr(b, e - b);
             b = e + 1;
+            if (sent.count(pair)) continue;
             size_t eq = pair.find('=');
             std::string name = DecodeName(pair.substr(0, eq)), value = DecodeName(pair.substr(eq + 1));
             // Only a name from the query and a cookie (never a field's) can hold these: that join is in the URI.
@@ -1418,10 +1428,17 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
             return step == 0 ? RepeatedArgs(f) : step == 1 ? JQueryArgs(f) : ParamsArgs(queryArgs, f, headers);
         };
         const std::string all = join(form);
-        if (!append(all)) return false;
+        if (!append(all, {})) return false;
         if (!emptyFiles) continue;
         const std::string some = join(classic);
-        if (some != all && !append(some)) return false;
+        if (some == all) continue;
+        std::set<std::string_view> sent;  // browsers send filename="" for every empty file input: no pair twice
+        for (size_t b = 1; b < all.size();) {
+            size_t e = std::min(all.find('&', b), all.size());
+            sent.insert(std::string_view(all).substr(b, e - b));
+            b = e + 1;
+        }
+        if (!append(some, sent)) return false;
     }
     if (!parts.empty()) out->assign(parts).append(body);
     return true;

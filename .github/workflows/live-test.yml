@@ -16,6 +16,11 @@ on:
       - '.github/workflows/live-test.yml'
   # ci.yml calls this for v* tags: the release waits for it.
   workflow_call:
+    inputs:
+      artifact:
+        description: Artifact of the calling run that holds the DLLs to test (x64/, x86/), the ones the release publishes
+        required: true
+        type: string
 
 permissions: {}
 
@@ -27,6 +32,7 @@ concurrency:
 jobs:
   build:
     name: Build DLLs (x64, x86)
+    if: ${{ !inputs.artifact }}
     runs-on: windows-2025
     timeout-minutes: 20
     permissions:
@@ -53,6 +59,8 @@ jobs:
   live:
     name: Live test (${{ matrix.os }})
     needs: build
+    # The caller's DLLs were built before this workflow: the build job is skipped, which would skip this one too.
+    if: ${{ !cancelled() && (inputs.artifact || needs.build.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -73,7 +81,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: live-test-dlls
+          name: ${{ inputs.artifact || 'live-test-dlls' }}
           path: artifact
       # build-apps.ps1 publishes the ASP.NET Core test app (net10.0).
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

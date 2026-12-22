@@ -1072,6 +1072,11 @@ int main() {
         Config t = parse("override: path=/admin; log_only=false\noverride: path=/health; off=true\n", 0);
         for (const char* u : {"/admin/x", "//admin/x", "///Admin//x", "/(S(abc))/admin/x"}) CHECK(!PolicyFor(t, "s", u, false).log_only);
         CHECK(PolicyFor(t, "s", "/x//admin", false).log_only && PolicyFor(t, "s", "/", false).log_only);
+        // ASP.NET Core routes "/admin/x\\..\\..\\public" under /admin although its cooked path is /public.
+        CHECK(PolicyFor(t, "s", "/public", false).log_only && !PolicyFor(t, "s", "/public", true).log_only);
+        CHECK(!PolicyFor(t, "s", "/health", true).off);
+        Config u = parse("override: path=/\xD0\xB0\xD0\xB4; log_only=false\n", 0);  // Cyrillic, small letters
+        CHECK(!PolicyFor(u, "s", "/\xD0\x90\xD0\x94/x", false).log_only);              // capitals
         CHECK(PolicyFor(t, "s", "/health//x", false).off && !PolicyFor(t, "s", "//health/x", false).off);
         CHECK(parse("override: site=A; site=B; off=true\n", 1).overrides.empty());  // would cover only B
         CHECK(parse("max_body_bytes: 1\nmax_body_bytes: 2\n", 1).max_body_bytes == 2);
@@ -1152,6 +1157,10 @@ int main() {
         CHECK(copy(fld("id", "1/*") + empty + fld("id", "*/2") + end).find(fld("id", "1/*,*/x/*,*/2") + fld("id", "1/*,*/2")) == 0);
         CHECK(copy(empty + fld("id", "*/2") + end, "id=1%2F*").find(fld("id", "1/*,*/2")) != std::string::npos);
         CHECK(copy(fld("a", "1") + empty + end).empty());
+        // Two empty file inputs with one name change only their own join: the others are not sent twice.
+        const std::string noFile = "--b1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\n\r\n\r\n";
+        const std::string both = fld("n", "1") + fld("n", "2") + noFile + noFile + end;
+        CHECK(copy(both) == fld("f", ",") + fld("n", "1,2") + both);
         CHECK(copy(fld("id", "1") + file + end).empty());  // a file is not a form field
         CHECK(copy(fld("a", "1") + end, "%22%0D%0A=1", {{"Cookie", "\"%0D=2"}}).empty());
         std::string out;

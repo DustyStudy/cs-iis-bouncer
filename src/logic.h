@@ -54,10 +54,11 @@ struct Config : Policy {
 // Parses the "key: value" config file. Bad lines are appended to errors and the default is kept.
 Config ParseConfig(const std::string& text, std::vector<std::string>* errors);
 
-// The policy for a request: the global one with every matching override applied in file order. site is compared
-// ignoring ASCII case; path matches the cooked path or a folder above it ("/api" matches "/api/x", not "/apix").
+// The policy for a request: the global one with every matching override applied in file order. site and path are
+// compared ignoring case; path matches the cooked path or a folder above it ("/api" matches "/api/x", not "/apix").
 // pathAmbiguous: the raw path does not decode to the cooked one (dot segments, '\\', %u), so the application may
-// route on another path than the one matched: each setting is then the stricter of with and without path overrides.
+// route on another path than the one matched: each setting is then the strictest that the
+// site's settings or any one path override gives.
 Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous);
 
 // An IPv4 or IPv6 address, optionally "a.b.c.d:port" or "[v6]:port" (ARR adds the port), as 16 bytes.

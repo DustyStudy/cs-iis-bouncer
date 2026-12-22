@@ -229,7 +229,7 @@ blocked; rules that match a whole element's text miss it.
   a read can peak at about 2x `max_body_bytes`; once read, the body is kept in request memory (its
   own size) until the request ends. A [form body's inspection copy](how-it-works.md#form-copy-size-limit)
   adds up to 2x more while AppSec is asked (capped at 2x `max_body_bytes`, within 10 MiB unless
-  `max_body_bytes` is larger, and up to about 15x `max_body_bytes` for a moment while a hostile multipart body's copy is
+  `max_body_bytes` is larger, and up to about 18x `max_body_bytes` for a moment while a hostile multipart body's copy is
   built, 3x for a form's); if it cannot be allocated, the
   request is a detection.
 
@@ -247,7 +247,7 @@ blocked; rules that match a whole element's text miss it.
     block, also with `passthrough`): an engine swamped by slow requests can miss connects, and a client
     must not get its next request through that way. The cost: if the engine really stops within that
     time, requests are refused until it has passed.
-  - Event 1008 says when the breaker opens, or when requests failed for a minute without one AppSec verdict
+  - Event 1008 says when the breaker opens, or when requests kept failing for a minute without one AppSec verdict
     (a hung engine), and when AppSec answers again.
   - Cancelled calls reset their connections, so they do not use up local ports: 0 TIME_WAIT after
     12,800 cancels.
@@ -298,8 +298,8 @@ An `override` line changes settings for one IIS site, one path (and everything u
 whole file is read first, then every matching line is applied in order.
 
 - **Paths are compared with the path IIS decoded** (any case). When the client sent the path in another
-  form (`/x/../api`, `/%61pi` is fine, `/a\..\api` is not), a path override can only make a setting
-  stricter: otherwise a client could pick a weaker policy by how it writes the URL.
+  form (`/x/../api`, `/%61pi` is fine, `/a\..\api` is not), each setting is the strictest that any path
+  override or the site gives: otherwise a client could pick a weaker policy by how it writes the URL.
 - The same holds for spellings classic ASP.NET folds: `//admin` and `/(S(x))/admin` get the stricter of the
   settings for `/admin` and for the path as sent.
 - **Keep the general setting strict and loosen it by path, not the other way round.** URL rewriting, virtual

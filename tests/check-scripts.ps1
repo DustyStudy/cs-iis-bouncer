@@ -613,7 +613,7 @@ else {
         'log_query: none', 'trusted_proxies: 10.0.0.0/8, 192.0.2.10,, 2001:db8::/32, ::1', 'trusted_proxies:', 'client_ip_header: X-Forwarded-For', 'max_concurrent_bodies: 1000',
         'max_concurrent_bodies_per_client: 1', 'override: site=Default Web Site; path=/api/upload; log_only=true', 'override: path=/a; off=1;', 'override: "SITE=a#b; allow=charset, form_copy"',
         'override: site=x; max_body_bytes=0; body_limit_action=pass; appsec_failure_action=passthrough', '  # comment', ''
-    $badLines = 'appsec_url: ftp://h/', 'appsec_timeout_ms: 9', 'appsec_timeout_ms: 1e3', 'appsec_failure_action: block', 'log_only: on', 'log_only: "true', 'max_body_bytes: 16777217',
+    $badLines = 'appsec_url: ftp://h/', 'appsec_url: http://h:99999/', 'appsec_url: http://[/', 'appsec_url: http:///', 'override: site=a; allow=; log_only=true', 'override: path=/a; log_only=true; allow=,', 'appsec_timeout_ms: 9', 'appsec_timeout_ms: 1e3', 'appsec_failure_action: block', 'log_only: on', 'log_only: "true', 'max_body_bytes: 16777217',
         'max_body_bytes: 0000000001', 'body_limit_action: ban', 'log_query: all', 'trusted_proxies: 10.1/16', 'trusted_proxies: 10.0.0.0/33', 'trusted_proxies: 010.0.0.1', 'trusted_proxies: 1.2.3.4.',
         'trusted_proxies: 10.0.0.1 10.0.0.2', 'trusted_proxies: ::1/129', 'trusted_proxies: [::1]', 'client_ip_header: X Real', 'client_ip_header:', 'max_concurrent_bodies: 0',
         'max_concurrent_bodies_per_client: 1001', 'override: log_only=true', 'override: site=a', 'override: site=a; off', 'override: site=; off=true', 'override: path=api; off=true',
@@ -667,11 +667,11 @@ $ref = if ($httpIf) { foreach ($c in @('http://10.0.0.5/', $false, 'none'), @('h
     [int][bool](& ([scriptblock]::Create($httpIf.Clauses[0].Item1.Extent.Text))) } }
 if ($got -eq '11110000000' -and ($ref -join '') -eq '10000' -and $httpIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses plain http to another host for a new config' }
 else { $fail++; "FAIL install.ps1 plain-http check: loopback $got, refused $($ref -join '')" }
-# No local CrowdSec needed only for a remote AppSec with a key and without the hub task.
+# No local CrowdSec needed only for a remote AppSec with a key (given, or in a kept config) and without the hub task.
 $need = $top | Where-Object { $_.Extent.Text -match '^\$needCrowdsec = ' }
-$got = if ($need) { foreach ($c in @('k', $true, 'https://waf/'), @('', $true, 'https://waf/'), @('k', $false, 'https://waf/'), @('k', $true, 'http://127.0.0.1:7422/')) {
-    $ApiKeyFile = $c[0]; $NoHubTask = $c[1]; $AppsecUrl = $c[2]; . ([scriptblock]::Create($need.Extent.Text)); [int]$needCrowdsec } }
-if (($got -join '') -eq '0111') { 'ok   install.ps1 needs no local CrowdSec for a remote AppSec with -ApiKeyFile and -NoHubTask' } else { $fail++; "FAIL install.ps1 `$needCrowdsec: $($got -join '')" }
+$got = if ($need) { foreach ($c in @('k', $true, 'https://waf/', $false), @('', $true, 'https://waf/', $false), @('k', $false, 'https://waf/', $false), @('k', $true, 'http://127.0.0.1:7422/', $false), @('', $true, 'https://waf/', $true)) {
+    $ApiKeyFile = $c[0]; $NoHubTask = $c[1]; $url = $c[2]; $haveConfig = $c[3]; . ([scriptblock]::Create($need.Extent.Text)); [int]$needCrowdsec } }
+if (($got -join '') -eq '01110') { 'ok   install.ps1 needs no local CrowdSec for a remote AppSec with a key and -NoHubTask' } else { $fail++; "FAIL install.ps1 `$needCrowdsec: $($got -join '')" }
 # Exit codes, from the last statements: 0 only for AppSec's 200, 1 for a rejected key, 3 for anything else.
 $tail = @($top | Where-Object { $_.Extent.StartOffset -gt $iText.IndexOf('$code = Get-AppsecStatus $AppsecUrl $key') } | ForEach-Object { $_.Extent.Text }) -join "`n"
 $tmp = [IO.Path]::GetTempFileName() + '.ps1'
@@ -704,7 +704,7 @@ $got = foreach ($c in @('v1', 'v2', 2), @('v2', 'v2', 2), @('v2', 'v3', 1), @('v
     "$(foreach ($t in $tg) { [IO.File]::ReadAllText("$tmp\previous\$($t.arch)\crowdsec-iis-bouncer.dll") })"
 }
 Remove-Item -LiteralPath $tmp -Recurse
-$sv = $iText.IndexOf('Save-PreviousDll $Targets (Join-Path $InstallDir ''previous'')')
+$sv = $iText.IndexOf('-ine $previous) { Save-PreviousDll $Targets $previous }')
 if (($got -join ',') -eq 'v1x64 v1x86,v1x64 v1x86,v1x64 v1x86,v2x64 v2x86' -and $sv -gt $tx.Extent.EndOffset -and $sv -lt $iText.IndexOf('Remove-Item -LiteralPath $f -Force', $sv)) { 'ok   install.ps1 keeps the replaced DLLs in the install folder (which uninstall.ps1 removes)' }
 else { $fail++; "FAIL install.ps1 Save-PreviousDll: $($got -join ',')" }
 $got = Get-OtherBouncer "name,ip,revoked,last_pull,type,version,auth_type`ncrowdsec-iis-bouncer,,validated,,,,api-key`ncrowdsec-iis-bouncer@10.0.0.1,10.0.0.1,validated,,,,api-key`nfw,127.0.0.1,validated,,,,api-key`n"

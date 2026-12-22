@@ -121,7 +121,8 @@ function Test-ConfigSetting([string]$Key, [string]$Value) {
     }
     if ($range) { return $v -cmatch '\A[0-9]{1,9}\z' -and [int]$v -ge $range[0] -and [int]$v -le $range[1] }
     switch ($Key) {
-        'appsec_url' { return $v -cmatch '\Ahttps?://\S+\z' }
+        # A URL the module cannot parse is an init failure: with ban and log_only: false every request gets 503.
+        'appsec_url' { $u = $null; return $v -cmatch '\Ahttps?://\S+\z' -and [Uri]::TryCreate($v, [UriKind]::Absolute, [ref]$u) -and [bool]$u.Host }
         'api_key' { return $Value -cmatch '\A[A-Za-z0-9+/=_-]+\z' }  # as Assert-ApiKey
         'appsec_failure_action' { return $v -cin 'passthrough', 'ban' }
         'log_only' { return $v -cin 'true', 'yes', '1', 'false', 'no', '0' }
@@ -144,12 +145,14 @@ function Test-ConfigSetting([string]$Key, [string]$Value) {
                 if ($n -ceq 'site') { if (-not $x) { return $false }; $scope = $true }
                 elseif ($n -ceq 'path') { if ($x -cnotmatch '\A/') { return $false }; $scope = $true }
                 elseif ($n -ceq 'allow') {
+                    $any = $false
                     foreach ($c in (ConvertTo-AsciiLower $x) -split ',') {
                         $c = $c.Trim(" `t")
                         if (-not $c) { continue }
                         if ($c -cnotin 'charset', 'multipart', 'encoding', 'body_type', 'structured', 'form_copy', 'header') { return $false }
-                        $setting = $true
+                        $any = $setting = $true
                     }
+                    if (-not $any) { return $false }
                 }
                 elseif ($n -cin 'off', 'log_only', 'appsec_failure_action', 'max_body_bytes', 'body_limit_action') {
                     if (-not (Test-ConfigSetting ($n -creplace '\Aoff\z', 'log_only') $x)) { return $false }  # off: true or false too
@@ -209,13 +212,21 @@ function Test-LoopbackUrl([string]$Url) {
     $u.Host -ieq 'localhost' -or ($u.HostNameType -eq 'IPv6' -and [Net.IPAddress]::IPv6Loopback.Equals([Net.IPAddress]::Parse($u.DnsSafeHost))) -or ($u.HostNameType -eq 'IPv4' -and $u.Host -cmatch '\A127\.')
 }
 $clearText = 'is plain http to another host: the API key, cookies and request bodies cross the network in clear text'
+if (-not (Test-ConfigSetting 'appsec_url' $AppsecUrl)) { throw "-AppsecUrl '$AppsecUrl' is not a valid URL." }
 if (-not $AllowInsecureAppsecUrl -and $AppsecUrl -cmatch '\Ahttp:' -and -not (Test-LoopbackUrl $AppsecUrl) -and -not (Test-Path -LiteralPath $ConfigPath)) {
     throw "-AppsecUrl '$AppsecUrl' $clearText. Use https://, or pass -AllowInsecureAppsecUrl to accept that."
 }
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
-# Nothing here runs the local CrowdSec when AppSec is another server's, the key is given and there is no hub task.
-$needCrowdsec = -not ($ApiKeyFile -and $NoHubTask -and -not (Test-LoopbackUrl $AppsecUrl))
+# Nothing here runs the local CrowdSec when AppSec is another server's, the key is known and there is no hub task. A kept
+# config (an upgrade, going back) holds the URL and key; it is checked further down, before anything changes.
+$url = $AppsecUrl
+$haveConfig = Test-Path -LiteralPath $ConfigPath -PathType Leaf
+if ($haveConfig) {
+    $urls = @(@(Get-ConfigValue (Get-KeptConfigText ([IO.File]::ReadAllBytes($ConfigPath))) 'appsec_url') -match '^https?://')
+    if ($urls) { $url = $urls[-1] }
+}
+$needCrowdsec = -not (($ApiKeyFile -or $haveConfig) -and $NoHubTask -and -not (Test-LoopbackUrl $url))
 if ($needCrowdsec -and -not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found). To use another server's AppSec, pass -AppsecUrl, -ApiKeyFile and -NoHubTask." }
 if ($needCrowdsec -and (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig))) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
 # A standard user can create a task with this name in the root folder; Register-ScheduledTask -Force would update it
@@ -335,7 +346,7 @@ else {
     $weak = @(foreach ($d in $ConfigDir, (Split-Path $ConfigDir)) {
         (Get-Acl -LiteralPath $d).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { Test-WeakAce $_ } |
             ForEach-Object { "$($_.IdentityReference.Value) on $d" } })
-    if ($weak) { Write-Warning "These entries let others delete or rename files in $ConfigDir, so they can remove this bouncer's config and turn it off: $($weak -join '; '). Remove them (other bouncers there need only read access)." }
+    if ($weak) { throw "These entries let others delete or rename files in $ConfigDir, so they could remove this bouncer's config and turn it off: $($weak -join '; '). Remove them (other bouncers there need only read access) and rerun." }
 }
 Assert-NoLink $ConfigDir, $ConfigPath
 # Everything from here to the scheduled task is one transaction: record what exists now, and the catch
@@ -374,6 +385,12 @@ $prevConfig = $null
 $prevAcl = $null
 if ($configExisted) {
     Assert-TrustedOwner $ConfigPath 'config'
+    # Someone who could write to it may still hold it open, and our ACL would not shut that handle out. The module refuses
+    # such a file too (TrustedConfigFile, same rights).
+    $writers = @(foreach ($r in (Get-Acl -LiteralPath $ConfigPath).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -notin $trusted -and ([int64]$r.FileSystemRights -band 0x500D0006L)) { $r.IdentityReference.Value }
+    })
+    if ($writers) { throw "$ConfigPath (kept) can be changed by others ($($writers -join ', ')), who may still hold it open. Check its content, delete it and rerun: a new one is written." }
     $prevConfig = [IO.File]::ReadAllBytes($ConfigPath)  # exact bytes, also of an empty file
     $prevText = Get-KeptConfigText $prevConfig
     # No cmdlet pipelines over config text: with Module Logging on, event 4103 records their input (the api_key line).
@@ -806,7 +823,9 @@ if ($iisDown) {
 }
 # Commit: everything succeeded, drop the backups.
 try { Invoke-AppCmd delete backup $Backup } catch { Write-Warning "Could not delete IIS config backup '$Backup'. $_" }
-Save-PreviousDll $Targets (Join-Path $InstallDir 'previous')
+# Not when going back from it: 'previous' stays the good version, so running the same command again changes nothing.
+$previous = Join-Path $InstallDir 'previous'
+if ([IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceDir)).TrimEnd('\') -ine $previous) { Save-PreviousDll $Targets $previous }
 if ($NoHubTask) { Remove-Item -LiteralPath $hubScript -Force -ErrorAction SilentlyContinue }  # its task is gone
 foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
 
