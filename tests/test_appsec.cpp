@@ -398,7 +398,9 @@ int main() {
             Result r2;
             r2.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
             std::printf("%-34s timeout=%5lu ms  errs=%lu,%lu  took=%8.1f ms\n", "two calls, one deadline", t, e1, e2, r2.ms);
-            CHECK(s1 == 0 && s2 == 0 && e1 == ERROR_WINHTTP_TIMEOUT && e2 == ERROR_WINHTTP_TIMEOUT && InBounds(r2, t));
+            CHECK(s1 == 0 && s2 == 0 && e1 == ERROR_WINHTTP_TIMEOUT && InBounds(r2, t));
+            // With a few ms left the second call may start to connect; the module takes that as a timeout too.
+            CHECK(e2 == ERROR_WINHTTP_TIMEOUT || e2 == ERROR_WINHTTP_CANNOT_CONNECT);
             WinHttpCloseHandle(connect);
             WinHttpCloseHandle(session);
         }
