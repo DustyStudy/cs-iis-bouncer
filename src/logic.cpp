@@ -403,8 +403,9 @@ static std::string PlainPath(const std::string& cooked) {
     return out.empty() ? "/" : out;
 }
 
-Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous) {
-    const std::string s = OrdinalUpper(site), cooked = OrdinalUpper(cookedPath), plain = PlainPath(cooked);
+Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous,
+                 const std::vector<std::string>& readings) {
+    const std::string s = OrdinalUpper(site), cooked = OrdinalUpper(cookedPath);
     auto resolve = [&](auto pathMatches) {
         Policy p = c;
         for (const Override& o : c.overrides) {
@@ -434,7 +435,13 @@ Policy PolicyFor(const Config& c, const std::string& site, const std::string& co
         p.body_limit = std::max(p.body_limit, q.body_limit);
         p.allow &= q.allow;
     };
-    if (plain != cooked) stricter(resolve(under(plain)));
+    auto alsoAs = [&](const std::string& path) {
+        const std::string plain = PlainPath(path);
+        if (path != cooked) stricter(resolve(under(path)));
+        if (plain != path) stricter(resolve(under(plain)));
+    };
+    alsoAs(cooked);
+    for (const std::string& r : readings) alsoAs(OrdinalUpper(r));
     if (pathAmbiguous) {
         // ASP.NET Core routes "/admin/x\..\..\public" (cooked: /public) under /admin: any path override may be meant.
         stricter(resolve([](const Override&) { return false; }));
@@ -758,25 +765,49 @@ unsigned ScriptOf(const std::string& cooked) {
     return script;
 }
 
-bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8) {
+// The path with its %XX decoded; keepSlash: but %2F, as ASP.NET Core does.
+static std::string DecodePath(const std::string& rawPath, bool keepSlash) {
     std::string d;
     for (size_t i = 0; i < rawPath.size(); ++i) {
         char c = rawPath[i];
         if (c == '%' && i + 2 < rawPath.size() && HexVal(rawPath[i + 1]) >= 0 && HexVal(rawPath[i + 2]) >= 0) {
-            d += static_cast<char>(HexVal(rawPath[i + 1]) * 16 + HexVal(rawPath[i + 2]));
+            c = static_cast<char>(HexVal(rawPath[i + 1]) * 16 + HexVal(rawPath[i + 2]));
             i += 2;
+            if (c == '/' && keepSlash) d += "%2F";
+            else d += c;
         } else {
             d += c;  // a backslash stays: http.sys reads it as '/', so it needs the cooked check
         }
     }
-    return d != cookedUtf8;
+    return d;
 }
 
-bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8) {
-    if (NeedsCookedCheck(rawPath, cookedUtf8) || cookedUtf8.find(';') != std::string::npos) return true;
-    for (size_t i = rawPath.find('%'); i != std::string::npos; i = rawPath.find('%', i + 1))
-        if (rawPath.compare(i, 3, "%2F") == 0 || rawPath.compare(i, 3, "%2f") == 0) return true;
-    return OrdinalUpper(GoLower(cookedUtf8)) != OrdinalUpper(cookedUtf8);
+bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8) {
+    return DecodePath(rawPath, false) != cookedUtf8;
+}
+
+bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8, std::vector<std::string>* readings) {
+    if (NeedsCookedCheck(rawPath, cookedUtf8) || OrdinalUpper(GoLower(cookedUtf8)) != OrdinalUpper(cookedUtf8)) return true;
+    const std::string slashKept = DecodePath(rawPath, true);
+    if (slashKept == cookedUtf8 && cookedUtf8.find(';') == std::string::npos) return false;
+    auto noParams = [](const std::string& path) {
+        std::string out;
+        for (size_t b = 0; b < path.size();) {
+            const size_t e = std::min(path.find(';', b), path.size());
+            out.append(path, b, e - b);
+            b = std::min(path.find('/', e), path.size());
+        }
+        return out;
+    };
+    const std::string raw = noParams(rawPath);  // Tomcat drops the parameters before it decodes
+    std::vector<std::string> all = {cookedUtf8, slashKept, noParams(cookedUtf8), DecodePath(raw, false), DecodePath(raw, true)};
+    for (const std::string& path : all)
+        for (size_t b = 0, e; b < path.size(); b = e + 1) {
+            e = std::min(path.find('/', b), path.size());
+            if (path.compare(b, e - b, ".") == 0 || path.compare(b, e - b, "..") == 0) return true;
+        }
+    *readings = std::move(all);
+    return false;
 }
 
 Verdict MapStatus(unsigned status) {

@@ -56,10 +56,11 @@ Config ParseConfig(const std::string& text, std::vector<std::string>* errors);
 
 // The policy for a request: the global one with every matching override applied in file order. site and path are
 // compared ignoring case, as Windows does; path matches the cooked path or a folder above it ("/api" matches "/api/x", not "/apix").
-// pathAmbiguous (see AmbiguousPath): the application may
-// route on another path than the one matched: each setting is then the strictest that the
-// site's settings or any one path override gives.
-Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous);
+// pathAmbiguous, readings (see AmbiguousPath): the application may route on another path than the one matched. Each
+// setting is then the strictest that the site's settings or any one path override gives (pathAmbiguous), or that
+// the overrides for each of the readings give.
+Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous,
+                 const std::vector<std::string>& readings = {});
 
 // An IPv4 or IPv6 address, optionally "a.b.c.d:port" or "[v6]:port" (ARR adds the port), as 16 bytes.
 bool ParseIp(std::string_view text, unsigned char addr[16]);
@@ -261,10 +262,11 @@ std::string PercentEncodePath(const std::string& utf8);
 // from the cooked path: then path-anchored rules must also see the cooked form.
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
 
-// For PolicyFor: true when the application may route on another path than the cooked one. NeedsCookedCheck, or a ';'
-// (Tomcat drops path parameters before dot segments: "/health/..;/admin" is /admin), a %2F (ASP.NET Core keeps it:
-// "/health%2Fx" is one segment), or a letter some case tables fold and Windows does not (U+0130, the Kelvin sign).
-bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8);
+// For PolicyFor: true when the application may route on any other path than the cooked one: NeedsCookedCheck, a letter
+// some case tables fold and Windows does not (U+0130, the Kelvin sign), or a dot segment with a ';' or %2F (Tomcat drops
+// path parameters before dot segments: "/health/..;/admin" is /admin). Another path with a ';' or %2F gives readings, the
+// paths it can be: with and without its parameters, each %2F a '/' or kept (ASP.NET Core: "/health%2Fx" is one segment).
+bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8, std::vector<std::string>* readings);
 
 // The paths the application may run for a cooked path, so that rules anchored on a path see it: the cooked path; that
 // without its cookieless groups ("/upl/(S(x))oad.aspx" is /upload.aspx to System.Web, see WithoutCookieless); and

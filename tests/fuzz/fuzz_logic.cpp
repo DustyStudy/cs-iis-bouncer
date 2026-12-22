@@ -104,7 +104,10 @@ void Run(uint8_t sel, std::string_view d) {
     case kPercentEncodePath: PercentEncodePath(s); break;
     case kNeedsCookedCheck: {
         auto [raw, cooked] = Split(d, std::string_view("\0", 1));
-        if (NeedsCookedCheck(std::string(raw), std::string(cooked)) && !AmbiguousPath(std::string(raw), std::string(cooked))) abort();
+        std::vector<std::string> readings;
+        const bool elsewhere = AmbiguousPath(std::string(raw), std::string(cooked), &readings);
+        if (NeedsCookedCheck(std::string(raw), std::string(cooked)) && !elsewhere) abort();
+        if (elsewhere && !readings.empty()) abort();
         break;
     }
     case kAmbiguousBodyType: AmbiguousBodyType(s); break;

@@ -1364,13 +1364,36 @@ int main() {
         CHECK(PolicyFor(t, "s", "/health//x", false).off && !PolicyFor(t, "s", "//health/x", false).off);
         // Paths another server may route elsewhere: path parameters (Tomcat drops ";..." first), an encoded slash (ASP.NET
         // Core keeps it) and letters Go's table folds but Windows does not (U+0130, the Kelvin sign).
-        auto off = [&t](const std::string& raw, const std::string& cooked) { return PolicyFor(t, "s", cooked, AmbiguousPath(raw, cooked)).off; };
+        auto off = [&t](const std::string& raw, const std::string& cooked) {
+            std::vector<std::string> readings;
+            const bool elsewhere = AmbiguousPath(raw, cooked, &readings);
+            return PolicyFor(t, "s", cooked, elsewhere, readings).off;
+        };
         CHECK(off("/health/x", "/health/x") && off("/Health/%61%20b", "/Health/a b") && off("/health/\xC3\x89", "/health/\xC3\x89"));
         CHECK(!off("/health/..;/admin", "/health/..;/admin") && !off("/health%3B/x", "/health;/x"));
+        // Below the override's folder every reading of these stays in it: jsessionid URLs and encoded ids keep it.
+        for (const char* same : {"/health/page;jsessionid=1", "/health/a;b=1;c/d;e", "/health/;/x", "/health/(S(x))/a;b"}) CHECK(off(same, same));
+        CHECK(off("/health/items/a%2Fb", "/health/items/a/b") && off("/Health/a%2fb;p=%2F/c%20d", "/Health/a/b;p=//c d"));
+        CHECK(off("/health/x%3By/z", "/health/x;y/z") && off("/health/a..;b/..c%2F...d", "/health/a..;b/..c/...d"));
+        // A dot segment with either, or a reading outside the folder or in a stricter one, does not.
+        CHECK(!off("/health/a%2F..%2Fadmin", "/health/a/../admin") && !off("/health/..%3Bx/admin", "/health/..;x/admin"));
+        CHECK(!off("/health/.;/x", "/health/.;/x") && !off("/health/a;b%2F..%2Fc", "/health/a;b/../c"));
+        CHECK(!off("/;/health;x/a", "/;/health;x/a"));  // cooked: not in /health
+        Config in = parse("override: path=/app; off=true\noverride: path=/app/admin; off=false\noverride: path=/upload; body_limit_action=block\n", 0);
+        auto app = [&in](const std::string& raw, const std::string& cooked) {
+            std::vector<std::string> readings;
+            const bool elsewhere = AmbiguousPath(raw, cooked, &readings);
+            return PolicyFor(in, "s", cooked, elsewhere, readings);
+        };
+        CHECK(app("/app/x;y", "/app/x;y").off && app("/app/a%2Fb", "/app/a/b").off && app("/app/a%2Fb", "/app/a/b").body_limit == BodyLimit::Log);
+        CHECK(!app("/app/admin;x/y", "/app/admin;x/y").off && !app("/app/;x/admin/y", "/app/;x/admin/y").off);
+        CHECK(!app("/app;a%2Fb/admin", "/app;a/b/admin").off && !app("/app/x%3B/../admin", "/app/x;/../admin").off);
         CHECK(!off("/health%2Fx/login", "/health/x/login") && !off("/health%2fx", "/health/x") && !off("/health\\x", "/health/x"));
         CHECK(off("/health/%252F", "/health/%2F"));  // an escaped '%', no slash
-        CHECK(AmbiguousPath("/ap%C4%B0/x", "/ap\xC4\xB0/x") && AmbiguousPath("/hoo%E2%84%AA", "/hoo\xE2\x84\xAA"));
-        CHECK(!AmbiguousPath("/%D0%90", "/\xD0\x90") && !AmbiguousPath("/%C3%89%CF%82", "/\xC3\x89\xCF\x82"));  // ordinary letters
+        std::vector<std::string> none;
+        CHECK(AmbiguousPath("/ap%C4%B0/x", "/ap\xC4\xB0/x", &none) && AmbiguousPath("/hoo%E2%84%AA", "/hoo\xE2\x84\xAA", &none));
+        CHECK(!AmbiguousPath("/%D0%90", "/\xD0\x90", &none) && !AmbiguousPath("/%C3%89%CF%82", "/\xC3\x89\xCF\x82", &none));  // ordinary letters
+        CHECK(none.empty());
         Config k = parse("override: path=/webhook; off=true\n", 0);
         CHECK(PolicyFor(k, "s", "/WebHook/1", false).off && !PolicyFor(k, "s", "/webhoo\xE2\x84\xAA/1", false).off);
         // A cookieless group inside a name, which older System.Web takes out: "/adm/(S(x))in" is served as "/admin".
