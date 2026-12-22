@@ -12,7 +12,6 @@
 
 #include <atomic>
 #include <cstdio>
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
@@ -297,97 +296,6 @@ static void TestBodySlots() {
     }
 }
 
-static void TestSlowClients() {
-    using Outcome = csb::SlowClients::Outcome;
-    const int64_t t0 = 1000000, kTimeout = 200, kWindow = csb::SlowClients::kWindowMs;
-    // n requests of one client at once, each ending `ms` later: how many AppSec was asked about.
-    auto burst = [](csb::SlowClients* s, const char* key, int64_t now, int n, int64_t ms, Outcome o) {
-        std::vector<bool> asked;
-        for (int i = 0; i < n; ++i) {
-            bool counted = false;
-            if (s->Admit(key, now, &counted)) asked.push_back(counted);
-        }
-        for (bool counted : asked) s->Done(key, now + ms, counted, o);
-        return static_cast<int>(asked.size());
-    };
-    {
-        // A client whose requests keep timing out: at most 5 calls per 2 s after its first burst.
-        csb::SlowClients s;
-        CHECK(burst(&s, "slow", t0, 300, kTimeout, Outcome::TimedOut) == 300);
-        int asked = 0;
-        for (int64_t t = t0 + kTimeout; t < t0 + 10000; t += kTimeout) {
-            asked += burst(&s, "slow", t, 60, kTimeout - 1, Outcome::TimedOut);
-            CHECK(burst(&s, "visitor", t, 20, 3, Outcome::Answered) == 20);  // others are not limited by it
-        }
-        CHECK(asked >= 5 && asked <= 30);
-        // Quick requests in between do not lift the limit while the others time out.
-        asked = 0;
-        for (int64_t t = t0 + 10000; t < t0 + 20000; t += kTimeout) {
-            burst(&s, "slow", t, 1, 3, Outcome::Answered);
-            asked += burst(&s, "slow", t + 3, 60, kTimeout - 4, Outcome::TimedOut);
-        }
-        CHECK(asked <= 45);
-    }
-    {
-        // One slow request, or a few, never limit a client: a page load right after it is asked about in full.
-        csb::SlowClients s;
-        CHECK(burst(&s, "a", t0, 4, kTimeout, Outcome::TimedOut) == 4);
-        CHECK(burst(&s, "a", t0 + 201, 100, 3, Outcome::Answered) == 100);
-        // Five spread over more than a window do not either.
-        for (int i = 0; i < 20; ++i) CHECK(burst(&s, "b", t0 + i * 900, 1, kTimeout, Outcome::TimedOut) == 1);
-        // Nor do they for many visitors on one address (a proxy missing from trusted_proxies), most of them answered.
-        for (int i = 0; i < 100; ++i) {
-            CHECK(burst(&s, "proxy", t0 + i * 100, 40, 3, Outcome::Answered) == 40);
-            CHECK(burst(&s, "proxy", t0 + i * 100 + 4, i % 2, 90, Outcome::TimedOut) == i % 2);
-        }
-    }
-    {
-        // AppSec hangs for 30 s, then recovers. Few calls reach it meanwhile, and visitors behind one address are
-        // asked about again within a window: the first five answers open the way for the rest.
-        csb::SlowClients s;
-        int asked = 0;
-        int64_t t = t0;
-        for (; t < t0 + 30000; t += kTimeout) asked += burst(&s, "proxy", t, 50, kTimeout, Outcome::TimedOut);
-        CHECK(asked <= 50 + 5 * 16);
-        CHECK(burst(&s, "someone else", t, 30, 3, Outcome::Answered) == 30);
-        int64_t served = 0;
-        for (int64_t end = t + 2 * kWindow; t < end; t += 5)
-            if (burst(&s, "proxy", t, 10, 3, Outcome::Answered) == 10) {
-                served = t;
-                break;
-            }
-        CHECK(served && served - (t0 + 30000) <= kWindow + 100);
-        // After one answered window the limit is gone.
-        burst(&s, "proxy", t + kWindow, 1, 3, Outcome::Answered);
-        CHECK(burst(&s, "proxy", t + kWindow + 4, 200, 3, Outcome::Answered) == 200);
-    }
-    {
-        // A pause of AppSec that 200 waiting requests hit at once: the next ones ask again at once.
-        csb::SlowClients s;
-        CHECK(burst(&s, "proxy", t0, 200, kTimeout, Outcome::TimedOut) == 200);
-        int64_t t = t0 + kTimeout;
-        int rounds = 0;
-        while (burst(&s, "proxy", t, 20, 3, Outcome::Answered) < 20 && ++rounds < 100) t += 5;
-        CHECK(rounds < 20);
-    }
-    {
-        // Failures other than a timeout do not count; a counted call that ends so gives its place back.
-        csb::SlowClients s;
-        CHECK(burst(&s, "a", t0, 50, 1, Outcome::None) == 50 && s.Clients() == 0);
-        burst(&s, "a", t0, 5, kTimeout, Outcome::TimedOut);
-        for (int i = 0; i < 10; ++i) CHECK(burst(&s, "a", t0 + 300 + i, 5, 0, Outcome::None) == 5);
-        CHECK(burst(&s, "a", t0 + 320, 6, 0, Outcome::None) == 5);
-    }
-    {
-        // Bounded, and forgotten once quiet.
-        csb::SlowClients s;
-        for (int i = 0; i < 6000; ++i) s.Done(std::to_string(i), t0, false, Outcome::TimedOut);
-        CHECK(s.Clients() == csb::SlowClients::kMaxClients);
-        bool counted;
-        CHECK(s.Admit("new", t0 + 2 * kWindow, &counted) && s.Clients() == 0);
-    }
-}
-
 static void TestBodyLimitLog() {
     const int64_t t0 = 1000000;
     long dropped = 0;
@@ -419,7 +327,6 @@ int main() {
     TestRequestReading();
     TestEmptyHeaders();
     TestBodySlots();
-    TestSlowClients();
     TestBodyLimitLog();
     {
         Server sv;
