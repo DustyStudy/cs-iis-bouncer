@@ -14,10 +14,10 @@
 #include <new>
 #include <optional>
 #include <string>
-#include <unordered_map>
 
 #include "appsec_client.h"
 #include "logic.h"
+#include "module_logic.h"
 #include "version.h"
 
 namespace {
@@ -56,9 +56,8 @@ const LONG64 kUnprotectedMs = 60000;    // no verdict for this long, whatever th
 const LONG64 kFailureGapMs = 30000;     // failures further apart than this are separate incidents
 // Requests with a body being read or inspected; each holds an IIS thread and AppSec's time, so they are capped
 // process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
-volatile LONG g_bodyReads = 0;
-SRWLOCK g_ipLock = SRWLOCK_INIT;
-std::unordered_map<std::string, unsigned> g_ipBodyReads;  // guarded by g_ipLock
+SRWLOCK g_slotLock = SRWLOCK_INIT;
+csb::BodySlots g_slots;  // guarded by g_slotLock
 const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
 const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
 
@@ -75,10 +74,11 @@ LogLimit g_verdictLog;  // events 1000/1001 on an AppSec verdict
 LogLimit g_localLog;    // events 1000/1001 on a local check: cheap to trigger, so they must not hide the others
 LogLimit g_passedLog;   // failures where the request went on uninspected
 LogLimit g_failedLog;   // failures where it was blocked: must not hide the ones that passed
-LogLimit g_bodyLimitLog; // body longer than max_body_bytes, allowed
 LogLimit g_busyLog;     // too many concurrent body reads
 LogLimit g_slowBodyLog; // body read deadline reached and the request not blocked
 LogLimit g_bodyLostLog; // InsertEntityBody failed, request answered 500
+SRWLOCK g_bodyLimitLock = SRWLOCK_INIT;
+csb::BodyLimitLog g_bodyLimitLog;  // body longer than max_body_bytes, allowed; guarded by g_bodyLimitLock
 
 bool ShouldLog(LogLimit* l, LONG64 now, LONG64 windowMs, LONG limit, LONG* suppressed) {
     *suppressed = 0;
@@ -111,34 +111,32 @@ struct SrwExclusive {
     SrwExclusive& operator=(const SrwExclusive&) = delete;
 };
 
-// Holds a process-wide and a per-client body slot while it lives; taken is false when either
-// limit is reached (ipFull says which). The process-wide count only includes requests that passed
-// the per-client check, so one client over its cap does not use up the shared slots.
+// Holds a body slot (see csb::BodySlots) while it lives; taken is false when none is left for this client
+// (ipFull) or for anyone.
 struct BodyReadSlot {
-    std::string ip;
+    std::string key, wide;
     bool taken = false;
     bool ipFull = false;
-    bool counted = false;  // g_bodyReads was incremented
-    explicit BodyReadSlot(const std::string& clientKey) : ip(clientKey) {
-        unsigned n = 0;
-        {
-            SrwExclusive guard(&g_ipLock);
-            n = ++g_ipBodyReads[ip];  // the only call that can throw; nothing is counted if it does
-        }
-        ipFull = n > g_cfg.max_concurrent_bodies_per_client;
-        if (ipFull) return;
-        counted = true;
-        taken = InterlockedIncrement(&g_bodyReads) <= static_cast<LONG>(g_cfg.max_concurrent_bodies);
+    explicit BodyReadSlot(const std::string& ip) : key(csb::SlotKey(ip, 8)), wide(csb::SlotKey(ip, 6)) {
+        SrwExclusive guard(&g_slotLock);
+        auto r = g_slots.Take(key, wide, g_cfg.max_concurrent_bodies_per_client, g_cfg.max_concurrent_bodies);
+        taken = r == csb::BodySlots::Result::Taken;
+        ipFull = r == csb::BodySlots::Result::ClientFull;
     }
     ~BodyReadSlot() {
-        if (counted) InterlockedDecrement(&g_bodyReads);
-        SrwExclusive guard(&g_ipLock);
-        auto it = g_ipBodyReads.find(ip);
-        if (it != g_ipBodyReads.end() && --it->second == 0) g_ipBodyReads.erase(it);
+        if (!taken) return;
+        SrwExclusive guard(&g_slotLock);
+        g_slots.Release(key, wide);
     }
     BodyReadSlot(const BodyReadSlot&) = delete;
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
 };
+
+bool ShouldLogBodyLimit(const std::string& ip, const std::string& path, LONG64 now, LONG* suppressed) {
+    const std::string key = csb::SlotKey(ip, 6);  // one IPv6 host may hold many /64s
+    SrwExclusive guard(&g_bodyLimitLock);
+    return g_bodyLimitLog.ShouldLog(key, path, now, suppressed);
+}
 
 // Byte-for-byte widening. WinHTTP narrows header chars through the ANSI code page and fails the
 // request (ERROR_INVALID_PARAMETER) on a char it cannot hold, so BuildAppsecHeaders keeps the
@@ -372,17 +370,6 @@ std::string FormatIp(const SOCKADDR* sa) {
     return buf;
 }
 
-// Per-client key for the body cap: the IPv4 address, or the /64 of an IPv6 one (one host
-// usually holds a whole /64 and could otherwise take every slot with a few addresses).
-std::string SlotKey(const std::string& ip) {
-    in6_addr a;
-    if (inet_pton(AF_INET6, ip.c_str(), &a) != 1) return ip;
-    memset(&a.u.Byte[8], 0, 8);
-    char buf[INET6_ADDRSTRLEN] = {};
-    inet_ntop(AF_INET6, &a, buf, sizeof(buf));
-    return std::string(buf) + "/64";
-}
-
 // Request header names indexed by HTTP_HEADER_ID (http.h, HttpHeaderCacheControl..HttpHeaderUserAgent).
 const char* const kKnownHeaders[HttpHeaderRequestMaximum] = {
     "Cache-Control", "Connection", "Date", "Keep-Alive", "Pragma", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -473,7 +460,13 @@ bool EngineUnreachable(DWORD err) {
 unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, ULONGLONG deadline,
                       bool engineReached, bool* localReject, bool* timedOut, DWORD* lastErr) {
     DWORD err = 0;
-    unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, Widen(headers), body, bodyLen, deadline, &err);
+    const std::wstring wide = Widen(headers);
+    if (GetTickCount64() >= deadline) {  // used up by this request's earlier calls: never started, so not in g_lastTimeout
+        *lastErr = ERROR_WINHTTP_TIMEOUT;
+        *timedOut = true;
+        return 0;
+    }
+    unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, wide, body, bodyLen, deadline, &err);
     if (status == 0) *lastErr = err;
     if (status == 0 && engineReached && EngineUnreachable(err)) err = ERROR_WINHTTP_TIMEOUT;
     if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
@@ -626,19 +619,21 @@ private:
         if (pol.off) return RQ_NOTIFICATION_CONTINUE;
         ri.script = csb::ScriptOf(cooked);
         ri.host = RoutedHost(raw);
-        ri.verb = req->GetHttpMethod();
+        const std::string verb = req->GetHttpMethod();  // as sent, for the events
+        ri.verb = csb::StandardVerb(verb);
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
         ri.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
 
         csb::Headers headers;
         for (int i = 0; i < HttpHeaderRequestMaximum; ++i) {
             const HTTP_KNOWN_HEADER& kh = raw->Headers.KnownHeaders[i];
-            if (kh.pRawValue && kh.RawValueLength) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
+            if (kh.pRawValue) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
         }
         for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i) {
             const HTTP_UNKNOWN_HEADER& uh = raw->Headers.pUnknownHeaders[i];
-            if (uh.pName && uh.pRawValue)
-                headers.emplace_back(std::string(uh.pName, uh.NameLength), std::string(uh.pRawValue, uh.RawValueLength));
+            if (uh.pName)  // pRawValue can be null for an empty value; the application still finds the header
+                headers.emplace_back(std::string(uh.pName, uh.NameLength),
+                                     uh.pRawValue ? std::string(uh.pRawValue, uh.RawValueLength) : std::string());
         }
 
         ri.ip = csb::ClientIp(peer, g_cfg, headers);
@@ -646,14 +641,14 @@ private:
         // Trusted fields first; every client-controlled value is quoted (LogValue), so none can forge a field.
         auto where = [&]() {
             return " ip=" + ri.ip + (ri.ip == peer ? std::string() : " peer=" + peer) + " request_id=" + id +
-                   " site=" + csb::LogValue(site) + " verb=" + csb::LogValue(ri.verb) + " host=" + csb::LogValue(ri.host) +
+                   " site=" + csb::LogValue(site) + " verb=" + csb::LogValue(verb) + " host=" + csb::LogValue(ri.host) +
                    " uri=" + csb::LogValue(csb::LogUri(ri.uri, g_cfg.log_query));
         };
 
         // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
         // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
         // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread (at most
-        // max_concurrent_bodies of them, max_concurrent_bodies_per_client per client, see SlotKey, for at most
+        // max_concurrent_bodies of them, a share of those per client, see csb::BodySlots, for at most
         // kBodyReadMs plus one ReadEntityBody call, which can block until IIS/http.sys entity-body timeout).
         void* body = nullptr;
         DWORD bodyLen = 0;
@@ -671,7 +666,7 @@ private:
         // Held through the AppSec calls for a body large enough to make them slow (they queue up in AppSec too).
         std::optional<BodyReadSlot> slot;
         if (pol.max_body_bytes && hasBody) {
-            slot.emplace(SlotKey(ri.ip));
+            slot.emplace(ri.ip);
             if (!slot->taken) {
                 // Never let the request skip inspection: that would be a bypass anyone can trigger.
                 LONG dropped = 0;
@@ -783,12 +778,15 @@ private:
         // The checks that read the body say nothing about compressed bytes.
         const std::string_view text = compressed ? std::string_view() : seen;
         // ASP.NET decodes the body and the query string with x-up-devcap-post-charset or, when there is a
-        // body (inspected or not), the Content-Type charset (ibm037, utf-16, utf-7...); AppSec reads raw
-        // bytes and would see nothing, so a charset it cannot read is a detection.
+        // body (inspected or not, "Content-Length: 00" too), the Content-Type charset (ibm037, utf-16, utf-7...);
+        // AppSec reads raw bytes and would see nothing, so a charset it cannot read is a detection.
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
+        const HTTP_KNOWN_HEADER* kh = raw->Headers.KnownHeaders;
+        const bool charsetApplies = hasBody || csb::SystemWebHasBody(kh[HttpHeaderContentLength].pRawValue != nullptr, cl,
+                                                                     kh[HttpHeaderTransferEncoding].pRawValue != nullptr);
         bool badCharset = !allowed(csb::kCheckCharset) &&
-                          ((hasBody && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
-                           csb::UnsafeAscii(hasBody ? ct : std::string(), headers, text,
+                          ((charsetApplies && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
+                           csb::UnsafeAscii(charsetApplies ? ct : std::string(), headers, text,
                                             rawQuery == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(rawQuery + 1)) ||
                            (!text.empty() && csb::UnsafeBodyEncoding(text)));
         // Go's multipart parser (AppSec) and ASP.NET's can split one body into different form fields and
@@ -880,6 +878,7 @@ private:
             // shortcut: a rule on a cut path and a JSON or XML field together misses such a body, add a call per path if one needs it.
             bool reached = status != 0;
             for (size_t i = 0; i < paths.size() + !bodyType.empty(); ++i) {
+                if (!reached && csb::NeverConnected(appsecErr)) break;  // a stopped engine: a second call only wastes time
                 const bool retyped = i == paths.size();
                 const std::string& alt = retyped ? cooked : paths[i];
                 const bool respelled = !alt.empty() && csb::NeedsCookedCheck(rawPath, alt);
@@ -915,7 +914,7 @@ private:
                 InterlockedIncrement64(&g_count.bodyPartial);
                 LONG dropped = 0;
                 try {
-                    if (pol.body_limit != csb::BodyLimit::Pass && ShouldLog(&g_bodyLimitLog, now, 60000, 10, &dropped))
+                    if (pol.body_limit != csb::BodyLimit::Pass && ShouldLogBodyLimit(ri.ip, ri.host + rawPath, now, &dropped))
                         Log(EVENTLOG_WARNING_TYPE, kEvBodyLimit,
                             "body longer than max_body_bytes; only the start was inspected, request passed" + Suppressed(dropped) + where() +
                                 " inspected_bytes=" + std::to_string(bodyLen) +

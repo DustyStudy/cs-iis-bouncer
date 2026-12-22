@@ -1,5 +1,6 @@
 // Tests for src/appsec_client.cpp against local stand-ins for a slow, stuck or absent AppSec engine:
 // the whole call must end by its deadline (plus kSlackMs) and keep its error classification.
+// Also for src/module_logic.h, the parts of module.cpp that need no IIS.
 // Build and run with build.cmd; exits non-zero on failure.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "../src/appsec_client.h"
+#include "../src/module_logic.h"
 
 static int g_fails = 0;
 #define CHECK(c)                                                          \
@@ -51,6 +53,8 @@ struct Server {
     std::atomic<bool> stop{false};
     std::thread acceptor;
     std::vector<std::thread> conns;  // only the acceptor adds, joined after it ends
+    bool keepHead = false;  // for a server with one connection: head gets its request line and headers
+    std::string head;       // read after Stop
 };
 
 // recv that gives up when the server stops; 0 on close, -1 on error or stop.
@@ -88,6 +92,7 @@ static void Serve(Server* sv, SOCKET s) {
         if (n <= 0) return (void)closesocket(s);
         req.append(buf.data(), n);
     }
+    if (sv->keepHead) sv->head = req.substr(0, end + 2);
     size_t want = 0, cl = req.find("Content-Length: ");
     if (cl != std::string::npos && cl < end) want = strtoul(req.c_str() + cl + 16, nullptr, 10);
     size_t have = req.size() - end - 4;
@@ -189,11 +194,162 @@ static Result Call(const char* name, const wchar_t* host, int port, DWORD bodyLe
 static bool InBounds(const Result& r, DWORD timeoutMs) { return r.ms <= timeoutMs + kSlackMs; }
 static bool NotEarly(const Result& r, DWORD timeoutMs) { return r.ms >= timeoutMs - 20.0; }
 
+// What module.cpp sends AppSec about the method, and when the Content-Type charset applies.
+static void TestRequestReading() {
+    // ASP.NET Core and MVC route "post" as POST.
+    CHECK(csb::StandardVerb("post") == "POST" && csb::StandardVerb("Get") == "GET" && csb::StandardVerb("pATCH") == "PATCH");
+    CHECK(csb::StandardVerb("GET") == "GET" && csb::StandardVerb("DELETE") == "DELETE");
+    CHECK(csb::StandardVerb("PROPFIND") == "PROPFIND" && csb::StandardVerb("propfind") == "propfind");
+    CHECK(csb::StandardVerb("POSTX") == "POSTX" && csb::StandardVerb("pos") == "pos" && csb::StandardVerb("") == "");
+    // Measured with HttpWorkerRequest.HasEntityBody of .NET Framework 4.8.
+    CHECK(csb::SystemWebHasBody(true, "00", false) && csb::SystemWebHasBody(true, "+0", false));
+    CHECK(csb::SystemWebHasBody(true, "", false) && csb::SystemWebHasBody(true, "5", false));
+    CHECK(csb::SystemWebHasBody(false, "", true) && csb::SystemWebHasBody(true, "0", true));
+    // A bodyless request may carry any charset: a plain GET, and "Content-Length: 0".
+    CHECK(!csb::SystemWebHasBody(false, "", false) && !csb::SystemWebHasBody(true, "0", false));
+}
+
+// Headers with an empty value: WinHTTP must take them all (a refusal would block the request) and send them.
+static void TestEmptyHeaders() {
+    // What BuildAppsecHeaders forwards of http.sys's known headers.
+    const char* const names[] = {
+        "Cache-Control", "Date", "Pragma", "Via", "Warning", "Allow", "Content-Type", "Content-Encoding", "Content-Language",
+        "Content-Location", "Content-MD5", "Content-Range", "Expires", "Last-Modified", "Accept", "Accept-Charset",
+        "Accept-Encoding", "Accept-Language", "Authorization", "Cookie", "From", "If-Match", "If-Modified-Since",
+        "If-None-Match", "If-Range", "If-Unmodified-Since", "Max-Forwards", "Proxy-Authorization", "Referer", "Range",
+        "Translate", "X-Internal-Auth"};
+    std::wstring headers;
+    for (const char* n : names) headers += std::wstring(n, n + strlen(n)) + L": \r\n";
+    for (DWORD bodyLen : {0ul, 100ul}) {
+        Server sv;
+        sv.keepHead = true;
+        Start(&sv, Mode::Fast);
+        Result r = Call("empty header values", L"127.0.0.1", sv.port, bodyLen, 10000, 0, headers.c_str());
+        CHECK(r.status == 200 && r.err == 0);
+        Stop(&sv);
+        std::string head = "\r\n" + sv.head;
+        for (const char* n : names) {
+            bool sent = head.find("\r\n" + std::string(n) + ":") != std::string::npos;
+            if (!sent) std::printf("not sent: %s\n", n);
+            CHECK(sent);
+        }
+    }
+}
+
+static void TestBodySlots() {
+    using Result = csb::BodySlots::Result;
+    CHECK(csb::SlotKey("192.0.2.1", 8) == "192.0.2.1" && csb::SlotKey("192.0.2.1", 6) == "192.0.2.1");
+    CHECK(csb::SlotKey("2001:db8:1:2:3::4", 8) == "2001:db8:1:2::/64" && csb::SlotKey("2001:db8:1:2:3::4", 6) == "2001:db8:1::/48");
+    struct Pool {
+        csb::BodySlots slots;
+        unsigned cap, total;
+        Result Take(const std::string& ip) { return slots.Take(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6), cap, total); }
+        void Release(const std::string& ip) { slots.Release(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6)); }
+        unsigned TakeAll(const std::string& ip) {  // what one client can hold
+            unsigned n = 0;
+            while (Take(ip) == Result::Taken) ++n;
+            return n;
+        }
+    };
+    {
+        // Stalled uploads from four addresses took all 32 slots (four times the cap of 8).
+        Pool p{{}, 8, 32};
+        CHECK(p.TakeAll("192.0.2.1") == 8);  // the documented cap for one client, and a second busy one gets it too
+        CHECK(p.TakeAll("192.0.2.2") == 8);
+        unsigned held = 16;
+        for (const char* ip : {"192.0.2.3", "192.0.2.4"}) held += p.TakeAll(ip);
+        CHECK(held < 32);
+        CHECK(p.Take("198.51.100.1") == Result::Taken);  // a visitor still gets in
+        CHECK(p.Take("192.0.2.1") == Result::ClientFull);
+        // Freed slots count again, and nothing is left behind.
+        p.Release("198.51.100.1");
+        for (int i = 0; i < 8; ++i) p.Release("192.0.2.1");
+        CHECK(p.Take("192.0.2.1") == Result::Taken);
+    }
+    {
+        // One IPv6 host with a /48: 65536 /64s, but the slots of two clients.
+        Pool p{{}, 8, 32};
+        unsigned held = 0;
+        for (int i = 0; i < 100; ++i) held += p.TakeAll("2001:db8:1:" + std::to_string(i) + "::1");
+        CHECK(held == 16);
+        CHECK(p.TakeAll("2001:db8:2::1") == 6);
+        CHECK(p.Take("192.0.2.1") == Result::Taken);
+    }
+    {
+        // Unrelated customers of one mobile carrier or campus share a /48: all served while most slots are free.
+        Pool p{{}, 8, 1000};
+        for (int i = 0; i < 100; ++i) CHECK(p.Take("2001:db8:1:" + std::to_string(i) + "::1") == Result::Taken);
+        // One host rotating its /64s still leaves half of the slots to others.
+        unsigned held = 100;
+        for (int i = 100; i < 1000; ++i) held += p.TakeAll("2001:db8:1:" + std::to_string(i) + "::1");
+        CHECK(held == 500);
+        CHECK(p.TakeAll("192.0.2.1") == 8);
+    }
+    // A client alone reaches any configured cap (sites behind a proxy missing from trusted_proxies set it high).
+    for (unsigned cap : {1u, 8u, 16u, 24u, 31u, 32u, 1000u}) {
+        Pool p{{}, cap, 32};
+        CHECK(p.TakeAll("192.0.2.1") == (cap < 32 ? cap : 32));
+        CHECK(p.TakeAll("2001:db8::1") <= 32);
+    }
+    {
+        Pool p{{}, 32, 32};  // no share per client configured: still any mix up to the total
+        CHECK(p.TakeAll("192.0.2.1") == 32 && p.Take("192.0.2.2") == Result::Full);
+        for (int i = 0; i < 32; ++i) p.Release("192.0.2.1");
+        CHECK(p.slots.Keys() == 0);
+        CHECK(p.Take("192.0.2.2") == Result::Taken && p.TakeAll("192.0.2.1") == 31);
+    }
+    {
+        Pool p{{}, 1, 1};
+        CHECK(p.Take("192.0.2.1") == Result::Taken && p.Take("192.0.2.1") == Result::ClientFull && p.Take("192.0.2.2") == Result::Full);
+        p.Release("192.0.2.1");
+        CHECK(p.slots.Keys() == 0);
+    }
+}
+
+static void TestBodyLimitLog() {
+    const int64_t t0 = 1000000;
+    long dropped = 0;
+    {
+        // Ten harmless long bodies used the minute's events up; another client's is now logged all the same.
+        csb::BodyLimitLog log;
+        int logged = 0;
+        for (int i = 0; i < 50; ++i) logged += log.ShouldLog("noise", "a/x", t0 + i, &dropped);
+        CHECK(logged == 10);
+        CHECK(log.ShouldLog("other", "a/x", t0 + 60, &dropped) && dropped == 40);
+        CHECK(!log.ShouldLog("other", "a/x", t0 + 61, &dropped));
+        // So is the same client's body for another path or host (its padded payload).
+        CHECK(log.ShouldLog("noise", "a/login", t0 + 62, &dropped) && dropped == 1);
+        CHECK(log.ShouldLog("noise", "b/x", t0 + 63, &dropped));
+        CHECK(!log.ShouldLog("noise", "a/login", t0 + 64, &dropped));
+        // The next minute starts afresh and reports what was dropped.
+        CHECK(log.ShouldLog("noise", "a/x", t0 + 60000, &dropped) && dropped == 1);
+    }
+    {
+        // One client with many paths does not use up the others' events.
+        csb::BodyLimitLog log;
+        int logged = 0;
+        for (int i = 0; i < 1000; ++i) logged += log.ShouldLog("noise", std::to_string(i), t0 + i, &dropped);
+        CHECK(logged == 10);
+        CHECK(log.ShouldLog("other", "a/x", t0 + 2000, &dropped));
+    }
+    {
+        // Many clients cannot flood the log.
+        csb::BodyLimitLog log;
+        int logged = 0;
+        for (int i = 0; i < 10000; ++i) logged += log.ShouldLog(std::to_string(i), "a/x", t0 + i, &dropped);
+        CHECK(logged == 100);
+    }
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
     const DWORD t = 200;
 
+    TestRequestReading();
+    TestEmptyHeaders();
+    TestBodySlots();
+    TestBodyLimitLog();
     {
         Server sv;
         Start(&sv, Mode::Fast);
@@ -207,6 +363,7 @@ int main() {
         // A deadline already gone (the second, cooked-path call after a slow first one) sends nothing.
         r = Call("deadline already passed", L"127.0.0.1", sv.port, 0, t, t + 1);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_TIMEOUT && r.ms < 20);
+        CHECK(!csb::NeverConnected(r.err));
         // A header char WinHTTP cannot narrow is refused locally (the module's local-reject signal).
         r = Call("header WinHTTP cannot narrow", L"127.0.0.1", sv.port, 0, t, 0, L"X-Test: \u0100\r\n");
         CHECK(r.status == 0 && r.err == ERROR_INVALID_PARAMETER);
@@ -253,7 +410,9 @@ int main() {
             Result r2;
             r2.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
             std::printf("%-34s timeout=%5lu ms  errs=%lu,%lu  took=%8.1f ms\n", "two calls, one deadline", t, e1, e2, r2.ms);
-            CHECK(s1 == 0 && s2 == 0 && e1 == ERROR_WINHTTP_TIMEOUT && e2 == ERROR_WINHTTP_TIMEOUT && InBounds(r2, t));
+            CHECK(s1 == 0 && s2 == 0 && e1 == ERROR_WINHTTP_TIMEOUT && InBounds(r2, t));
+            // With a few ms left the second call may start to connect; the module takes that as a timeout too.
+            CHECK(e2 == ERROR_WINHTTP_TIMEOUT || e2 == ERROR_WINHTTP_CANNOT_CONNECT);
             WinHttpCloseHandle(connect);
             WinHttpCloseHandle(session);
         }
@@ -287,6 +446,9 @@ int main() {
         // Refused (a stopped engine): Windows retries a refused SYN for about 2 s. Still "cannot connect".
         Result r = Call("connection refused", L"127.0.0.1", ClosedPort(), 0, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+        // The module then skips the follow-up calls: on the used-up deadline they would look like timeouts of an
+        // engine that is there, and requests would be refused for 150 s under passthrough.
+        CHECK(csb::NeverConnected(r.err));
         r = Call("connection refused, 1 MB body", L"127.0.0.1", ClosedPort(), 1 << 20, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
         // Unreachable host (TEST-NET-1, RFC 5737): no answer, or an immediate unreachable error.
