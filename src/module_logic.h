@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace csb {
 
@@ -162,6 +163,38 @@ private:
 
     std::unordered_map<std::string, Client> clients_;
     int64_t purged_ = 0;
+};
+
+// Event 1006: the first kAny of a minute, then only the first of each client, up to kTotal, so one client's
+// harmless long bodies cannot hide another client's.
+class BodyLimitLog {
+public:
+    static constexpr int64_t kWindowMs = 60000;
+    static constexpr unsigned kAny = 10, kTotal = 100;
+
+    bool ShouldLog(const std::string& key, int64_t now, long* suppressed) {
+        *suppressed = 0;
+        if (now - start_ >= kWindowMs) {
+            start_ = now;
+            logged_ = 0;
+            clients_.clear();
+        }
+        if (logged_ >= kAny && (logged_ >= kTotal || clients_.count(key))) {
+            ++suppressed_;
+            return false;
+        }
+        clients_.insert(key);  // at most kTotal
+        ++logged_;
+        *suppressed = suppressed_;
+        suppressed_ = 0;
+        return true;
+    }
+
+private:
+    std::unordered_set<std::string> clients_;
+    int64_t start_ = 0;
+    unsigned logged_ = 0;
+    long suppressed_ = 0;
 };
 
 }  // namespace csb

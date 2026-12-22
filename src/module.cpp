@@ -77,10 +77,11 @@ LogLimit g_verdictLog;  // events 1000/1001 on an AppSec verdict
 LogLimit g_localLog;    // events 1000/1001 on a local check: cheap to trigger, so they must not hide the others
 LogLimit g_passedLog;   // failures where the request went on uninspected
 LogLimit g_failedLog;   // failures where it was blocked: must not hide the ones that passed
-LogLimit g_bodyLimitLog; // body longer than max_body_bytes, allowed
 LogLimit g_busyLog;     // too many concurrent body reads
 LogLimit g_slowBodyLog; // body read deadline reached and the request not blocked
 LogLimit g_bodyLostLog; // InsertEntityBody failed, request answered 500
+SRWLOCK g_bodyLimitLock = SRWLOCK_INIT;
+csb::BodyLimitLog g_bodyLimitLog;  // body longer than max_body_bytes, allowed; guarded by g_bodyLimitLock
 
 bool ShouldLog(LogLimit* l, LONG64 now, LONG64 windowMs, LONG limit, LONG* suppressed) {
     *suppressed = 0;
@@ -133,6 +134,12 @@ struct BodyReadSlot {
     BodyReadSlot(const BodyReadSlot&) = delete;
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
 };
+
+bool ShouldLogBodyLimit(const std::string& ip, LONG64 now, LONG* suppressed) {
+    const std::string key = csb::SlotKey(ip, 6);  // one IPv6 host may hold many /64s
+    SrwExclusive guard(&g_bodyLimitLock);
+    return g_bodyLimitLog.ShouldLog(key, now, suppressed);
+}
 
 // One request's AppSec calls, for csb::SlowClients; admitted is false when this client's recent ones timed out.
 struct AppsecTurn {
@@ -924,7 +931,7 @@ private:
                 InterlockedIncrement64(&g_count.bodyPartial);
                 LONG dropped = 0;
                 try {
-                    if (pol.body_limit != csb::BodyLimit::Pass && ShouldLog(&g_bodyLimitLog, now, 60000, 10, &dropped))
+                    if (pol.body_limit != csb::BodyLimit::Pass && ShouldLogBodyLimit(ri.ip, now, &dropped))
                         Log(EVENTLOG_WARNING_TYPE, kEvBodyLimit,
                             "body longer than max_body_bytes; only the start was inspected, request passed" + Suppressed(dropped) + where() +
                                 " inspected_bytes=" + std::to_string(bodyLen) +

@@ -388,6 +388,29 @@ static void TestSlowClients() {
     }
 }
 
+static void TestBodyLimitLog() {
+    const int64_t t0 = 1000000;
+    long dropped = 0;
+    {
+        // Ten harmless long bodies used the minute's events up; another client's is now logged all the same.
+        csb::BodyLimitLog log;
+        int logged = 0;
+        for (int i = 0; i < 50; ++i) logged += log.ShouldLog("noise", t0 + i, &dropped);
+        CHECK(logged == 10);
+        CHECK(log.ShouldLog("other", t0 + 60, &dropped) && dropped == 40);
+        CHECK(!log.ShouldLog("other", t0 + 61, &dropped));
+        // The next minute starts afresh and reports what was dropped.
+        CHECK(log.ShouldLog("noise", t0 + 60000, &dropped) && dropped == 1);
+    }
+    {
+        // Many clients cannot flood the log.
+        csb::BodyLimitLog log;
+        int logged = 0;
+        for (int i = 0; i < 10000; ++i) logged += log.ShouldLog(std::to_string(i), t0 + i, &dropped);
+        CHECK(logged == 100);
+    }
+}
+
 int main() {
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -397,6 +420,7 @@ int main() {
     TestEmptyHeaders();
     TestBodySlots();
     TestSlowClients();
+    TestBodyLimitLog();
     {
         Server sv;
         Start(&sv, Mode::Fast);
