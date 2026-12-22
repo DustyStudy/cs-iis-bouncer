@@ -153,8 +153,15 @@ function Restart-HttpService {
 }
 
 function Invoke-Recycle([string[]]$Names = $Pools) {
+    $old = @(Get-CimInstance Win32_Process -Filter "Name='w3wp.exe'" | Where-Object { $c = $_.CommandLine; $Names | Where-Object { $c -like "*-ap `"$_`"*" } } | ForEach-Object { [int]$_.ProcessId })
     foreach ($n in $Names) { [void](Invoke-Native $AppCmd 'recycle', 'apppool', "/apppool.name:$n") }
     Start-Sleep -Seconds 2
+    # The old worker serves requests until the new one has started, which takes 2 s longer while AppSec hangs.
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
+        if ($sw.Elapsed.TotalSeconds -gt 30) { Write-Detail "recycle: an old worker of $($Names -join ', ') still runs after 30 s"; break }
+        Start-Sleep -Milliseconds 200
+    }
 }
 
 # key: value lines, as install.ps1 writes them. A key the file does not have (a kept older config) is added.
