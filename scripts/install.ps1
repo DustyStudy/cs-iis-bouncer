@@ -76,6 +76,7 @@ $CrowdsecDirs = (Join-Path $ProgramData 'CrowdSec\config'), (Join-Path $ProgramD
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $RegExe     = Join-Path $WinDir 'System32\reg.exe'
 $Fsutil     = Join-Path $WinDir 'System32\fsutil.exe'
+$Subst      = Join-Path $WinDir 'System32\subst.exe'
 $CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
 $TaskName   = 'CrowdSec hub upgrade'
 
@@ -388,8 +389,10 @@ function Open-FolderAnchor([string]$Dir) {
     $h = New-Object IO.FileStream($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     try {
         $at = @(& $Fsutil hardlink list $f | Where-Object { $_ })
-        $elsewhere = @([IO.Directory]::GetLogicalDrives() | Where-Object { $_[0] -ne $real[0] -and [IO.File]::Exists($_.Substring(0, 2) + $real.Substring(2)) })
-        if ($at.Count -ne 1 -or $at[0] -ine $real.Substring(2) -or $elsewhere) { throw "$Dir is behind a link or junction (a file created in it is at '$($at -join "', '")'); remove the link and rerun." }
+        # Another volume that shows the file is where a junction led (fsutil names no drive). A subst or network drive is only a second way to it.
+        $same = @(& $Subst | ForEach-Object { $_[0] })
+        $elsewhere = @([IO.Directory]::GetLogicalDrives() | Where-Object { $_[0] -ne $real[0] -and $_[0] -notin $same -and ([IO.DriveInfo]$_).DriveType -ne 'Network' -and [IO.File]::Exists($_.Substring(0, 2) + $real.Substring(2)) })
+        if ($at.Count -ne 1 -or $at[0] -ine $real.Substring(2) -or $elsewhere) { throw "$Dir is behind a link or junction (a file created in it is at '$($at -join "', '")'$(if ($elsewhere) { " on $($elsewhere -join ', ')" })); remove the link and rerun." }
     } catch { $h.Dispose(); throw }
     $h
 }

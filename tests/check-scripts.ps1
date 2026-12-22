@@ -423,7 +423,7 @@ else {
 # A user with write rights on an EMPTY folder can turn it into a junction in place. An open file in it prevents that, and its real path shows
 # that no link was in the way. The folder is under the repo: the runner's TEMP is an 8.3 path, which fsutil spells out.
 if ($fns['Open-FolderAnchor']) {
-    $Fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'
+    $Fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'; $Subst = $substExe = Join-Path ([Environment]::SystemDirectory) 'subst.exe'
     $tmp = Join-Path $root "tests\anchor-$([guid]::NewGuid())"
     New-Item -ItemType Directory "$tmp\pd\cs\bouncers", "$tmp\elsewhere" | Out-Null
     cmd /c "mklink /J `"$tmp\pd\cs\link`" `"$tmp\elsewhere`"" | Out-Null
@@ -440,6 +440,14 @@ if ($fns['Open-FolderAnchor']) {
     }
     if (($got -join ',') -eq '1 stays,0,refused,0,1 stays,0') { 'ok   Open-FolderAnchor holds a real folder in place, refuses one behind a link and leaves no file' }
     else { $fail++; "FAIL Open-FolderAnchor (real, junction, ProgramData moved with a junction): $($got -join ',')" }
+    # A second letter for the same volume (subst) is no link; a letter that subst does not explain may be the volume a junction led to.
+    $ProgramData = "$tmp\pd"
+    $letter = @([char[]](90..68) | Where-Object { [IO.Directory]::GetLogicalDrives() -notcontains "${_}:\" })[0]
+    & $substExe "${letter}:" ($tmp.Substring(0, 2) + '\')
+    $got = foreach ($Subst in $substExe, { }) { try { (Open-FolderAnchor "$tmp\pd\cs\bouncers").Dispose(); 'ok' } catch { if ("$_" -match "${letter}:") { 'refused' } else { "$_" } } }
+    & $substExe "${letter}:" /D
+    if (($got -join ',') -eq 'ok,refused') { 'ok   Open-FolderAnchor accepts a subst drive of the same volume, and names any other drive that shows the file' }
+    else { $fail++; "FAIL Open-FolderAnchor with a subst drive (known to subst, not): $($got -join ',')" }
     cmd /c "rmdir `"$tmp\pd\cs\link`" `"$tmp\moved`""
     Remove-Item -LiteralPath $tmp -Recurse -Force
     Remove-Variable ProgramData
