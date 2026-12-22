@@ -1,6 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include <winsock2.h>
+#include <winsock2.h>  // and windows.h: MultiByteToWideChar, LCMapStringEx
 #include <ws2tcpip.h>  // inet_pton, inet_ntop
 #pragma comment(lib, "ws2_32.lib")
 
@@ -19,6 +19,7 @@ namespace {
 
 std::string JQueryArgs(std::string_view args);  // defined with the other argument helpers below
 std::string GoLower(std::string_view s);
+std::string OrdinalUpper(std::string_view s);
 
 std::string Trim(const std::string& s) {
     const char* ws = " \t\r\n";
@@ -210,11 +211,11 @@ bool ParseOverride(const std::string& s, Override* out) {
         if (!seen.insert(k).second) return false;  // "site=A; site=B" would silently cover only B
         if (k == "site") {
             if (v.empty()) return false;
-            o.site = GoLower(v);
+            o.site = OrdinalUpper(v);
         } else if (k == "path") {
             if (v.empty() || v[0] != '/') return false;
             while (v.size() > 1 && v.back() == '/') v.pop_back();
-            o.path = GoLower(v);
+            o.path = OrdinalUpper(v);
         } else if (k == "off") {
             if (!ParseBool(v, &o.set.off)) return false;
             o.has_off = true;
@@ -365,9 +366,26 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
     return c;
 }
 
+// The path without its cookieless groups, "/(" letter(value)... ")": "/a/(S(x))/b" is "/a/b", and "/upl/(S(x))oad"
+// "/upload", as System.Web's RemoveAppPathModifier reads them (without the 2023 updates also inside a name).
+static std::string WithoutCookieless(const std::string& path) {
+    std::string out;
+    for (size_t i = 0; i < path.size();) {
+        size_t j = i + 2;  // past the "/(", then past each letter(value)
+        for (size_t e; path.compare(i, 2, "/(") == 0 && j + 1 < path.size() && path[j + 1] == '('; j = e + 1) {
+            e = path.find_first_of("()/", j + 2);
+            if (e == std::string::npos || path[e] != ')' || !((path[j] | 0x20) >= 'a' && (path[j] | 0x20) <= 'z')) break;
+        }
+        if (j > i + 2 && j < path.size() && path[j] == ')') i = j + 1;
+        else out += path[i++];
+    }
+    return out;
+}
+
 // The path without empty segments and cookieless ones ("/(S(x))/a"): System.Web serves "//admin/x" and
 // "/(S(x))/admin/x" as "/admin/x".
-static std::string PlainPath(const std::string& path) {
+static std::string PlainPath(const std::string& cooked) {
+    const std::string path = WithoutCookieless(cooked);
     std::string out;
     for (size_t b = 0; b < path.size();) {
         size_t e = std::min(path.find('/', b), path.size());
@@ -379,7 +397,7 @@ static std::string PlainPath(const std::string& path) {
 }
 
 Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous) {
-    const std::string s = GoLower(site), cooked = GoLower(cookedPath), plain = PlainPath(cooked);
+    const std::string s = OrdinalUpper(site), cooked = OrdinalUpper(cookedPath), plain = PlainPath(cooked);
     auto resolve = [&](auto pathMatches) {
         Policy p = c;
         for (const Override& o : c.overrides) {
@@ -720,6 +738,13 @@ bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8)
     return d != cookedUtf8;
 }
 
+bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8) {
+    if (NeedsCookedCheck(rawPath, cookedUtf8) || cookedUtf8.find(';') != std::string::npos) return true;
+    for (size_t i = rawPath.find('%'); i != std::string::npos; i = rawPath.find('%', i + 1))
+        if (rawPath.compare(i, 3, "%2F") == 0 || rawPath.compare(i, 3, "%2f") == 0) return true;
+    return OrdinalUpper(GoLower(cookedUtf8)) != OrdinalUpper(cookedUtf8);
+}
+
 Verdict MapStatus(unsigned status) {
     if (status == 200) return Verdict::Allow;
     // 431: AppSec's Go server got over 1 MB of headers; only the client's own headers grow that large.
@@ -823,6 +848,23 @@ std::string GoLower(std::string_view s) {
         for (int k = n - 2; k >= 0; --k) out += static_cast<char>(0x80 | ((cp >> (6 * k)) & 0x3F));
         i += len;
     }
+    return out;
+}
+
+// UTF-8 text in the upper case that .NET's OrdinalIgnoreCase, NTFS and IIS compare names in: Windows' own table, a
+// UTF-16 unit at a time. Unlike Go's it keeps U+0130 and the Kelvin sign apart from 'i' and 'k'.
+std::string OrdinalUpper(std::string_view s) {
+    std::string out(s);
+    if (std::none_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) {
+        for (char& c : out)
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+        return out;
+    }
+    std::wstring w(s.size(), L'\0');  // invalid UTF-8 becomes U+FFFD, as in .NET
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], static_cast<int>(w.size()));
+    LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, w.data(), n, &w[0], n, nullptr, nullptr, 0);  // in place
+    out.resize(3 * static_cast<size_t>(n));
+    out.resize(WideCharToMultiByte(CP_UTF8, 0, w.data(), n, &out[0], static_cast<int>(out.size()), nullptr, nullptr));
     return out;
 }
 

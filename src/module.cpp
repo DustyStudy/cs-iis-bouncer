@@ -601,7 +601,7 @@ private:
         const HTTP_REQUEST* raw = ctx->GetRequest()->GetRawHttpRequest();
         const std::string uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
         const std::string cooked = CookedPath(raw);
-        return csb::PolicyFor(g_cfg, SiteName(ctx), cooked, csb::NeedsCookedCheck(uri.substr(0, uri.find('?')), cooked));
+        return csb::PolicyFor(g_cfg, SiteName(ctx), cooked, csb::AmbiguousPath(uri.substr(0, uri.find('?')), cooked));
     }
 
     static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, csb::Policy* policy, bool* bodyHeld, size_t* sentBytes) {

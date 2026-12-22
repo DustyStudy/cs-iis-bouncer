@@ -1249,6 +1249,19 @@ int main() {
         Config u = parse("override: path=/\xD0\xB0\xD0\xB4; log_only=false\n", 0);  // Cyrillic, small letters
         CHECK(!PolicyFor(u, "s", "/\xD0\x90\xD0\x94/x", false).log_only);              // capitals
         CHECK(PolicyFor(t, "s", "/health//x", false).off && !PolicyFor(t, "s", "//health/x", false).off);
+        // Paths another server may route elsewhere: path parameters (Tomcat drops ";..." first), an encoded slash (ASP.NET
+        // Core keeps it) and letters Go's table folds but Windows does not (U+0130, the Kelvin sign).
+        auto off = [&t](const std::string& raw, const std::string& cooked) { return PolicyFor(t, "s", cooked, AmbiguousPath(raw, cooked)).off; };
+        CHECK(off("/health/x", "/health/x") && off("/Health/%61%20b", "/Health/a b") && off("/health/\xC3\x89", "/health/\xC3\x89"));
+        CHECK(!off("/health/..;/admin", "/health/..;/admin") && !off("/health%3B/x", "/health;/x"));
+        CHECK(!off("/health%2Fx/login", "/health/x/login") && !off("/health%2fx", "/health/x") && !off("/health\\x", "/health/x"));
+        CHECK(off("/health/%252F", "/health/%2F"));  // an escaped '%', no slash
+        CHECK(AmbiguousPath("/ap%C4%B0/x", "/ap\xC4\xB0/x") && AmbiguousPath("/hoo%E2%84%AA", "/hoo\xE2\x84\xAA"));
+        CHECK(!AmbiguousPath("/%D0%90", "/\xD0\x90") && !AmbiguousPath("/%C3%89%CF%82", "/\xC3\x89\xCF\x82"));  // ordinary letters
+        Config k = parse("override: path=/webhook; off=true\n", 0);
+        CHECK(PolicyFor(k, "s", "/WebHook/1", false).off && !PolicyFor(k, "s", "/webhoo\xE2\x84\xAA/1", false).off);
+        // A cookieless group inside a name, which older System.Web takes out: "/adm/(S(x))in" is served as "/admin".
+        CHECK(!PolicyFor(t, "s", "/adm/(S(x))in/x", false).log_only && PolicyFor(t, "s", "/adm/(x)in/x", false).log_only);
         CHECK(parse("override: site=A; site=B; off=true\n", 1).overrides.empty());  // would cover only B
         CHECK(parse("max_body_bytes: 1\nmax_body_bytes: 2\n", 1).max_body_bytes == 2);
         CHECK(parse("max_body_bytes: 1\nmax_body_bytes: x\n", 1).max_body_bytes == 1);

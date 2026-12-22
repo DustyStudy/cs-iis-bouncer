@@ -55,8 +55,8 @@ struct Config : Policy {
 Config ParseConfig(const std::string& text, std::vector<std::string>* errors);
 
 // The policy for a request: the global one with every matching override applied in file order. site and path are
-// compared ignoring case; path matches the cooked path or a folder above it ("/api" matches "/api/x", not "/apix").
-// pathAmbiguous: the raw path does not decode to the cooked one (dot segments, '\\', %u), so the application may
+// compared ignoring case, as Windows does; path matches the cooked path or a folder above it ("/api" matches "/api/x", not "/apix").
+// pathAmbiguous (see AmbiguousPath): the application may
 // route on another path than the one matched: each setting is then the strictest that the
 // site's settings or any one path override gives.
 Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous);
@@ -246,6 +246,11 @@ std::string PercentEncodePath(const std::string& utf8);
 // while AppSec gets the raw one. True when the raw path (before '?'), %XX-decoded only, differs
 // from the cooked path: then path-anchored rules must also see the cooked form.
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8);
+
+// For PolicyFor: true when the application may route on another path than the cooked one. NeedsCookedCheck, or a ';'
+// (Tomcat drops path parameters before dot segments: "/health/..;/admin" is /admin), a %2F (ASP.NET Core keeps it:
+// "/health%2Fx" is one segment), or a letter some case tables fold and Windows does not (U+0130, the Kelvin sign).
+bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8);
 
 // The cooked path cut right after its first segment ending (ASCII case-insensitive) in an ASP.NET handler
 // extension (.aspx .asmx .ashx .axd .svc .cshtml .vbhtml .rem .soap) when more follows it: ASP.NET runs that
