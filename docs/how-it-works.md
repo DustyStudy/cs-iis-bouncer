@@ -39,7 +39,7 @@ likelier to time out (which fails closed). A block (403 or 431) from any call bl
 |---|---|
 | 200 | Request continues. |
 | 403, or 431 (AppSec got more than 1 MB of headers, which only a client's own headers cause) | `log_only: true`: logged, request continues. `log_only: false`: client gets 403. |
-| Any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the [circuit breaker](limits.md#failure-handling) | `appsec_failure_action` (default `passthrough`; `ban` blocks unless `log_only`). |
+| Any other status (401, 500, 3xx...), timeout, unreachable, or skipped by the [circuit breaker](limits.md#failure-handling) | `appsec_failure_action` (default `ban`: blocks unless `log_only`). |
 
 A timeout, or any failure of a request that sends AppSec more than 16 KiB, blocks whatever
 `appsec_failure_action` says (unless `log_only`), because a client can make AppSec time out. See
@@ -61,14 +61,28 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 |---|---|
 | 1000 | Blocked. |
 | 1001 | Detected in `log_only` mode, not blocked. |
-| 1002 | AppSec failure or a bouncer failure (no memory, internal error, init failed, config file unreadable), logged at most once a minute; or body inspection skipped because too many body reads were in progress; or a body read timed out (408 unless `log_only`); or the body could not be put back (500, also with `log_only`). |
-| 1003 | Config problem (module disabled or init failed, with the Windows error code), or a warning at start that `appsec_url` uses a host name instead of an IP address. |
-| 1004 | Module started, with the active settings. |
+| 1002 | AppSec failure or a bouncer failure (no memory, internal error, init failed, config file unreadable), logged at most once a minute for each outcome (passed, blocked); or inspection skipped because too many requests with a body were in progress; or a body read timed out (408 unless `log_only`); or the body could not be put back (500, also with `log_only`). |
+| 1003 | Config problem: a line that was ignored or a key set twice, the module disabled or init failed (with the Windows error code), or a warning at start that `appsec_url` uses a host name instead of an IP address or plain http to another machine. |
+| 1004 | Module started: version, active settings, number of config errors, and `appsec_check=ok` or `failed` for a test call made at start. |
+| 1005 | From the daily hub task, not the module: rules updated, or the update, config test or CrowdSec restart failed. |
+| 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). |
+| 1007 | Totals of a worker process (requests, blocked, detected, passed uninspected), every 15 minutes under traffic and when it stops. |
+| 1008 | Protection lost (AppSec cannot be reached, refuses the API key, or gave no verdict for a minute of requests) or restored. **Alert on it.** |
 
-- Each event shows the IP, verb, host, URI, AppSec status and the AppSec round-trip time in µs.
-- Host and URI are cut at 512 bytes (marked `...`).
-- Events 1000 and 1001 are rate-limited to bursts of 20 and 5 a second sustained (20 per 4 s); the
-  next logged one says how many were dropped (`suppressed_since_last_log=N`).
+- A verdict event reads `blocked[: text] reason=R ip=... request_id=... site="..." verb="..." host="..."
+  uri="..." appsec_status=... appsec_us=...`. `reason` lists everything that matched: `appsec`, `charset`,
+  `multipart`, `encoding`, `body_type`, `structured`, `form_copy`, `body_limit`, `header` or
+  `invalid_header`.
+- **Every value a client controls is in double quotes**, with `"`, `\`, control and non-ASCII bytes escaped, so a
+  request cannot forge another field. Parse the unquoted fields before the first quote as trusted. When the
+  client address came from `client_ip_header`, `peer=` shows the proxy.
+- `request_id` is also in the 403, 408 and 503 body the client gets, so a complaint leads to its event.
+- Quoted values are cut at 512 characters (marked `...`), and query values are masked by default (`log_query`).
+- Verdict events are rate-limited to bursts of 20 and 5 a second sustained (20 per 4 s), separately for
+  AppSec verdicts and for the module's own checks, so a flood of malformed requests cannot hide a rule hit.
+  The next logged one says how many were dropped (`suppressed_since_last_log=N`). Event 1007 counts all.
+- With `log_only`, a request the module would refuse itself is still sent to AppSec, so its rules are logged
+  too.
 
 ## URI normalization
 
@@ -105,15 +119,15 @@ then end with that pair.
 System.Web's `Request.Params["id"]` joins the query string, form and cookie values of a name
 (`?id=1/*`, form `id=*/union/*`, cookie `id=*/select/*` read `1/*,*/union/*,*/select/*`). For each
 name in more than one of them, AppSec gets that joined pair too: in the form copy, or in the URI
-when there is no form body (cookie names and values `%XX`-encoded). Multipart form fields and
-server variables, which `Request.Params` also holds, are not joined, and a cookie value with
+when there is no form body (cookie names and values `%XX`-encoded). Server
+variables, which `Request.Params` also holds, are not joined, and a cookie value with
 repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
 
 AppSec keeps one spelling of a form name that differs only in case, chosen at random, so
 `cmd=whoami&CMD=b` lost the payload most of the time. The form copy therefore writes each name in
 one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the plain name
 (`x[]=` and `[x]=` to `x`, `x[y]=` to `x.y`), so the query string and the form copy also carry the
-name it binds, and rules keyed to `x` see the value. Multipart field names are not rewritten.
+name it binds, and rules keyed to `x` see the value.
 
 ### Form copy size limit
 
@@ -134,6 +148,12 @@ Keep AppSec's `max_body_size` at least 10 MiB, or `max_body_bytes` when larger. 
 is.
 
 ### Multipart bodies
+
+ASP.NET joins repeated multipart fields the same way (`Request.Form["id"]` is `1/*,*/union/*`), and AppSec
+keeps each part's value apart. So AppSec gets a copy with the joined values (repeated names,
+`Request.Params` joins and jQuery-style names, as above) as extra form fields in front of the original
+parts. A part with `filename=""` is a field to ASP.NET Core and a file to classic ASP.NET, so when that changes
+a joined value AppSec gets both. The size limit above applies to that copy too; the application gets the original body.
 
 Multipart bodies are sent to AppSec only in the canonical form browsers and common clients send;
 anything else is a detection. The exact rules and the known legitimate senders that get blocked
@@ -240,8 +260,8 @@ the inflated body.
 > [!WARNING]
 > This applies to every site, whatever the app. Once `log_only` is off, every compressed request
 > body is blocked, including clients that gzip uploads on purpose (OTLP and telemetry exporters,
-> some SDKs, bulk-indexing clients). Run with `log_only` first to see who sends them, and remove
-> the module from sites that must accept them.
+> some SDKs, bulk-indexing clients). Run with `log_only` first to see who sends them, and add an
+> [override](limits.md#overrides) with `allow=encoding` for the paths that must accept them.
 
 ## Reserved `X-Crowdsec-Appsec-*` headers
 
