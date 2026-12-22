@@ -388,7 +388,8 @@ foreach ($s in 'install.ps1', 'uninstall.ps1') {
 }
 # uninstall.ps1 deletes leftovers in a folder users may write to: no links, exact names, no recursion there.
 $uText = Get-Content -Raw (Join-Path $root 'scripts\uninstall.ps1')
-$gci = @([regex]::Matches($uText, '(?m)Get-ChildItem[^\r\n]*') | ForEach-Object { $_.Value })
+# Except in Get-UntrustedItem, which deletes nothing and has to name links.
+$gci = @([regex]::Matches($uText.Replace($fns['Get-UntrustedItem'].Extent.Text, ''), '(?m)Get-ChildItem[^\r\n]*') | ForEach-Object { $_.Value })
 if ($gci.Count -ge 2 -and -not @($gci | Where-Object { $_ -notmatch '-Attributes !ReparsePoint' })) { 'ok   uninstall.ps1 lists no reparse points' }
 else { $fail++; "FAIL uninstall.ps1: every Get-ChildItem needs -Attributes !ReparsePoint: $gci" }
 if ($uText -match "-Filter 'eventlog-backup" -or $uText -notmatch '\[IO\.File\]::Delete\(\$f\)') { $fail++; 'FAIL uninstall.ps1: Event Log exports must be matched by exact name and removed with File.Delete' }
@@ -644,6 +645,18 @@ else {
     Remove-Item Env:\STUB
     if (($got -join ';') -eq 'deleted=removed,,0;no such name=,warned,0;rerun, config gone=,,0;remote=removed,warned,0;last url counts=removed,,0') { 'ok   uninstall.ps1 -RemoveConfig says when the config''s key may still work' }
     else { $fail++; "FAIL uninstall.ps1 -RemoveConfig (case=removed,warned,left): $($got -join ';')" }
+    # cscli takes settings from CrowdSec's folders (another database, say): not run, and the key reported, when others can change files there.
+    $env:STUB = 0
+    $got = foreach ($c in 'x (S-1-5-32-545)', $null) {
+        $left = @(); $ConfigPath = Join-Path $tmp 'k.yaml'; Set-Content -LiteralPath $ConfigPath 'appsec_url: https://waf.example/'
+        $o = & { function Get-UntrustedItem { $c }; . ([scriptblock]::Create($rc.Extent.Text)) 3>&1 6>&1; "LEFT $left" } | Out-String -Width 4096
+        "$([int]($o -match 'Removed CrowdSec bouncer'))$([int]($o -match 'LEFT .*key still works[\s\S]*x \(S-1-5-32-545\)'))$([int]($o -match 'another server'))$([int](Test-Path $ConfigPath))"
+    }
+    Remove-Item Env:\STUB
+    $uUn = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-UntrustedItem' }, $true)
+    if (($got -join ',') -eq '0110,1010' -and $uUn -and $uUn.Extent.Text -ceq $fns['Get-UntrustedItem'].Extent.Text -and
+        $uText -match '(?m)^\$CrowdsecDirs = \(Join-Path \$ProgramData ''CrowdSec\\config''\), \(Join-Path \$ProgramData ''CrowdSec\\hub''\)') { 'ok   uninstall.ps1 -RemoveConfig does not run cscli with files others can change' }
+    else { $fail++; "FAIL uninstall.ps1 -RemoveConfig with untrusted CrowdSec files, and without (removed, key reported, remote warning, config there): $($got -join ',')" }
     # Without -RemoveConfig: a config others could change or replace is reported, not given the clean ACL install.ps1 would trust.
     $keepBlk = $rc.ElseClause.Extent.Text
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -858,14 +871,24 @@ if ($fns['Get-UntrustedItem']) {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "cs-$([guid]::NewGuid())"
     New-CrowdsecTree $tmp
     $dirs = "$tmp\config", "$tmp\hub", "$tmp\none"
-    $gotOther = @(Get-UntrustedItem $dirs | ForEach-Object { $_.Replace($tmp, '') -replace ' \(S-.*\)$', '' })
+    $gotOther = @(Get-UntrustedItem $dirs | ForEach-Object { ($_ -split "`n")[0].Replace($tmp, '') -replace ' \(S-.*\)$', '' })
     $elevated = (Get-Acl -LiteralPath "$tmp\config").GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $me  # then the owner is Administrators
-    . ([scriptblock]::Create($fns['Get-UntrustedItem'].Extent.Text.Replace("'S-1-5-32-544'", "'S-1-5-32-544', '$me'")))
+    . ([scriptblock]::Create($fns['Get-UntrustedItem'].Extent.Text.Replace("'S-1-5-32-544'", "'S-1-5-32-544', '$me'").Replace('*S-1-5-32-544', "*$me")))
     $gotClean = @(Get-UntrustedItem $dirs)
     Add-UserWrite "$tmp\hub\collections\a.yaml"
     Set-Content -LiteralPath "$tmp\config\config.yaml.local" 'x'; Add-UserWrite "$tmp\config\config.yaml.local"
     cmd /c "mklink /J `"$tmp\config\loop`" `"$tmp\config`"" | Out-Null  # listed as an item, not followed
-    $gotBad = @(Get-UntrustedItem $dirs | ForEach-Object { $_.Replace($tmp, '') } | Sort-Object)
+    $evil = "$tmp\config\a'$([char]0x2019)`$(throw 'x').yaml"  # its name goes into a command an administrator pastes
+    Set-Content -LiteralPath $evil 'x'; Add-UserWrite $evil
+    $a = Get-Acl -LiteralPath $evil; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-11', 'Modify', 'Allow'))); Set-Acl -LiteralPath $evil -AclObject $a
+    $found = @(Get-UntrustedItem $dirs)
+    $gotBad = @($found | ForEach-Object { ($_ -split "`n")[0].Replace($tmp, '') } | Where-Object { $_ -notmatch 'throw' } | Sort-Object)
+    # The command under each item, run as written, is all it takes.
+    $fixed = try { foreach ($f in $found) { $null = Invoke-Expression ($f -split "`n")[1] }; @(Get-UntrustedItem $dirs) } catch { "$_" }
+    if ($found.Count -eq 3 -and -not $fixed -and (Test-Path -LiteralPath $evil)) { 'ok   Get-UntrustedItem gives a command that fixes each file' } else { $fail++; "FAIL Get-UntrustedItem commands ($($found.Count) items): left '$($fixed -join ',')' of $($found -join ' ;; ')" }
+    # A link is only ever deleted: giving it to Administrators would make cscli follow it.
+    $gotLink = @(& { function Get-Acl { throw 'x' }; Get-UntrustedItem "$tmp\config\loop" })
+    if ($gotLink.Count -eq 1 -and "$(($gotLink[0] -split "`n")[1])".Trim() -eq "[IO.Directory]::Delete('$tmp\config\loop')") { 'ok   Get-UntrustedItem says to delete a link' } else { $fail++; "FAIL Get-UntrustedItem on a link: $gotLink" }
     # Everything there belongs to the current user: with that user not trusted, the two folders themselves are named.
     if (($elevated -or ($gotOther | Sort-Object) -join ',' -eq '\config,\hub') -and $gotOther -and -not $gotClean -and
         ($gotBad -join ',') -eq '\config\config.yaml.local (S-1-5-32-545),\hub\collections\a.yaml (S-1-5-32-545)') { 'ok   Get-UntrustedItem passes a normal CrowdSec tree and names what others own or can change' }
@@ -874,11 +897,26 @@ if ($fns['Get-UntrustedItem']) {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
 # install.ps1 refuses them only when cscli would run with them: to create the key, or daily.
-$csIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match '^\$csUntrusted -and ' -and $_.Clauses[0].Item2.Extent.Text -match '^\{\s*throw ' }
-$got = if ($csIf) { foreach ($c in @('x', $false, '', $true), @('x', $true, '', $false), @('x', $true, 'k', $false), @('x', $true, '', $true), @('', $false, '', $false)) {
-    $csUntrusted = @($c[0] | Where-Object { $_ }); $NoHubTask = $c[1]; $ApiKeyFile = $c[2]; $haveConfig = $c[3]; [int][bool](& ([scriptblock]::Create($csIf.Clauses[0].Item1.Extent.Text))) } }
-if (($got -join '') -eq '11000' -and $csIf.Extent.EndOffset -lt $firstChange -and $iText -match '\(Test-Path \$Cscli\) -and -not \$csUntrusted\)') { 'ok   install.ps1 refuses untrusted files in CrowdSec''s folders before anything changes' }
+$csFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CrowdsecFile' }, $true)
+$csIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item2.Extent.Text -eq '{ Assert-CrowdsecFile }' }
+$got = if ($csFn -and $csIf) { . ([scriptblock]::Create($csFn.Extent.Text)); foreach ($c in @('x', $false, '', $true), @('x', $true, '', $false), @('x', $true, 'k', $false), @('x', $true, '', $true), @('', $false, '', $false)) {
+    & { function Get-UntrustedItem { $c[0] | Where-Object { $_ } }
+        $NoHubTask = $c[1]; $ApiKeyFile = $c[2]; $haveConfig = $c[3]; try { . ([scriptblock]::Create($csIf.Extent.Text)); 0 } catch { 1 } } } }
+if (($got -join '') -eq '11000' -and $csIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses untrusted files in CrowdSec''s folders before anything changes' }
 else { $fail++; "FAIL install.ps1 must refuse untrusted files in CrowdSec's folders when it will run cscli: $($got -join '')" }
+# And again right before each cscli call: a config planted to skip the first refusal, or a file added since.
+$addIf = $tx.Body.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$ApiKeyFile' }, $true)
+$undoIf = $tx.Finally.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$bouncerAdded -and $configRestored' }, $true)
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "ck-$([guid]::NewGuid())"
+New-Item -ItemType Directory $tmp | Out-Null
+Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo ran>>"%~dp0ran"', '@echo k3y'
+$got = foreach ($c in 'x', $null) { foreach ($blk in $addIf, $undoIf) {
+    & { function Get-UntrustedItem { $c }; $Cscli = "$tmp\cscli.cmd"; $ApiKeyFile = ''; $key = ''; $bouncerAdded = $configRestored = $true; $failed = @()
+        try { . ([scriptblock]::Create($blk.Extent.Text)); $r = "$($failed.Count)" } catch { $r = 'threw' }
+        "$r $(Test-Path "$tmp\ran") $key".Trim(); Remove-Item "$tmp\ran" -ErrorAction SilentlyContinue } } }
+Remove-Item -LiteralPath $tmp -Recurse
+if (($got -join ',') -eq 'threw False,1 False,0 True k3y,0 True' -and $iText -match '\(Test-Path \$Cscli\) -and -not \(Get-UntrustedItem \$CrowdsecDirs\)\)') { 'ok   install.ps1 checks CrowdSec''s folders again right before it runs cscli' }
+else { $fail++; "FAIL install.ps1 cscli calls (untrusted: add, delete; clean: add, delete): $($got -join ',')" }
 # The hub script itself, against stand-ins for cscli, crowdsec, the service and the event log. cscli writes to stderr, as the real one.
 $hubStr = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match 'function Stop-WithEvent' }, $true))
 if ($hubStr.Count -ne 1) { $fail++; 'FAIL install.ps1: hub script text not found' }
@@ -890,6 +928,7 @@ else {
     New-CrowdsecTree "$tmp\cs"
     Set-Content "$tmp\planted" 'x'
     $Cscli = "$tmp\cscli.cmd"; $Crowdsec = "$tmp\crowdsec.cmd"; $CrowdsecConfig = "$tmp\cs\config\config.yaml"; $CrowdsecDirs = "$tmp\cs\config", "$tmp\cs\hub"
+    $UntrustedHelp = 'help'
     # Get-UntrustedItem is the copy above, which takes the current user for an administrator.
     Set-Content "$tmp\hub.ps1" -Encoding UTF8 (& ([scriptblock]::Create($hubStr[0].Extent.Text)))
     Set-Content "$tmp\run.ps1" -Encoding Ascii @'

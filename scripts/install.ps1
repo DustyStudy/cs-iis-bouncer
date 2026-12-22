@@ -233,13 +233,19 @@ if ($needCrowdsec -and (-not (Test-Path $Crowdsec) -or -not (Test-Path $Crowdsec
 # What someone other than Administrators, SYSTEM or TrustedInstaller owns or can change in these folders. cscli and crowdsec take
 # settings and rules from them (config.yaml.local can move the hub and data folders, say), and CrowdSec leaves them with
 # ProgramData's default ACL, under which any user can add files: then the owner tells. The hub script gets this function too.
-# shortcut: only the default folders are checked, and an admin's own links are not followed; read config_paths if installs move them.
+# Each comes with the command that fixes it, for PowerShell.
+# shortcut: only the default config and hub folders are checked, not data (the lists and patterns hub rules read), and an admin's own
+# links are not followed; add data once its owners on a live install are known, read config_paths if installs move the folders.
 function Get-UntrustedItem([string[]]$Roots) {
     $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     $todo = New-Object Collections.Stack
     foreach ($r in $Roots) { $i = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue; if ($i) { $todo.Push($i) } }
     while ($todo.Count) {
         $i = $todo.Pop()
+        $q = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($i.FullName))'"  # a user may have chosen the name
+        $link = $i.Attributes -band [IO.FileAttributes]::ReparsePoint
+        # Never a new owner for a link: it would then be followed to where its creator pointed it.
+        $fix = if ($link) { "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)" } else { "icacls $q /setowner *S-1-5-32-544" }
         try {
             # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE (adding files is the default). Files: also write and append.
             $mask = if ($i.PSIsContainer) { 0x500D0040L } else { 0x500D0006L }
@@ -247,15 +253,18 @@ function Get-UntrustedItem([string[]]$Roots) {
             $who = @(@($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) + @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
                 if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne 'S-1-3-0' -and ([int64]$r.FileSystemRights -band $mask)) { $r.IdentityReference.Value }
             }) | Where-Object { $_ -notin $trusted } | Select-Object -Unique)
-            if ($who) { "$($i.FullName) ($($who -join ', '))" }
-            elseif ($i.PSIsContainer -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
-        } catch { if (Test-Path -LiteralPath $i.FullName) { "$($i.FullName) (cannot be checked: $($_.Exception.Message))" } }  # else CrowdSec's own temporary file, gone again
+            # Inherited entries first become the item's own: /remove leaves inherited ones.
+            if ($who) { "$($i.FullName) ($($who -join ', '))`n    $fix$(if (-not $link) { "; icacls $q /inheritance:d; icacls $q /remove:g *$($who -join ' *')" })" }
+            elseif ($i.PSIsContainer -and -not $link) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
+        } catch { if (Test-Path -LiteralPath $i.FullName) { "$($i.FullName) (cannot be checked: $($_.Exception.Message))`n    $fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" } }  # else CrowdSec's own temporary file, gone again
     }
 }
-$csUntrusted = @(if (Test-Path -LiteralPath $CrowdsecConfig) { Get-UntrustedItem $CrowdsecDirs })
-if ($csUntrusted -and (-not $NoHubTask -or -not ($ApiKeyFile -or $haveConfig))) {
-    throw "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, and this script and its daily task run cscli with them:`n  $($csUntrusted -join "`n  ")`nCheck what each one is. Delete it, or make Administrators its owner (icacls <path> /setowner *S-1-5-32-544) and remove the others' rights to change it, then rerun. -NoHubTask, with -ApiKeyFile or an existing config, installs without cscli."
+$UntrustedHelp = 'Delete each one you do not know. For one that belongs there, run the command under it in an elevated PowerShell, then check its content.'
+function Assert-CrowdsecFile {
+    $bad = @(Get-UntrustedItem $CrowdsecDirs)
+    if ($bad) { throw "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, and this script and its daily task run cscli with them:`n  $($bad -join "`n  ")`n$UntrustedHelp Then rerun. -NoHubTask, with -ApiKeyFile or an existing config, installs without cscli." }
 }
+if (-not $NoHubTask -or -not ($ApiKeyFile -or $haveConfig)) { Assert-CrowdsecFile }
 # A standard user can create a task with this name in the root folder and keeps rights on it (run it at a chosen time,
 # disable it). Only ours runs as SYSTEM, which a user cannot set.
 $oldTask = $null
@@ -552,6 +561,7 @@ try {
         if ($ApiKeyFile) {
             $key = $fileKey
         } else {
+            Assert-CrowdsecFile  # again: files can be added at any time, and a config planted at the first check skipped it
             # Own pipes: 5.1 + Stop (ISE, remoting) would throw on cscli's stderr before $bouncerAdded is set,
             # and its error text is kept apart from the key on stdout.
             $psi = New-Object Diagnostics.ProcessStartInfo $Cscli, 'bouncers add crowdsec-iis-bouncer -o raw'
@@ -732,7 +742,7 @@ function Stop-WithEvent([string]`$Message) { Write-HubEvent `$Message Error; exi
 function Get-UntrustedItem {${function:Get-UntrustedItem}}
 function Assert-CrowdsecFile {
     `$bad = @(Get-UntrustedItem '$($CrowdsecDirs -join "', '")')
-    if (`$bad) { Stop-WithEvent "skipped, because others than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from: `$(`$bad[0..4] -join '; ') (`$(`$bad.Count) in all). The AppSec rules are no longer updated. Check what each one is, then delete it, or make Administrators its owner (icacls <path> /setowner *S-1-5-32-544) and remove the others' rights to change it." }
+    if (`$bad) { Stop-WithEvent "skipped, because others than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from (`$(`$bad.Count) in all):``n  `$(`$bad[0..4] -join "``n  ")``nThe AppSec rules are not updated until this is fixed. $UntrustedHelp" }
 }
 # A server without egress would otherwise keep its old rules silently.
 `$failed = 0
@@ -869,8 +879,9 @@ exit `$failed
             catch { $failed += "$ConfigPath ACL (restore it: it may now be readable by IIS_IUSRS)"; Write-Warning "Could not restore the ACL of $ConfigPath. $_" }
         }
         if ($bouncerAdded -and $configRestored) {  # its key was only in the config, which is gone again
-            $out = & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
-            if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
+            $bad = @(Get-UntrustedItem $CrowdsecDirs)
+            $out = if ($bad) { "not run, others can change files in $($CrowdsecDirs -join ' or ')" } else { & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String }
+            if ($bad -or $LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
         }
     }
     if ($anchor) { $anchor.Dispose() }
@@ -907,7 +918,7 @@ foreach ($f in @($Targets | ForEach-Object { $_.bak }) + @($evSaved.Values)) { R
 
 # log_only covers this module only: the alerts AppSec raises meanwhile can still become IP bans.
 $log = if ($configExisted -and -not $Enforce) { @(Get-ConfigValue $prevText 'log_only') } else { @($logOnly) }
-if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli) -and -not $csUntrusted) {
+if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli) -and -not (Get-UntrustedItem $CrowdsecDirs)) {
     $others = @(Get-OtherBouncer (& $CmdExe /c "`"$Cscli`" bouncers list -o raw 2>nul" | Out-String))
     if ($others) { Write-Warning "log_only is true here, but CrowdSec has other bouncers ($($others -join ', ')): AppSec hits made meanwhile can still create IP bans, which those bouncers enforce." }
 }
