@@ -83,9 +83,17 @@ std::string LogUri(const std::string& uri, LogQuery mode);
 // Turns an absolute-form request target (http://host/path?q) into origin-form (/path?q).
 std::string ToOriginForm(const std::string& rawUrl);
 
+// The scripts whose way of reading arguments AppSec is shown besides ASP.NET's.
+enum Script : unsigned { kScriptAsp = 1, kScriptPhp = 2 };
+
+// The Script bits of a cooked path: a segment ends in .asp or .php (any case).
+// shortcut: a default document or a rewritten URL ("/" run by index.php) has none, add a setting if rules need it there.
+unsigned ScriptOf(const std::string& cookedPath);
+
 struct RequestInfo {
     std::string ip, uri, host, verb, user_agent;
     int http_version = 11;  // major*10 + minor, as the AppSec protocol wants
+    unsigned script = 0;    // ScriptOf the cooked path
 };
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
@@ -126,7 +134,9 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
 // RepeatedArgs and the ParamsArgs of query (the raw query string), that copy and the Cookie headers. It
 // can be about 9x the body, more than AppSec's body limit lets through whole: returns false, out
 // untouched, when the copy would be longer than limit.
-bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out);
+// script: ScriptOf the cooked path; PHP's names and classic ASP's reading of a stray '%' are added for those only.
+bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out,
+              unsigned script = 0);
 
 // The copy of a canonical multipart body (UnsafeMultipart false) AppSec inspects: ASP.NET joins repeated form
 // fields with ',' whatever the encoding, and AppSec keeps each multipart value apart, so the RepeatedArgs, the
@@ -134,7 +144,7 @@ bool FormCopy(std::string_view body, std::string_view query, const Headers& head
 // front, so a body cut short keeps them). *out stays empty when there is nothing to add. False when the copy would
 // be longer than limit, or a value from the query or a cookie holds the boundary and would split the copy.
 bool MultipartCopy(const std::string& contentType, std::string_view body, bool truncated, std::string_view query,
-                   const Headers& headers, size_t limit, std::string* out);
+                   const Headers& headers, size_t limit, std::string* out, unsigned script = 0);
 
 // The copy of a strict JSON body AppSec inspects. Coraza makes no argument of a member whose value is {} or [], so
 // for {"password":{"$ne":{}}} no rule sees "$ne": such a member gets "name":"", in front of it (last wins in .NET's

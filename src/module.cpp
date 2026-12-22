@@ -622,6 +622,7 @@ private:
         *policy = PolicyOf(ctx);
         const csb::Policy& pol = *policy;
         if (pol.off) return RQ_NOTIFICATION_CONTINUE;
+        ri.script = csb::ScriptOf(cooked);
         ri.host = RoutedHost(raw);
         ri.verb = req->GetHttpMethod();
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
@@ -826,8 +827,8 @@ private:
             const size_t limit = csb::FormCopyLimit(pol.max_body_bytes);
             try {
                 // A multipart body gets the same joined values, as extra parts in front of it.
-                badCopy = urlencoded ? !csb::FormCopy(text, query, headers, limit, &form)
-                                     : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form) ||
+                badCopy = urlencoded ? !csb::FormCopy(text, query, headers, limit, &form, ri.script)
+                                     : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form, ri.script) ||
                                            !csb::JsonCopy(bodyType.empty() ? ct : bodyType, text, bodyCut, limit, &form);
             } catch (const std::bad_alloc&) {
                 badCopy = true;

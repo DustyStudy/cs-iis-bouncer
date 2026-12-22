@@ -1,4 +1,5 @@
 // Unit tests for src/logic.cpp. Build and run with build.cmd; exits non-zero on failure.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -485,7 +486,41 @@ int main() {
         CHECK(copy("a&A=1") == "a&a=1" && copy("id=1") == "id=1");
         // ASP.NET Core's jQuery names: x[] and [x] bind x, x[y] binds x.y; indexes and malformed names stay.
         CHECK(copy("jk[]=1") == "jk[]=1&jk=1" && copy("jk%5B%5D=1") == "jk%5B%5D=1&jk=1" && copy("[jk]=1") == "[jk]=1&jk=1");
-        CHECK(copy("a[b]=1") == "a[b]=1&a.b=1" && copy("a[0]=1") == "a[0]=1" && copy("a[b=1") == "a[b=1" && copy(".x=1") == ".x=1");
+        CHECK(copy("a[b]=1") == "a[b]=1&a.b=1" && copy("a[b=1") == "a[b=1" && copy(".x=1") == ".x=1");
+        // MVC binds ids[0] to the collection ids, items[0].cmd to its elements' cmd; after an "ids.index" any key does.
+        CHECK(copy("ids[0]=1&ids%5B1%5D=2") == "ids[0]=1&ids%5B1%5D=2&ids=1&ids=2");
+        CHECK(copy("items[0].cmd=1") == "items[0].cmd=1&items.cmd=1" && copy("[0].cmd=1") == "[0].cmd=1&cmd=1" && copy("[0]=1") == "[0]=1");
+        CHECK(copy("m[0][1]=1") == "m[0][1]=1&m=1" && copy("i[0][n]=1") == "i[0][n]=1&i%5B0%5D.n=1&i.n=1");
+        CHECK(copy("ids.Index=k&ids[k]=1") == "ids.Index=k&ids[k]=1&ids.k=1&ids=1");
+        {  // a grid of 1000 fields: aliases joined by name, so that AppSec does not refuse it for its arguments
+            std::string grid;
+            for (int i = 0; i < 495; ++i) grid += "r[" + std::to_string(i) + "].a=1&r[" + std::to_string(i) + "].b=2&";
+            const std::string big = copy(grid.c_str());
+            CHECK(std::count(big.begin(), big.end(), '&') == 992 && Has(big, "&r.a=1,1,") && Has(big, "&r.b=2,2,"));
+            std::string wide;  // no room even for those
+            for (int i = 0; i < 995; ++i) wide += (i ? "&c" : "c") + std::to_string(i) + "[0]=1";
+            CHECK(copy(wide.c_str()) == wide);
+            // Nor do they push a form that fits over the limit.
+            CHECK(FormCopy("ids[0]=" + std::string(1000, 'x'), "", {}, 1500, &out) && out == "ids[0]=" + std::string(1000, 'x'));
+        }
+        // PHP and classic ASP read names and '%' in their own way: only for paths they run.
+        CHECK(ScriptOf("/a/x.PHP") == kScriptPhp && ScriptOf("/x.php/a") == kScriptPhp && ScriptOf("/x.asp") == kScriptAsp);
+        CHECK(ScriptOf("/x.aspx") == 0 && ScriptOf("/php/a") == 0 && ScriptOf("/") == 0 && ScriptOf("") == 0);
+        auto script = [&out](const char* body, unsigned s) { return FormCopy(body, "", {}, 1 << 20, &out, s) ? out : "fail"; };
+        CHECK(script("+cmd=1", kScriptPhp) == "+cmd=1&cmd=1" && script("cmd%00x=1", kScriptPhp) == "cmd%00x=1&cmd=1");
+        CHECK(script("my.pa+ram=1", kScriptPhp) == "my.pa+ram=1&my_pa_ram=1" && script("my[pa.ram=1", kScriptPhp) == "my[pa.ram=1&my_pa_ram=1");
+        CHECK(script("+a.b[c.d][]z=1", kScriptPhp) == "+a.b[c.d][]z=1&%20a.b.c.dz=1&a_b%5Bc.d%5D%5B%5D=1&a_b.c.d=1");
+        CHECK(script("cmd=1&a_b=2&x", kScriptPhp) == "cmd=1&a_b=2&x" && script("+=1&.[=2", kScriptPhp) == "+=1&.[=2&__=2");
+        CHECK(script("+cmd=1&my.x=2", 0) == "+cmd=1&my.x=2" && script("+cmd=1", kScriptAsp) == "+cmd=1");
+        CHECK(script("id=%un%ion+%S%E%L&b=1", kScriptAsp) == "id=%25un%25ion+%25S%25E%25L&b=1&id=union+SEL");
+        CHECK(script("a%=%u0041%41%%41%", kScriptAsp) == "a%25=%41%41%25%41%25&a=%41%41%41");
+        CHECK(script("id=1/%*&id=*%/x", kScriptAsp) == "id=1/%25*&id=*%25/x&id=1/%25*,*%25/x&id=1/*&id=*/x&id=1/*,*/x");
+        CHECK(script("id=100%25&x=%u00e9", kScriptAsp) == "id=100%25&x=%C3%A9" && script("id=1%", 0) == "id=1%25");
+        RequestInfo sq;
+        sq.uri = "/s.php?+cmd=1&#=%x";
+        sq.script = kScriptPhp | kScriptAsp;
+        CHECK(Has(BuildAppsecHeaders(sq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s.php?+cmd=1&%23=%25x&cmd=1&%23=x\r\n"));
+        sq.script = 0;
         RequestInfo jq;
         jq.uri = "/s?jk[]=1&Q=1&q=2";
         CHECK(Has(BuildAppsecHeaders(jq, {}, "KEY"), "X-Crowdsec-Appsec-Uri: /s?jk[]=1&Q=1&q=2&Q=1,2&jk=1\r\n"));
@@ -1389,6 +1424,16 @@ int main() {
         CHECK(copy(fld("x[cmd]", "who&=%41+\r\nami") + end).find(fld("x.cmd", "who&=%41+\r\nami")) == 0);  // bytes kept
         CHECK(copy(fld("id", "*/b") + end, "id=1%2F*").find(fld("id", "1/*,*/b")) == 0);  // Request.Params
         CHECK(copy(fld("id", "1/*") + end, "", {{"Cookie", "id=*/b"}}).find(fld("id", "1/*,*/b")) == 0);
+        CHECK(copy(fld("i[0].c", "x") + fld("i[1].c", "y") + end).find(fld("i.c", "x") + fld("i.c", "y") + fld("i[0].c", "x")) == 0);
+        {
+            std::string php;
+            const std::string dotted = fld("my.x", "1") + fld("a[b", "2") + end;
+            CHECK(MultipartCopy(ct, dotted, false, "", {}, 1 << 20, &php, kScriptPhp) && php == fld("my_x", "1") + fld("a_b", "2") + dotted);
+            CHECK(copy(dotted).empty());
+            const std::string one = fld("ids[0]", std::string(1000, 'x')) + end;  // no index alias over the limit
+            php.clear();
+            CHECK(MultipartCopy(ct, one, false, "", {}, one.size() + 500, &php) && php.empty());
+        }
         CHECK(copy(fld("a", "1") + end, "", {{"Cookie", "s=1; s=2"}}).empty());  // that join is in the URI
         CHECK(copy(hpp + "--b1\r\nContent-Dispo", "", {}, true).find(fld("id", "1/*,*/union/*,*/select 1")) == 0);
         const std::string file = "--b1\r\nContent-Disposition: form-data; name=\"id\"; filename=\"f\"\r\n\r\nzz\r\n";

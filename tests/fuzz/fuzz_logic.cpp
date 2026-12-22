@@ -66,7 +66,12 @@ void Run(uint8_t sel, std::string_view d) {
             rest = next;
         }
         auto [key, headers] = Split(rest, "\n");
-        BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key));
+        r.script = ScriptOf(r.uri);
+        const std::string block = BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key));
+        for (size_t i = 0; i < block.size(); ++i) {  // whole CRLF lines of printable ASCII and tabs
+            const unsigned char c = static_cast<unsigned char>(block[i]);
+            if (c == '\r' ? block.compare(i, 2, "\r\n") != 0 : c == '\n' ? i == 0 || block[i - 1] != '\r' : (c < 0x20 && c != '\t') || c >= 0x7F) abort();
+        }
         break;
     }
     case kEscapeHash: EscapeStrayPercent(d, true); break;
@@ -110,13 +115,13 @@ void Run(uint8_t sel, std::string_view d) {
         ParamsArgs(query, form, ParseHeaders(headers));
         break;
     }
-    case kFormCopy: {  // query NUL form NUL headers; a limit that lets some copies through and stops others
+    case kFormCopy: {  // query NUL form NUL headers; a limit that lets some copies through and stops others; bit 0x80: scripts
         auto [query, rest] = Split(d, std::string_view("\0", 1));
         auto [form, headers] = Split(rest, std::string_view("\0", 1));
         std::string out;
         // The module's limit for a max_body_bytes of the form's size: an ordinary form fits, a crafted one may not.
         size_t limit = FormCopyLimit(static_cast<unsigned>(form.size()));
-        if (FormCopy(form, query, ParseHeaders(headers), limit, &out) && out.size() > limit) abort();
+        if (FormCopy(form, query, ParseHeaders(headers), limit, &out, sel & 0x80 ? kScriptAsp | kScriptPhp : 0) && out.size() > limit) abort();
         break;
     }
     case kMultipartCopy: {  // query NUL headers NUL Content-Type NUL body; bit 0x80: truncated
@@ -125,7 +130,7 @@ void Run(uint8_t sel, std::string_view d) {
         auto [ct, body] = Split(rest2, std::string_view("\0", 1));
         std::string out;
         size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
-        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out);
+        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out, headers.size() % 4);
         // A copy is within the limit and is extra parts, then the untouched body.
         if (!ok && !out.empty()) abort();
         if (!out.empty() && (out.size() > limit || std::string_view(out).substr(out.size() - body.size()) != body)) abort();
