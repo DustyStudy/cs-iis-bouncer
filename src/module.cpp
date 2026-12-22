@@ -627,7 +627,10 @@ private:
         csb::Headers headers;
         for (int i = 0; i < HttpHeaderRequestMaximum; ++i) {
             const HTTP_KNOWN_HEADER& kh = raw->Headers.KnownHeaders[i];
-            if (kh.pRawValue) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
+            if (!kh.pRawValue) continue;
+            // CRS blocks an empty one of these as illegal; it carries nothing and means the same as none at all.
+            if (!kh.RawValueLength && (i == HttpHeaderAccept || i == HttpHeaderContentType)) continue;
+            headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
         }
         for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i) {
             const HTTP_UNKNOWN_HEADER& uh = raw->Headers.pUnknownHeaders[i];

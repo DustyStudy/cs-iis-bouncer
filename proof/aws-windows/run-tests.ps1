@@ -610,7 +610,7 @@ try {
         Test-Req '34d' 'harmless JSON as text/plain' '/params.ashx' POST @('Content-Type: text/plain') $jsonOk -Want 200 -Observe
         Test-Req '34e' 'payload in the Content-Type, body {}' '/params.ashx' POST @('Content-Type: lane32/x') (New-Body 'json-empty.json' '{}') -Want 403 -EventId 1000 -EventText 'reason=appsec'
         Test-Req '34f' 'payload in Keep-Alive' '/x.aspx' -Headers @('Keep-Alive: lane32') -Want 403 -EventId 1000 -EventText 'reason=appsec'
-        Test-Req '34g' 'no FP: Keep-Alive: timeout=5, empty Accept' '/x.aspx' -Headers @('Keep-Alive: timeout=5', 'Accept;') -Want 200 -NoBlockEvent
+        Test-Req '34g' 'no FP: Keep-Alive: timeout=5, empty Accept and Content-Type' '/x.aspx' -Headers @('Keep-Alive: timeout=5', 'Accept;', 'Content-Type;') -Want 200 -NoBlockEvent
         Test-Req '34h' 'rule on the name of an empty header' '/x.aspx' -Headers @('X-Lane33;') -Want 403 -EventId 1000 -Observe
         Test-Req '34i' 'Params join of two cookies, no query' '/params.ashx' -Headers @('Cookie: id=lane28; id=join') -Want 403 -EventId 1000 -EventText 'reason=appsec'
         Test-Req '34j' 'no FP: two cookies, no query' '/params.ashx' -Headers @('Cookie: a=1; b=2') -Want 200 -NoBlockEvent

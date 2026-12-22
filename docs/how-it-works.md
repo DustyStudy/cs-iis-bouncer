@@ -40,7 +40,8 @@ with large bodies are likelier to time out (which fails closed). Ordinary reques
 spellings than that is a detection (event reason `path`). A block (403 or 431) from any call blocks.
 
 A standard method in another letter case (`post`) is sent in upper case, as ASP.NET Core and MVC route it;
-events show it as sent. Headers with an empty value are forwarded.
+events show it as sent. Headers with an empty value are forwarded, except an empty `Accept` or
+`Content-Type`: it means the same as none, and the CRS would block it.
 
 ## Verdicts
 
