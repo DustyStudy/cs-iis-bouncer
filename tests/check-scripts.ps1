@@ -685,7 +685,7 @@ else {
         }
         $trusted = if ($c[0] -eq 'own') { @('S-1-0-0') } else { @('S-1-5-32-544', $me) }
         & { function Set-Acl { $script:reAcl++ }; . ([scriptblock]::Create("if (`$true) $keepBlk")) 6>$null; $script:keptLeft = $left -join ' ' }
-        "$($c[0])=$script:reAcl,$(if ($script:keptLeft -match 'S-1-5-32-545|S-1-5-11') { 'writers' } elseif ($script:keptLeft -match 'owner') { 'owner' })"
+        "$($c[0])=$script:reAcl,$(if ($script:keptLeft -match 'S-1-5-32-545|S-1-5-11') { 'writers' } elseif ($script:keptLeft -match 'owner') { 'owner' } else { $script:keptLeft })"
     }
     $trusted = $trustedWas
     if (($got -join ';') -eq 'clean=1,;file=0,writers;folder=0,writers;own=0,owner') { 'ok   uninstall.ps1 reports a kept config others could change instead of re-ACLing it' }
