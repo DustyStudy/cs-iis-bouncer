@@ -7,17 +7,78 @@
 
 namespace csb {
 
-struct Config {
+using Headers = std::vector<std::pair<std::string, std::string>>;
+
+// The local checks an override can allow (allow=...), as bits of Policy::allow.
+enum Check : unsigned {
+    kCheckCharset = 1, kCheckMultipart = 2, kCheckEncoding = 4, kCheckBodyType = 8, kCheckStructured = 16,
+    kCheckFormCopy = 32, kCheckHeader = 64
+};
+// What happens to a request whose body is longer than max_body_bytes when the inspected part is clean.
+enum class BodyLimit { Pass, Log, Block };  // from lenient to strict (PolicyFor takes the max)
+enum class LogQuery { Full, Names, None };
+
+// The settings an override can change for a site or path.
+struct Policy {
+    bool off = false;                     // override only: not inspected at all
+    bool failure_blocks = true;           // appsec_failure_action: passthrough (false) | ban (true)
+    bool log_only = true;                 // true: log verdicts, never block
+    unsigned max_body_bytes = 64 * 1024;  // only this much of a body is sent to AppSec
+    BodyLimit body_limit = BodyLimit::Log;
+    unsigned allow = 0;                   // Check bits that are not detections here
+};
+
+struct Override {
+    std::string site, path;  // empty: any
+    bool has_off = false, has_failure = false, has_log_only = false, has_max_body = false, has_body_limit = false;
+    Policy set;
+};
+
+struct Cidr {
+    unsigned char addr[16];  // an IPv4 address as ::ffff:a.b.c.d
+    unsigned bits;           // of the 128
+};
+
+struct Config : Policy {
     std::string appsec_url = "http://127.0.0.1:7422/";
     std::string api_key;
     unsigned appsec_timeout_ms = 200;
-    bool failure_blocks = false;          // appsec_failure_action: passthrough (false) | ban (true)
-    bool log_only = true;                 // true: log verdicts, never block
-    unsigned max_body_bytes = 64 * 1024;  // bodies larger than this are not sent to AppSec
+    LogQuery log_query = LogQuery::Names;
+    std::vector<Cidr> trusted_proxies;
+    std::string client_ip_header = "X-Forwarded-For";
+    unsigned max_concurrent_bodies = 32;
+    unsigned max_concurrent_bodies_per_client = 8;
+    std::vector<Override> overrides;
 };
 
 // Parses the "key: value" config file. Bad lines are appended to errors and the default is kept.
 Config ParseConfig(const std::string& text, std::vector<std::string>* errors);
+
+// The policy for a request: the global one with every matching override applied in file order. site and path are
+// compared ignoring case; path matches the cooked path or a folder above it ("/api" matches "/api/x", not "/apix").
+// pathAmbiguous: the raw path does not decode to the cooked one (dot segments, '\\', %u), so the application may
+// route on another path than the one matched: each setting is then the strictest that the
+// site's settings or any one path override gives.
+Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous);
+
+// An IPv4 or IPv6 address, optionally "a.b.c.d:port" or "[v6]:port" (ARR adds the port), as 16 bytes.
+bool ParseIp(std::string_view text, unsigned char addr[16]);
+
+// True for localhost, 127.0.0.0/8 and ::1 (with or without brackets).
+bool IsLoopbackHost(const std::string& host);
+
+// The client's address: the TCP peer, or, when the peer is a trusted proxy, the last address in the header
+// (X-Forwarded-For) that is not one. A client can only add entries on the left of those, so they are never read
+// past the first untrusted one; an entry that is not an address ends the walk at the hop before it.
+std::string ClientIp(const std::string& peer, const Config& c, const Headers& headers);
+
+// A client-controlled value for the event text: cut at 512 bytes, in double quotes, with '"', '\\' and control
+// bytes escaped, so it cannot forge another field ("... ip=1.2.3.4").
+std::string LogValue(const std::string& s);
+
+// The URI for the event text: whole, with "..." for each query value (and each pair without '='), or without its
+// query. Query strings hold reset links, tokens and personal data, and events get forwarded.
+std::string LogUri(const std::string& uri, LogQuery mode);
 
 // Turns an absolute-form request target (http://host/path?q) into origin-form (/path?q).
 std::string ToOriginForm(const std::string& rawUrl);
@@ -26,7 +87,6 @@ struct RequestInfo {
     std::string ip, uri, host, verb, user_agent;
     int http_version = 11;  // major*10 + minor, as the AppSec protocol wants
 };
-using Headers = std::vector<std::pair<std::string, std::string>>;
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
 // then the client's own headers minus hop-by-hop ones and any spoofed X-Crowdsec-Appsec-*.
@@ -55,7 +115,7 @@ std::string RepeatedArgs(std::string_view args);
 // "&name=v1,v2,v3" for each name given in more than one of query, form and the Cookie headers, the
 // values in that order, else "". System.Web's Request.Params["name"] joins them so: "?id=1/*", a form
 // "id=*/union/*" and a cookie "id=*/select/*" read "1/*,*/union/*,*/select/*". Cookies go out %XX-encoded.
-// shortcut: multipart form fields and server variables (also in Request.Params) are not joined.
+// shortcut: server variables (also in Request.Params) are not joined. Multipart fields: see MultipartCopy.
 std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers);
 
 // The copy of a form body AppSec inspects: the body through EscapeStrayPercent (no '#' escape), then its
@@ -63,6 +123,14 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
 // can be about 9x the body, more than AppSec's body limit lets through whole: returns false, out
 // untouched, when the copy would be longer than limit.
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out);
+
+// The copy of a canonical multipart body (UnsafeMultipart false) AppSec inspects: ASP.NET joins repeated form
+// fields with ',' whatever the encoding, and AppSec keeps each multipart value apart, so the RepeatedArgs, the
+// names ASP.NET Core binds and the ParamsArgs of its form fields go in front of the body as extra parts (in
+// front, so a body cut short keeps them). *out stays empty when there is nothing to add. False when the copy would
+// be longer than limit, or a value from the query or a cookie holds the boundary and would split the copy.
+bool MultipartCopy(const std::string& contentType, std::string_view body, bool truncated, std::string_view query,
+                   const Headers& headers, size_t limit, std::string* out);
 
 // The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
 // make AppSec work much more than for a max_body_bytes body (its time grows with the bytes, ~1-5 ms per KB
@@ -77,7 +145,7 @@ constexpr size_t kFailClosedBytes = 16 * 1024;
 // do other clients' large bodies queued ahead of a small one: passing it would be a bypass any client can
 // trigger); or more than kFailClosedBytes sent. Never in log_only. A stopped engine (connect refused) is
 // not a timeout, so small requests still pass while it is down.
-bool FailureBlocks(const Config& c, size_t appsecBytes, bool timedOut = false);
+bool FailureBlocks(const Policy& p, size_t appsecBytes, bool timedOut = false);
 
 // True when classic ASP.NET and ASP.NET Core read the body as different types: a form to System.Web
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
@@ -120,7 +188,15 @@ bool SpoofedAppsecHeader(const Headers& headers);
 // Content-Length (digits) and one Content-Transfer-Encoding (8bit or binary); no form field starts with a
 // byte-order mark or, under us-ascii/iso-8859-1, has a non-ASCII byte; nothing but one CRLF follows the
 // close. body is the inspected part of the body; truncated means it is only a prefix (no close needed).
-bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated);
+// fields: gets each form field (not file) read before the return. A part with filename="" is a field to ASP.NET
+// Core and Coraza, but a file to System.Web: empty_file.
+struct Field {
+    std::string name;
+    std::string_view value;
+    bool empty_file;
+};
+using Fields = std::vector<Field>;
+bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated, Fields* fields = nullptr);
 
 // True when AppSec parses the body as JSON or XML (the Content-Type it gets, see BuildAppsecHeaders, starts with
 // application/json, application/xml or text/xml) and its parser would fail, stop early or split a value ASP.NET

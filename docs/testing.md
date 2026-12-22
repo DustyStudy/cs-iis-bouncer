@@ -13,9 +13,10 @@
 
 Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs:
 
-- `test_logic.exe`: config parsing, AppSec header building, verdict mapping.
+- `test_logic.exe`: config parsing, overrides, client IP, event text, AppSec header building, the form and
+  multipart copies, every local check, verdict mapping.
 - `test_appsec.exe`: the AppSec call against local stand-ins that read slowly, answer late, drip
-  the answer, refuse or never answer. Each call must end by its deadline plus 100 ms and keep its
+  the answer, refuse or never answer. Each call must end by its deadline plus 250 ms and keep its
   error.
 
 ```powershell
@@ -29,7 +30,8 @@ Checks that the install scripts parse and that `install.ps1` passes appcmd its a
 .\tests\check-binary.ps1
 ```
 
-Verifies the DLL hardening (CFG, ASLR, DEP, CET, EH continuation, static CRT) with dumpbin.
+Verifies the DLL hardening (CFG, ASLR, DEP, CET, EH continuation, static CRT) with dumpbin, and that the DLLs
+carry the version in `src/version.h`.
 
 ## Fuzzing
 
@@ -43,8 +45,8 @@ out\fuzz\fuzz_logic.exe -dict=tests\fuzz\fuzz.dict -max_total_time=60 -timeout=1
 ```
 
 A crash is written as `crash-<sha1>` in the current folder; pass that file to the exe to reproduce
-it. CI fuzzes for 5 minutes on pull requests, pushes to main and `v*` tags (not a required check, and
-releases do not wait for it).
+it. CI fuzzes for 5 minutes on pull requests, pushes to main and `v*` tags (not a required check
+on pull requests; releases wait for it).
 
 ## CI
 
@@ -53,9 +55,9 @@ actions current, waiting 7 days after each release.
 
 | Workflow | Enforces |
 |---|---|
-| `ci.yml` | Build + unit tests (x64, x86); 5-minute libFuzzer run (not required yet); hardening check on the uploaded DLLs; SHA256SUMS; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags. |
+| `ci.yml` | Build + unit tests (x64, x86); 5-minute libFuzzer run; hardening and version check on the uploaded DLLs; SHA256SUMS; the release zip and SBOM; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags, after the live test and the fuzz run, only for a tag on `main` whose version matches README, `src/version.h` and SECURITY.md. |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning. |
-| `live-test.yml` | Live test on `windows-2022` and `windows-2025` runners: IIS + ASP.NET, CrowdSec 1.8.3 with AppSec, `install.ps1 -Enforce`, the [proof/aws-windows](../proof/aws-windows) test apps and `run-tests.ps1` (any FAIL fails the job; tests 27/CSK, a CrowdSec-side service-stop hang, only warn), install-path hardening (SYSTEM hub task, System32-only PATH, locked ACLs, Event Log access), config trust (a writable or linked config is refused), module lock against a folder `web.config`, then `uninstall.ps1` with and without `-RemoveConfig` leaving nothing behind. On manual dispatch, on pull requests that change code, scripts or the test kit, and on `v*` tags (releases do not wait for it). |
+| `live-test.yml` | Live test on `windows-2022` and `windows-2025` runners: IIS + ASP.NET, CrowdSec 1.8.3 with AppSec, `install.ps1 -Enforce`, the [proof/aws-windows](../proof/aws-windows) test apps and `run-tests.ps1` (any FAIL fails the job; tests 27/CSK, a CrowdSec-side service-stop hang, only warn), install-path hardening (SYSTEM hub task, System32-only PATH, locked ACLs, Event Log access), config trust (a writable or linked config is refused), module lock against a folder `web.config`, then `uninstall.ps1` with and without `-RemoveConfig` leaving nothing behind. On manual dispatch, on pull requests that change code, scripts or the test kit, and from `ci.yml` for `v*` tags (the release waits for it). |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on every pull request, and on workflow, `.claude` and `check.sh` changes on `main`. |
 | `scorecard.yml` | OpenSSF Scorecard on pushes to main, branch-protection changes, weekly and on demand; results published to scorecard.dev, not to code scanning. |
 

@@ -10,6 +10,7 @@ points; this page has all of them.
 - [Timeouts and body size](#timeouts-and-body-size)
 - [Concurrency and memory](#concurrency-and-memory)
 - [Failure handling](#failure-handling)
+- [Overrides](#overrides)
 - [Deployment and trust](#deployment-and-trust)
 
 ## Scope of protection
@@ -22,8 +23,13 @@ points; this page has all of them.
 - The CrowdSec NemesIIS rule misses a double-encoded variant. Keep IIS request filtering's
   `allowDoubleEscaping="false"` (the default).
 - Responses served from the http.sys kernel cache (static files) never reach the module.
-- The client IP is the TCP peer. Behind a load balancer or CDN, every request carries the proxy's
-  IP (no `X-Forwarded-For` support yet).
+- The client IP is the TCP peer unless that peer is in `trusted_proxies`. Then it is the last address in
+  `client_ip_header` that is not itself a trusted proxy: entries to the left of it come from the client
+  and are never used. An entry that is not an IP address ends the search at the proxy that sent it.
+- **`log_only` stops this module from blocking, not CrowdSec from banning.** AppSec reports every hit, and
+  the hub's `appsec-vpatch` and `appsec-native` scenarios turn repeated hits into IP bans. Any other bouncer
+  on the same CrowdSec (a firewall bouncer, for example) enforces them, so a false positive can still
+  lock a client out while you are testing.
 - Only `ban` is enforced; `captcha` and `challenge` verdicts are answered with 403.
 - No LAPI decision stream (IP bans from other CrowdSec scenarios), no metrics push, no MSI.
 
@@ -51,7 +57,9 @@ points; this page has all of them.
   request (URI and headers) only; after it, frames go to the application directly. Trailers arrive after
   the body and are not sent to AppSec.
 - Only the first `max_body_bytes` of a body (chunked or not) are inspected; a payload placed after
-  them is not seen (logged as `body=truncated-to-max_body_bytes`).
+  them is not seen. If the inspected part is clean, `body_limit_action` decides: `log` (the default)
+  allows the request and logs event 1006, `pass` allows it silently, `block` refuses it. With
+  `max_body_bytes: 0` no body is inspected and event 1006 is still logged, but `block` does not apply.
 - AppSec parses only the first 1000 arguments of a query string, form or JSON body
   (`SecArgumentsLimit`); ASP.NET reads more. CrowdSec 1.8.3 and later block a request over that
   limit (`too_many_args`); older versions let the rest through uninspected, so **run 1.8.3 or
@@ -138,9 +146,9 @@ All of the following must hold:
   `\` (they escape it with a backslash, which System.Web reads differently).
 - Apache HttpClient text parts with non-ASCII text in its default `ISO-8859-1` charset.
 
-If an application needs another multipart shape, set `log_only: true`, or have an administrator
-remove the module (`CrowdSecAppSecBouncer`) for that site or path in `applicationHost.config` (a
-`<location>` with `<remove>`) and protect it another way.
+If an application needs another multipart shape, add an [override](#overrides) for its path with
+`allow=multipart` (AppSec is still asked, but may read the body differently from the application) or
+`log_only=true`.
 
 ## JSON and XML bodies
 
@@ -156,9 +164,6 @@ JSON and XML bodies that AppSec cannot parse are a detection (see
   small integers in nested arrays.
 
 When `max_body_bytes` cuts an XML body inside a tag, that tag's attributes are not inspected.
-
-jQuery-style names (`x[]`) in multipart fields are not rewritten to the name ASP.NET Core binds, so a
-rule keyed to `x` misses them there.
 
 Text split by a child element (`<q>1' union <x/>select</q>`) is still a gap: `XElement.Value` and
 `InnerText` join it, while AppSec sees two pieces. It is ordinary structured XML, so it cannot be
@@ -196,16 +201,19 @@ blocked; rules that match a whole element's text miss it.
   **Size `appsec_timeout_ms` for `max_body_bytes`:** send a form of `max_body_bytes` (2x for a form
   with repeated names) through a test rule that blocks, read `appsec_us` in event 1000 and set the
   timeout well above it, or lower `max_body_bytes`.
-- With the default `passthrough`, anyone who can make AppSec fail in another way than a timeout (an
+- With `passthrough`, anyone who can make AppSec fail in another way than a timeout (an
   error status, for example) on a request of 16 KiB or less gets through uninspected. Watch event
-  1002, or use `ban`.
+  1002, or use `ban` (the default).
 
 ## Concurrency and memory
 
-- The body read and the AppSec call are synchronous on the IIS thread. At most 32 body reads run at
-  once, and at most 8 from one client (an IPv4 address, or an IPv6 /64); past either limit, a
-  request with a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is
-  logged at most once a minute. Many clients behind one proxy or NAT address share that limit.
+- The body read and the AppSec call are synchronous on the IIS thread. At most 32
+  bodies (`max_concurrent_bodies`) are read at once, and at most 8 from one client
+  (`max_concurrent_bodies_per_client`; an IPv4 address, or an IPv6 /64). A body over 16 KiB, or whose copy for
+  AppSec is, keeps its place until AppSec has answered, so one client cannot fill AppSec with slow bodies. Past either limit,
+  a request with a body gets 503 (with `log_only: true` it passes uninspected), and event 1002 is logged
+  at most once a minute. Clients behind one NAT address share that limit; for your own proxies, set
+  `trusted_proxies`.
 - Reading one body may take at most 10 s. After that, the part that arrived is inspected as usual (a
   403 blocks; noted as `body=read-timeout-at-N-bytes`); if it passes, the client gets 408 Request
   Timeout (with `log_only: true` it continues); either way event 1002 is logged, at most once a
@@ -221,7 +229,8 @@ blocked; rules that match a whole element's text miss it.
   a read can peak at about 2x `max_body_bytes`; once read, the body is kept in request memory (its
   own size) until the request ends. A [form body's inspection copy](how-it-works.md#form-copy-size-limit)
   adds up to 2x more while AppSec is asked (capped at 2x `max_body_bytes`, within 10 MiB unless
-  `max_body_bytes` is larger, with up to 3x that while it is built); if it cannot be allocated, the
+  `max_body_bytes` is larger, and up to about 18x `max_body_bytes` for a moment while a hostile multipart body's copy is
+  built, 3x for a form's); if it cannot be allocated, the
   request is a detection.
 
 ## Failure handling
@@ -234,18 +243,22 @@ blocked; rules that match a whole element's text miss it.
     flight with them) wait `appsec_timeout_ms` each (at most about 2 s).
   - A connect cut by the deadline after an earlier call of the same request got an answer is a
     timeout. Timeouts and error statuses from AppSec fail only that request.
-  - Connection errors do not count while any AppSec call has timed out in the last 150 s: an engine
-    swamped by slow requests can miss connects, and a client must not trip the breaker with
-    timeouts.
+  - Connection errors within 150 s of an AppSec timeout do not count, and are treated as timeouts (they
+    block, also with `passthrough`): an engine swamped by slow requests can miss connects, and a client
+    must not get its next request through that way. The cost: if the engine really stops within that
+    time, requests are refused until it has passed.
+  - Event 1008 says when the breaker opens, or when requests kept failing for a minute without one AppSec verdict
+    (a hung engine), and when AppSec answers again.
   - Cancelled calls reset their connections, so they do not use up local ports: 0 TIME_WAIT after
     12,800 cancels.
 - **Every CrowdSec restart is a window.** AppSec refuses connections for about 17-19 s while CrowdSec
-  restarts (measured with v1.8.3 and the CRS inband rules). With the default `passthrough`, requests of
-  16 KiB or less pass uninspected in that window; with `ban` they get 403. The daily `CrowdSec hub
+  restarts (measured with v1.8.3 and the CRS inband rules). With `passthrough`, requests of
+  16 KiB or less pass uninspected in that window; with `ban` (the default) they get 403. The daily `CrowdSec hub
   upgrade` task that install.ps1 adds restarts CrowdSec only when the hub changed, at a random time
-  between 03:00 and 07:00, so the window is not predictable to the minute. If `crowdsec -t` rejects the
-  upgraded config, the task does not restart CrowdSec (it keeps the old rules and logs event 1005). Use `ban` if that window
-  matters, or restart CrowdSec yourself at a quiet time.
+  between 03:00 and 07:00, so the window is not predictable to the minute. The task runs `crowdsec -t` every night; if that
+  rejects the config, it does not restart CrowdSec (it keeps the old rules and logs event 1005). If CrowdSec
+  does not stop within 60 s, the task kills it. Use `ban` if that window matters, or `-NoHubTask` and
+  update the hub yourself at a quiet time.
 - Out of memory or an internal error in the module also gets `appsec_failure_action` (503 when it
   blocks), not a silent pass.
 - A request body that cannot be read (a read error, or the body ending before its `Content-Length`)
@@ -261,26 +274,70 @@ blocked; rules that match a whole element's text miss it.
   passes uninspected.** There is no policy to apply; only event 1003 at app-pool start says so.
   Watch for it.
 - If the config file exists but cannot be read (still locked after a 2 s retry, access denied, or
-  1 MiB (1048576 bytes) or larger: error 13), its policy is unknown too: the default `passthrough`
-  applies to every request, logged as event 1003 (with the error code) and event 1002 at most once a
+  1 MiB (1048576 bytes) or larger: error 13), its policy is unknown: every request
+  passes uninspected, logged as event 1003 (with the error code) and event 1002 at most once a
   minute.
 - The module reads the config only if it is not a link (symlink or other reparse point), is owned by
   Administrators, SYSTEM or TrustedInstaller, and its ACL gives write, append, change-permissions,
   take-ownership or delete to no one else. Otherwise it logs event 1003 ("a link, or owned or
-  writable by someone other than Administrators, SYSTEM or TrustedInstaller") and every request gets
-  `appsec_failure_action` (`passthrough` by default). install.ps1 sets an ACL that passes; if you edit
+  writable by someone other than Administrators, SYSTEM or TrustedInstaller") and every request
+  passes uninspected. install.ps1 sets an ACL that passes; if you edit
   the ACL by hand, keep the file writable by admins only.
 - The module finds ProgramData in HKLM (ProfileList), not in the worker's `%ProgramData%`, which an
   app pool identity can change for its own profile. If that lookup fails, init fails (event 1003),
-  the config is not read, and the default `passthrough` applies to every request, logged as event
+  the config is not read, and every request passes uninspected, logged as event
   1002 at most once a minute.
 - AppSec redirects are never followed, and WinHTTP's automatic cookie handling is off (no cookies
   are stored from AppSec or added to calls). The client's own `Cookie` header is still forwarded to
   AppSec, like its other headers, so it can be inspected. A 3xx (or any status other than 200 and
   403) from AppSec is an AppSec failure.
 
+## Overrides
+
+An `override` line changes settings for one IIS site, one path (and everything under it) or both. The
+whole file is read first, then every matching line is applied in order.
+
+- **Paths are compared with the path IIS decoded** (any case). When the client sent the path in another
+  form (`/x/../api`, `/%61pi` is fine, `/a\..\api` is not), each setting is the strictest that any path
+  override or the site gives: otherwise a client could pick a weaker policy by how it writes the URL.
+- The same holds for spellings classic ASP.NET folds: `//admin` and `/(S(x))/admin` get the stricter of the
+  settings for `/admin` and for the path as sent.
+- **Keep the general setting strict and loosen it by path, not the other way round.** URL rewriting, virtual
+  directories or application routing can serve `/admin` under a path no override names.
+- An application that chooses its handler from something other than the path (a query value, a header
+  such as `X-Original-URL`, or the body) can be reached under a weaker path override. Scope overrides to
+  a site when the application does that.
+- `off=true` skips everything: no AppSec call, no event.
+- `allow` turns off one local check, for clients you know, and still asks AppSec:
+
+| `allow` | The check it turns off | What you give up |
+|---|---|---|
+| `charset` | Charsets AppSec cannot read | A payload in that charset is invisible to AppSec. |
+| `multipart` | [Canonical multipart](#multipart-bodies) | AppSec may see other fields than the application. |
+| `encoding` | Compressed bodies | The body of any request that carries such a `Content-Encoding` header, compressed or not, gets no useful inspection. |
+| `body_type` | Types classic ASP.NET and ASP.NET Core read differently | AppSec reads the body one way only. |
+| `structured` | [JSON and XML AppSec cannot parse](#json-and-xml-bodies) | JSON and XML rules may see nothing. |
+| `form_copy` | Form copies over their limit | Joined values are not inspected for those bodies. |
+| `header` | Client-sent `X-Crowdsec-Appsec-*` headers | The application sees them; AppSec never does. |
+
+Senders that usually need one:
+
+| Client or format | Default result | Override |
+|---|---|---|
+| gzip or br request bodies (OTLP, some SDKs, bulk imports) | blocked | `allow=encoding` on that path |
+| SOAP with MTOM or attachments, OData `$batch` (`multipart/related`, `multipart/mixed`) | blocked | `allow=multipart` |
+| cXML and other XML with a `<!DOCTYPE` | blocked | `allow=structured` |
+| JSON sent with a UTF-8 byte-order mark | blocked | `allow=structured` |
+| UTF-16 XML or text | blocked | `allow=charset` (and `structured` for XML) |
+| Newline-delimited JSON sent as `application/x-ndjson` | allowed; AppSec sees raw text, no `json.*` fields | none |
+
 ## Deployment and trust
 
+- **The connection to AppSec carries the API key and each request's cookies, credentials and body.** Keep
+  AppSec on the same machine, or use `https`. The module logs event 1003 for plain http to another machine,
+  and install.ps1 refuses to write such a URL without `-AllowInsecureAppsecUrl`.
+- **Events can hold personal data:** URLs, host names and client addresses. `log_query: names` (the
+  default) hides query values; paths are always logged. Mind this when you forward the log.
 - The module entry is locked (`lockItem`) in `applicationHost.config`, so a site's `web.config`
   cannot `<remove>` it. An administrator can still remove or unlock it.
 - **Every app pool on the server can read the config (and so the API key) through IIS_IUSRS.** On

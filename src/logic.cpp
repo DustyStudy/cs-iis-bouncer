@@ -1,14 +1,23 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>  // inet_pton, inet_ntop
+#pragma comment(lib, "ws2_32.lib")
+
 #include "logic.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <set>
 #include <sstream>
 
 namespace csb {
 namespace {
 
 std::string JQueryArgs(std::string_view args);  // defined with the other argument helpers below
+std::string GoLower(std::string_view s);
 
 std::string Trim(const std::string& s) {
     const char* ws = " \t\r\n";
@@ -129,6 +138,101 @@ std::string AppsecContentType(const std::string& ct) {
     return ct;
 }
 
+bool ParseFailureAction(const std::string& v, bool* blocks) {
+    std::string l = Lower(v);
+    if (l != "passthrough" && l != "ban") return false;
+    *blocks = l == "ban";
+    return true;
+}
+
+bool ParseBodyLimit(const std::string& v, BodyLimit* out) {
+    std::string l = Lower(v);
+    if (l == "pass") *out = BodyLimit::Pass;
+    else if (l == "log") *out = BodyLimit::Log;
+    else if (l == "block") *out = BodyLimit::Block;
+    else return false;
+    return true;
+}
+
+// The trimmed, non-empty items of a list.
+std::vector<std::string> SplitList(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    for (size_t b = 0; b <= s.size();) {
+        size_t e = std::min(s.find(sep, b), s.size());
+        std::string item = Trim(s.substr(b, e - b));
+        if (!item.empty()) out.push_back(item);
+        b = e + 1;
+    }
+    return out;
+}
+
+bool ParseCidr(const std::string& s, Cidr* out) {
+    size_t slash = s.find('/');
+    std::string ip = s.substr(0, slash);
+    bool v6 = ip.find(':') != std::string::npos;
+    if (ip.find('[') != std::string::npos || std::count(ip.begin(), ip.end(), ':') == 1) return false;  // no port here
+    if (!ParseIp(ip, out->addr)) return false;
+    unsigned max = v6 ? 128 : 32, bits = max;
+    if (slash != std::string::npos && !ParseUInt(s.substr(slash + 1), 0, max, &bits)) return false;
+    out->bits = v6 ? bits : bits + 96;
+    return true;
+}
+
+// "site=Default Web Site; path=/api; log_only=true": at least one of site and path, and one setting.
+bool ParseOverride(const std::string& s, Override* out) {
+    static const struct { const char* name; unsigned bit; } kChecks[] = {
+        {"charset", kCheckCharset}, {"multipart", kCheckMultipart}, {"encoding", kCheckEncoding},
+        {"body_type", kCheckBodyType}, {"structured", kCheckStructured}, {"form_copy", kCheckFormCopy},
+        {"header", kCheckHeader}};
+    Override o;
+    std::set<std::string> seen;
+    for (const std::string& item : SplitList(s, ';')) {
+        size_t eq = item.find('=');
+        if (eq == std::string::npos) return false;
+        std::string k = Lower(Trim(item.substr(0, eq))), v = Trim(item.substr(eq + 1));
+        if (!seen.insert(k).second) return false;  // "site=A; site=B" would silently cover only B
+        if (k == "site") {
+            if (v.empty()) return false;
+            o.site = GoLower(v);
+        } else if (k == "path") {
+            if (v.empty() || v[0] != '/') return false;
+            while (v.size() > 1 && v.back() == '/') v.pop_back();
+            o.path = GoLower(v);
+        } else if (k == "off") {
+            if (!ParseBool(v, &o.set.off)) return false;
+            o.has_off = true;
+        } else if (k == "log_only") {
+            if (!ParseBool(v, &o.set.log_only)) return false;
+            o.has_log_only = true;
+        } else if (k == "appsec_failure_action") {
+            if (!ParseFailureAction(v, &o.set.failure_blocks)) return false;
+            o.has_failure = true;
+        } else if (k == "max_body_bytes") {
+            if (!ParseUInt(v, 0, 16 * 1024 * 1024, &o.set.max_body_bytes)) return false;
+            o.has_max_body = true;
+        } else if (k == "body_limit_action") {
+            if (!ParseBodyLimit(v, &o.set.body_limit)) return false;
+            o.has_body_limit = true;
+        } else if (k == "allow") {
+            for (const std::string& name : SplitList(v, ',')) {
+                unsigned bit = 0;
+                for (const auto& c : kChecks)
+                    if (Lower(name) == c.name) bit = c.bit;
+                if (!bit) return false;
+                o.set.allow |= bit;
+            }
+            if (!o.set.allow) return false;
+        } else {
+            return false;
+        }
+    }
+    if ((o.site.empty() && o.path.empty()) ||
+        !(o.has_off || o.has_log_only || o.has_failure || o.has_max_body || o.has_body_limit || o.set.allow))
+        return false;
+    *out = o;
+    return true;
+}
+
 }  // namespace
 
 Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) {
@@ -141,9 +245,15 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
     std::istringstream in(text);
     std::string line;
     int n = 0;
-    auto err = [&](const std::string& m) { if (errors) errors->push_back("line " + std::to_string(n) + ": " + m); };
+    std::set<std::string> seen;
+    bool bad = false;
+    auto err = [&](const std::string& m) {
+        bad = true;
+        if (errors) errors->push_back("line " + std::to_string(n) + ": " + m);
+    };
     while (std::getline(in, line)) {
         ++n;
+        bad = false;
         line = Trim(line);
         if (line.empty() || line[0] == '#') continue;
         size_t colon = line.find(':');
@@ -194,19 +304,207 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
         } else if (key == "appsec_timeout_ms") {
             if (!ParseUInt(val, 10, 60000, &c.appsec_timeout_ms)) err("appsec_timeout_ms must be 10-60000");
         } else if (key == "appsec_failure_action") {
-            std::string l = Lower(val);
-            if (l == "passthrough") c.failure_blocks = false;
-            else if (l == "ban") c.failure_blocks = true;
-            else err("appsec_failure_action must be passthrough or ban");
+            if (!ParseFailureAction(val, &c.failure_blocks)) err("appsec_failure_action must be passthrough or ban");
         } else if (key == "log_only") {
             if (!ParseBool(val, &c.log_only)) err("log_only must be true or false");
         } else if (key == "max_body_bytes") {
             if (!ParseUInt(val, 0, 16 * 1024 * 1024, &c.max_body_bytes)) err("max_body_bytes must be 0-16777216");
+        } else if (key == "body_limit_action") {
+            if (!ParseBodyLimit(val, &c.body_limit)) err("body_limit_action must be pass, log or block");
+        } else if (key == "log_query") {
+            std::string l = Lower(val);
+            if (l == "full") c.log_query = LogQuery::Full;
+            else if (l == "names") c.log_query = LogQuery::Names;
+            else if (l == "none") c.log_query = LogQuery::None;
+            else err("log_query must be full, names or none");
+        } else if (key == "trusted_proxies") {
+            // All or nothing: with one entry dropped, that proxy's clients would share its address.
+            std::vector<Cidr> list;
+            bool ok = true;
+            for (const std::string& item : SplitList(val, ',')) {
+                Cidr r;
+                if (!ParseCidr(item, &r)) ok = false;
+                else list.push_back(r);
+            }
+            if (ok) c.trusted_proxies = list;
+            else err("trusted_proxies must be a comma-separated list of IP addresses or CIDR ranges");
+        } else if (key == "client_ip_header") {
+            if (IsToken(val)) c.client_ip_header = val;
+            else err("client_ip_header must be a header name");
+        } else if (key == "max_concurrent_bodies") {
+            if (!ParseUInt(val, 1, 1000, &c.max_concurrent_bodies)) err("max_concurrent_bodies must be 1-1000");
+        } else if (key == "max_concurrent_bodies_per_client") {
+            if (!ParseUInt(val, 1, 1000, &c.max_concurrent_bodies_per_client))
+                err("max_concurrent_bodies_per_client must be 1-1000");
+        } else if (key == "override") {
+            Override o;
+            if (ParseOverride(val, &o)) c.overrides.push_back(o);
+            else err("override must be 'site=...; path=/...; setting=value' with at least a site or path and one setting");
         } else {
             err("unknown key '" + key + "'");
         }
+        if (!bad && key != "override" && !seen.insert(key).second) err("'" + key + "' is set twice; the last valid line counts");
     }
     return c;
+}
+
+// The path without empty segments and cookieless ones ("/(S(x))/a"): System.Web serves "//admin/x" and
+// "/(S(x))/admin/x" as "/admin/x".
+static std::string PlainPath(const std::string& path) {
+    std::string out;
+    for (size_t b = 0; b < path.size();) {
+        size_t e = std::min(path.find('/', b), path.size());
+        std::string seg = path.substr(b, e - b);
+        if (!seg.empty() && !(seg.front() == '(' && seg.back() == ')')) out += "/" + seg;
+        b = e + 1;
+    }
+    return out.empty() ? "/" : out;
+}
+
+Policy PolicyFor(const Config& c, const std::string& site, const std::string& cookedPath, bool pathAmbiguous) {
+    const std::string s = GoLower(site), cooked = GoLower(cookedPath), plain = PlainPath(cooked);
+    auto resolve = [&](auto pathMatches) {
+        Policy p = c;
+        for (const Override& o : c.overrides) {
+            if (!o.site.empty() && o.site != s) continue;
+            if (!o.path.empty() && !pathMatches(o)) continue;
+            if (o.has_off) p.off = o.set.off;
+            if (o.has_failure) p.failure_blocks = o.set.failure_blocks;
+            if (o.has_log_only) p.log_only = o.set.log_only;
+            if (o.has_max_body) p.max_body_bytes = o.set.max_body_bytes;
+            if (o.has_body_limit) p.body_limit = o.set.body_limit;
+            p.allow |= o.set.allow;
+        }
+        return p;
+    };
+    auto under = [](const std::string& path) {
+        return [&path](const Override& o) {
+            return path.compare(0, o.path.size(), o.path) == 0 &&
+                   (o.path == "/" || path.size() == o.path.size() || path[o.path.size()] == '/');
+        };
+    };
+    Policy p = resolve(under(cooked));
+    auto stricter = [&p](const Policy& q) {
+        p.off = p.off && q.off;
+        p.failure_blocks = p.failure_blocks || q.failure_blocks;
+        p.log_only = p.log_only && q.log_only;
+        p.max_body_bytes = std::max(p.max_body_bytes, q.max_body_bytes);
+        p.body_limit = std::max(p.body_limit, q.body_limit);
+        p.allow &= q.allow;
+    };
+    if (plain != cooked) stricter(resolve(under(plain)));
+    if (pathAmbiguous) {
+        // ASP.NET Core routes "/admin/x\..\..\public" (cooked: /public) under /admin: any path override may be meant.
+        stricter(resolve([](const Override&) { return false; }));
+        for (const Override& o : c.overrides) {  // one pass: a client can send such paths at will
+            if (o.path.empty() || (!o.site.empty() && o.site != s)) continue;
+            if (o.has_off) p.off = p.off && o.set.off;
+            if (o.has_failure) p.failure_blocks = p.failure_blocks || o.set.failure_blocks;
+            if (o.has_log_only) p.log_only = p.log_only && o.set.log_only;
+            if (o.has_max_body) p.max_body_bytes = std::max(p.max_body_bytes, o.set.max_body_bytes);
+            if (o.has_body_limit) p.body_limit = std::max(p.body_limit, o.set.body_limit);
+        }
+    }
+    return p;
+}
+
+bool ParseIp(std::string_view t, unsigned char addr[16]) {
+    if (!t.empty() && t[0] == '[') {  // [v6] or [v6]:port
+        size_t close = t.find(']');
+        if (close == std::string_view::npos) return false;
+        std::string_view rest = t.substr(close + 1);
+        if (!rest.empty() && (rest.size() < 2 || rest[0] != ':' || rest.find_first_not_of("0123456789", 1) != std::string_view::npos))
+            return false;
+        t = t.substr(1, close - 1);
+        if (t.find(':') == std::string_view::npos) return false;
+    } else if (std::count(t.begin(), t.end(), ':') == 1) {  // v4:port
+        size_t colon = t.find(':');
+        if (colon + 1 == t.size() || t.find_first_not_of("0123456789", colon + 1) != std::string_view::npos) return false;
+        t = t.substr(0, colon);
+    }
+    if (t.empty() || t.size() > 45 || t.find('\0') != std::string_view::npos) return false;
+    const std::string s(t);
+    if (s.find(':') != std::string::npos) return inet_pton(AF_INET6, s.c_str(), addr) == 1;
+    memset(addr, 0, 10);
+    addr[10] = addr[11] = 0xFF;
+    return inet_pton(AF_INET, s.c_str(), addr + 12) == 1;
+}
+
+bool IsLoopbackHost(const std::string& host) {
+    static const unsigned char v6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const unsigned char v4[13] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127};
+    unsigned char a[16];
+    return Lower(host) == "localhost" || (ParseIp(host, a) && (memcmp(a, v6, 16) == 0 || memcmp(a, v4, 13) == 0));
+}
+
+std::string ClientIp(const std::string& peer, const Config& c, const Headers& headers) {
+    unsigned char a[16];
+    auto trusted = [&c](const unsigned char* ip) {
+        for (const Cidr& r : c.trusted_proxies) {
+            unsigned full = r.bits / 8, rest = r.bits % 8;
+            if (memcmp(ip, r.addr, full) == 0 &&
+                (rest == 0 || ((ip[full] ^ r.addr[full]) & (0xFF00 >> rest) & 0xFF) == 0))
+                return true;
+        }
+        return false;
+    };
+    if (c.trusted_proxies.empty() || !ParseIp(peer, a) || !trusted(a)) return peer;
+    std::string list;  // several header lines are one list, in order (RFC 9110 5.3)
+    const std::string name = Lower(c.client_ip_header);
+    for (const auto& h : headers)
+        if (Lower(h.first) == name) list += (list.empty() ? "" : ",") + h.second;
+    std::string ip = peer;
+    for (size_t end = list.size(); !list.empty();) {
+        size_t comma = end ? list.rfind(',', end - 1) : std::string::npos;
+        size_t b = comma == std::string::npos ? 0 : comma + 1;
+        if (!ParseIp(Trim(list.substr(b, end - b)), a)) break;
+        char buf[INET6_ADDRSTRLEN] = {};
+        static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (memcmp(a, mapped, 12) == 0) inet_ntop(AF_INET, a + 12, buf, sizeof(buf));
+        else inet_ntop(AF_INET6, a, buf, sizeof(buf));
+        ip = buf;
+        if (b == 0 || !trusted(a)) break;
+        end = comma;
+    }
+    return ip;
+}
+
+std::string LogValue(const std::string& s) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out = "\"";
+    size_t i = 0;
+    for (; i < s.size() && out.size() <= 512; ++i) {  // the escaped length: an event holds about 4000 characters
+        unsigned char u = static_cast<unsigned char>(s[i]);
+        if (u == '"' || u == '\\') {
+            out += '\\';
+            out += s[i];
+        } else if (u < 0x20 || u >= 0x7F) {  // 0x80-0x9F too: U+0085 is a line break to some log tools
+            out += "\\x";
+            out += hex[u >> 4];
+            out += hex[u & 0x0F];
+        } else {
+            out += s[i];
+        }
+    }
+    return out + (i < s.size() ? "...\"" : "\"");
+}
+
+std::string LogUri(const std::string& uri, LogQuery mode) {
+    size_t q = uri.find('?');
+    if (mode == LogQuery::Full || q == std::string::npos) return uri;
+    std::string out = uri.substr(0, q + 1);
+    if (mode == LogQuery::None) return out + "...";
+    for (size_t b = q + 1; b <= uri.size();) {
+        size_t e = std::min(uri.find('&', b), uri.size());
+        std::string_view pair = std::string_view(uri).substr(b, e - b);
+        size_t eq = pair.find('=');
+        if (b > q + 1) out += '&';
+        // Nothing but '=' after the first '=' is base64 padding: the "name" is a bare token.
+        if (eq != std::string_view::npos && pair.find_first_not_of('=', eq) != std::string_view::npos) out += pair.substr(0, eq + 1);
+        if (e > b) out += "...";
+        b = e + 1;
+    }
+    return out;
 }
 
 std::string ToOriginForm(const std::string& raw) {
@@ -698,8 +996,8 @@ size_t FormCopyLimit(unsigned maxBodyBytes) {
     return (std::max)(m, (std::min)(2 * m, appsecLimit));
 }
 
-bool FailureBlocks(const Config& c, size_t appsecBytes, bool timedOut) {
-    return !c.log_only && (c.failure_blocks || timedOut || appsecBytes > kFailClosedBytes);
+bool FailureBlocks(const Policy& p, size_t appsecBytes, bool timedOut) {
+    return !p.log_only && (p.failure_blocks || timedOut || appsecBytes > kFailClosedBytes);
 }
 
 namespace {
@@ -958,7 +1256,7 @@ bool DecodeUtf8BWord(std::string_view w, std::string* out) {
 // filename*, System.Web the literal word; all see a non-empty file name). N and F are quoted or
 // tokens. The "; " separators are required: System.Web finds " name=" and " filename=" by text search, so
 // the real parameter must be its first match (no '=' in N keeps a fake " filename=" out of the name value).
-bool CanonicalDisposition(std::string_view v, bool* isFile) {
+bool CanonicalDisposition(std::string_view v, bool* isFile, bool* emptyFile, std::string* field) {
     const size_t npos = std::string_view::npos;
     // Lowercase only: ASP.NET Core compares the type ordinally and drops a "Form-Data" part, Go keeps it.
     if (v.substr(0, 9) != "form-data") return false;
@@ -973,13 +1271,15 @@ bool CanonicalDisposition(std::string_view v, bool* isFile) {
         return false;
     for (char c : n)
         if (static_cast<unsigned char>(c) >= 0x80) return false;
-    *isFile = false;
+    *field = std::string(n);
+    *isFile = *emptyFile = false;
     if (i == v.size()) return true;
     i = ReadParam(v, i, false, &name, &f, &q);
     // ASP.NET Core decodes an RFC 2047 "=?cs?B?...?=" filename (Go does not): "" there makes it a form field.
     if (i == npos || name != "filename" || !CleanValue(f, q)) return false;
     bool word = f.find("=?") != npos;
-    *isFile = !f.empty();  // filename="" is a form field to ASP.NET Core
+    *isFile = !f.empty();  // filename="" is a form field to ASP.NET Core, a file to System.Web
+    *emptyFile = f.empty();
     if (i == v.size()) return !word;
     i = ReadParam(v, i, false, &name, &fs, &q);
     if (i != v.size() || name != "filename*" || q || f.empty()) return false;
@@ -1008,7 +1308,7 @@ bool CanonicalPartType(std::string_view v, bool* asciiOnly) {
 }
 }  // namespace
 
-bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated) {
+bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool truncated, Fields* fields) {
     const size_t npos = std::string_view::npos;
     const size_t kMaxHeaderBlock = 8192;
     std::string ct = Trim(contentType);
@@ -1037,7 +1337,8 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
         // Content-Transfer-Encoding 8bit or binary (Apache HttpClient; Go decodes quoted-printable).
         size_t ls = pos + open.size(), h = ls;
         int dispositions = 0, types = 0, lengths = 0, encodings = 0;
-        bool file = false, asciiOnly = false;
+        bool file = false, emptyFile = false, asciiOnly = false;
+        std::string name;
         for (;;) {
             size_t le = body.find("\r\n", ls);
             if (le == npos) return !(truncated && body.size() - h <= kMaxHeaderBlock);
@@ -1055,7 +1356,7 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
             std::string_view v = line.substr(colon + 1);
             if (!v.empty() && v[0] == ' ') v.remove_prefix(1);
             if (hname == "content-disposition") {
-                if (++dispositions > 1 || !CanonicalDisposition(v, &file)) return true;
+                if (++dispositions > 1 || !CanonicalDisposition(v, &file, &emptyFile, &name)) return true;
             } else if (hname == "content-type") {
                 if (++types > 1 || !CanonicalPartType(v, &asciiOnly)) return true;
             } else if (hname == "content-length") {
@@ -1077,10 +1378,76 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
             for (char c : body.substr(ls, next == npos ? npos : next - ls))
                 if (static_cast<unsigned char>(c) >= 0x80) return true;
         }
+        if (next != npos && (next < ls + 2 || body.substr(next - 2, 2) != "\r\n")) return true;
+        if (fields && !file) fields->push_back({name, body.substr(ls, next == npos ? npos : next - 2 - ls), emptyFile});
         if (next == npos) return !truncated;  // no close delimiter
-        if (next < ls + 2 || body.substr(next - 2, 2) != "\r\n") return true;
         pos = next;
     }
+}
+
+bool MultipartCopy(const std::string& contentType, std::string_view body, bool truncated, std::string_view query,
+                   const Headers& headers, size_t limit, std::string* out) {
+    Fields fields;
+    if (UnsafeMultipart(contentType, body, truncated, &fields) || fields.empty()) return true;
+    std::string boundary;
+    CanonicalContentType(Trim(contentType), &boundary);
+    const std::string delim = "--" + boundary;
+    // As a form body, so the same joins apply; then each joined pair back into a part.
+    // Joined with the empty_file parts (ASP.NET Core) and without them (System.Web): a value put in one must not
+    // split the join the other framework reads.
+    std::string form, classic;
+    bool emptyFiles = false;
+    auto add = [](std::string* to, const Field& f) {
+        if (!to->empty()) *to += '&';
+        PctEncode(to, f.name);
+        *to += '=';
+        PctEncode(to, f.value);
+    };
+    for (const Field& f : fields) {
+        add(&form, f);
+        emptyFiles |= f.empty_file;
+    }
+    if (emptyFiles)
+        for (const Field& f : fields)
+            if (!f.empty_file) add(&classic, f);
+    const std::string queryArgs = EscapeStrayPercent(query);
+    std::string parts;
+    auto append = [&](std::string_view extra, const std::set<std::string_view>& sent) {
+        for (size_t b = 1; b < extra.size();) {  // extra is empty or starts with '&'
+            size_t e = std::min(extra.find('&', b), extra.size());
+            std::string_view pair = extra.substr(b, e - b);
+            b = e + 1;
+            if (sent.count(pair)) continue;
+            size_t eq = pair.find('=');
+            std::string name = DecodeName(pair.substr(0, eq)), value = DecodeName(pair.substr(eq + 1));
+            // Only a name from the query and a cookie (never a field's) can hold these: that join is in the URI.
+            if (name.find_first_of("\"\\") != std::string::npos || HasCtl(name) || name.find('\t') != std::string::npos) continue;
+            if (value.find(delim) != std::string::npos || name.find(delim) != std::string::npos) return false;
+            parts += delim + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
+            if (body.size() > limit || parts.size() > limit - body.size()) return false;
+        }
+        return true;
+    };
+    // One join at a time, each checked against the limit: all three at once cost 15x the body.
+    for (int step = 0; step < 3; ++step) {
+        auto join = [&](const std::string& f) {
+            return step == 0 ? RepeatedArgs(f) : step == 1 ? JQueryArgs(f) : ParamsArgs(queryArgs, f, headers);
+        };
+        const std::string all = join(form);
+        if (!append(all, {})) return false;
+        if (!emptyFiles) continue;
+        const std::string some = join(classic);
+        if (some == all) continue;
+        std::set<std::string_view> sent;  // browsers send filename="" for every empty file input: no pair twice
+        for (size_t b = 1; b < all.size();) {
+            size_t e = std::min(all.find('&', b), all.size());
+            sent.insert(std::string_view(all).substr(b, e - b));
+            b = e + 1;
+        }
+        if (!append(some, sent)) return false;
+    }
+    if (!parts.empty()) out->assign(parts).append(body);
+    return true;
 }
 
 namespace {

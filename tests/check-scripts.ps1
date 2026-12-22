@@ -20,6 +20,8 @@
 #     after creating it, and both scripts take ProgramData from HKLM ProfileList (as the module) and Windows from
 #     the system folder, not from the environment; Get-ConfigValue folds ASCII case only.
 #  8. both scripts refuse IIS Shared Configuration before any appcmd call; install.ps1 keeps a larger Event Log MaxSize on a re-run.
+#  9. install.ps1's config checks (-ValidateConfig and a kept config), its config template, the plain-http refusal, exit codes,
+#     -NoHubTask, the kept previous DLLs, the other-bouncers warning; the hub script, run against stand-ins.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -74,7 +76,8 @@ else {
 
 # 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
 $fns = @{}
-foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig') {
+foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
+    'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -280,9 +283,10 @@ else { $fail++; 'FAIL install.ps1 hub task needs one trigger with -RandomDelay a
 $hubAt = $iText.IndexOf('$hubTouched = $true')
 if ($iText.IndexOf('Set-LockedAcl $InstallDir -Directory') -in 0..$hubAt -and $iText.IndexOf('Set-LockedAcl $hubScript') -gt $hubAt -and
     $iText.IndexOf('Set-LockedAcl $hubScript') -lt $iText.LastIndexOf('Register-ScheduledTask -TaskName') -and
-    $iText.IndexOf('& ''$Crowdsec'' -c ''$CrowdsecConfig'' -t *> `$null') -in ($hubAt + 1)..$iText.IndexOf('Restart-Service crowdsec') -and
-    $iText.IndexOf('if (`$LASTEXITCODE -ne 0) { Stop-WithEvent ''crowdsec -t rejects') -in ($hubAt + 1)..$iText.IndexOf('Restart-Service crowdsec')) { 'ok   install.ps1 locks the hub script''s ACL and the script tests the config before restarting CrowdSec' }
-else { $fail++; 'FAIL install.ps1 must lock the hub folder and script ACL before registering the task, and test the config (crowdsec -t) before Restart-Service' }
+    $iText.IndexOf('& ''$Crowdsec'' -c ''$CrowdsecConfig'' -t *> `$null') -in ($hubAt + 1)..$iText.IndexOf('`$svc.Stop()') -and
+    $iText.IndexOf('if (`$LASTEXITCODE -ne 0) { Stop-WithEvent ''crowdsec -t rejects') -in ($hubAt + 1)..$iText.IndexOf('`$svc.Stop()') -and
+    -not @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match '(?m)^\s*(Restart|Stop)-Service' }, $true))) { 'ok   install.ps1 locks the hub script''s ACL and the script tests the config before restarting CrowdSec' }
+else { $fail++; 'FAIL install.ps1 must lock the hub folder and script ACL before registering the task, and test the config (crowdsec -t) before stopping CrowdSec (not with Restart-Service, which can hang)' }
 # The checked source DLL bytes are installed, never a second read of the source.
 if ($iText -notmatch 'Copy-Item[^\r\n]*\$t\.src' -and $iText -match '\$t\.bytes = Assert-PeDll \$t\.src' -and $iText -match '\[IO\.File\]::WriteAllBytes\(\$t\.dst, \$t\.bytes\)') { 'ok   install.ps1 installs the DLL bytes it checked' }
 else { $fail++; 'FAIL install.ps1 must install the DLL bytes Assert-PeDll checked, not copy the source again' }
@@ -482,7 +486,8 @@ Remove-Variable ProgramData, ProgramFiles -ErrorAction SilentlyContinue
 $wfn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-WeakAce' }, $true)
 $trAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
 $weakAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$weak' }, $true)
-if ($wfn -and $trAst -and $weakAst -and $weakAst.Right.Extent.Text -match '^@\(foreach \(\$d in \$ConfigDir, \(Split-Path \$ConfigDir\)\)' -and $weakAst.Right.Extent.Text -match 'Where-Object \{ Test-WeakAce \$_ \}') {
+# At top level: it must also run when the installer has just created the folder.
+if ($wfn -and $trAst -and $weakAst -and $weakAst -in $ast.EndBlock.Statements -and $weakAst.Right.Extent.Text -match '^@\(foreach \(\$d in \$ConfigDir, \(Split-Path \$ConfigDir\)\)' -and $weakAst.Right.Extent.Text -match 'Where-Object \{ Test-WeakAce \$_ \}') {
     . ([scriptblock]::Create($trAst.Extent.Text + "`n" + $wfn.Extent.Text))
     $ace = { param($sid, $rights, $inh = 'None', $type = 'Allow') # Generic bits (as an inherit-only ACE can hold them) cannot go through FileSystemAccessRule's constructor: a stand-in rule.
         [pscustomobject]@{ IdentityReference = [Security.Principal.SecurityIdentifier]$sid; AccessControlType = [Security.AccessControl.AccessControlType]$type
@@ -599,6 +604,163 @@ if ($dllIf -and $evKeepIf -and $evKeepIf.Extent.StartOffset -gt $dllIf.Extent.St
     ($undo -join ';') -eq '$evTouched -and $configRestored;$configTouched -and $configRestored;$bouncerAdded -and $configRestored') {
     'ok   install.ps1 rollback keeps Event Log keys, config and bouncer when the IIS config restore failed'
 } else { $fail++; "FAIL install.ps1: undo Event Log keys, config and bouncer only when `$configRestored (got: $($undo -join ';'))" }
+
+# 9. The config check: each line ParseConfig (logic.cpp) would skip is named by number, and no text of it that may be a key.
+$rulesAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$ConfigRules' }, $true)
+if (-not $rulesAst) { $fail++; 'FAIL install.ps1: $ConfigRules not found' }
+else {
+    . ([scriptblock]::Create($rulesAst.Extent.Text))
+    $good = 'appsec_url: HTTPS://h/', 'APPSEC_TIMEOUT_MS: 60000', 'appsec_failure_action: Ban', "log_only: 'yes'  # c", 'max_body_bytes: 0', 'body_limit_action: block',
+        'log_query: none', 'trusted_proxies: 10.0.0.0/8, 192.0.2.10,, 2001:db8::/32, ::1', 'trusted_proxies:', 'client_ip_header: X-Forwarded-For', 'max_concurrent_bodies: 1000',
+        'max_concurrent_bodies_per_client: 1', 'override: site=Default Web Site; path=/api/upload; log_only=true', 'override: path=/a; off=1;', 'override: "SITE=a#b; allow=charset, form_copy"',
+        'override: site=x; max_body_bytes=0; body_limit_action=pass; appsec_failure_action=passthrough', '  # comment', ''
+    $badLines = 'appsec_url: ftp://h/', 'appsec_url: http://h:99999/', 'appsec_url: http://[/', 'appsec_url: http:///', 'override: site=a; allow=; log_only=true', 'override: path=/a; log_only=true; allow=,', 'appsec_timeout_ms: 9', 'appsec_timeout_ms: 1e3', 'appsec_failure_action: block', 'log_only: on', 'log_only: "true', 'max_body_bytes: 16777217',
+        'max_body_bytes: 0000000001', 'body_limit_action: ban', 'log_query: all', 'trusted_proxies: 10.1/16', 'trusted_proxies: 10.0.0.0/33', 'trusted_proxies: 010.0.0.1', 'trusted_proxies: 1.2.3.4.',
+        'trusted_proxies: 10.0.0.1 10.0.0.2', 'trusted_proxies: ::1/129', 'trusted_proxies: [::1]', 'client_ip_header: X Real', 'client_ip_header:', 'max_concurrent_bodies: 0',
+        'max_concurrent_bodies_per_client: 1001', 'override: log_only=true', 'override: site=a', 'override: site=a; off', 'override: site=; off=true', 'override: path=api; off=true',
+        'override: site=a; allow=', 'override: site=a; allow=all', 'override: site=a; api_key=x', 'override: site=a; max_body_bytes=x', 'override: site=a; site=b; off=true', 'api_key: k2', 'log_onyl: true', 'no colon', "log_$([char]0x17F)nly: true"
+    $wrong = @(foreach ($l in $good) { $p = @(Get-ConfigProblem "api_key: k1`r`n$l"); if ($p) { "$l -> $p" } }) +
+        @(foreach ($l in $badLines) { $p = @(Get-ConfigProblem "api_key: k1`r`n$l"); if ($p.Count -ne 1 -or $p[0] -notmatch '^line 2: ') { "$l -> '$p'" } })
+    if (-not $wrong) { "ok   Get-ConfigProblem: $($good.Count) valid and $($badLines.Count) bad lines" } else { $fail++; "FAIL Get-ConfigProblem: $($wrong -join ' ;; ')" }
+    $p = @(Get-ConfigProblem "api_key: s3cr3t key`napi_key = s3cr3t`napi_key=s3cr3t:x`napi_key: 's3cr3t")
+    if ($p.Count -eq 4 -and "$p" -notmatch 's3cr3t' -and @(Get-ConfigProblem 'log_only: true').Count -eq 1) { 'ok   Get-ConfigProblem reports a bad or missing api_key without its text' } else { $fail++; "FAIL Get-ConfigProblem on api_key lines: $($p -join ' ;; ')" }
+    # No cmdlet at all in the functions that read config text: Module Logging records what a cmdlet is given.
+    $cmdlets = @(foreach ($f in 'Get-ConfigValue', 'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText') {
+        $fns[$f].FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object { -not $fns[$_.GetCommandName()] } | ForEach-Object { "$f $($_.Extent.Text)" } })
+    if (-not $cmdlets) { 'ok   install.ps1 config checks run no cmdlet on config text' } else { $fail++; "FAIL install.ps1 config checks run cmdlets: $($cmdlets -join ' ;; ')" }
+    # The template for a new config: valid, its commented examples too, and fail closed.
+    $tpl = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match '(?m)^api_key: \$key' }, $true))
+    $AppsecUrl = 'http://127.0.0.1:7422/'; $key = 'k1'; $logOnly = 'true'
+    $text = if ($tpl.Count -eq 1) { & ([scriptblock]::Create($tpl[0].Extent.Text)) }
+    $examples = $text -replace '(?m)^# (trusted_proxies|client_ip_header|override):', '$1:'
+    $got = @(foreach ($k in 'appsec_url', 'api_key', 'appsec_timeout_ms', 'appsec_failure_action', 'log_only', 'max_body_bytes', 'body_limit_action', 'log_query', 'override') { @(Get-ConfigValue $text $k) -join ',' }) -join '|'
+    $p = @(Get-ConfigProblem $text) + @(Get-ConfigProblem $examples)
+    if ($got -ceq 'http://127.0.0.1:7422/|k1|200|ban|true|65536|log|names|' -and -not $p -and @(Get-ConfigValue $examples 'override').Count -eq 1 -and @(Get-ConfigValue $examples 'trusted_proxies').Count -eq 1) { 'ok   install.ps1 config template and its commented examples are valid' }
+    else { $fail++; "FAIL install.ps1 config template: $got; $($p -join ' ;; ')" }
+}
+# -ValidateConfig: ends before anything is changed (or IIS and CrowdSec are looked for), 0 or 1. A kept config gets the same check.
+$valIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$ValidateConfig' }
+$firstChange = @($cmds | Where-Object { $_.GetCommandName() -in 'New-Item', 'Set-LockedAcl', 'Remove-Item', 'Set-Acl' -and -not ($_.Extent.StartOffset -gt $lockFn.Extent.StartOffset -and $_.Extent.EndOffset -lt $lockFn.Extent.EndOffset) } | ForEach-Object { $_.Extent.StartOffset } | Sort-Object)[0]
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "vc-$([guid]::NewGuid())"
+New-Item -ItemType Directory $tmp | Out-Null
+$got = if ($valIf) {
+    $defs = ($fns.Values | ForEach-Object { $_.Extent.Text }) + $rulesAst.Extent.Text
+    foreach ($c in "api_key: k1`r`nlog_only: true`r`n", "api_key: k1`r`nlog_onyl: true`r`n", $null) {
+        if ($null -eq $c) { Remove-Item "$tmp\c.yaml" } else { [IO.File]::WriteAllText("$tmp\c.yaml", $c) }
+        Set-Content "$tmp\v.ps1" (@("`$ErrorActionPreference = 'Stop'; `$ValidateConfig = `$true; `$ConfigPath = '$tmp\c.yaml'") + $defs + $valIf.Extent.Text + 'exit 9')
+        $out = & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File "$tmp\v.ps1" *>&1 | Out-String
+        "$LASTEXITCODE$(if ($out -match 'line 2: unknown key .log_onyl') { 'n' })"
+    }
+}
+Remove-Item -LiteralPath $tmp -Recurse
+if (($got -join ',') -eq '0,1n,1' -and $valIf.Extent.EndOffset -lt $firstChange -and $valIf.Extent.EndOffset -lt $iText.IndexOf('IIS is not installed')) { 'ok   install.ps1 -ValidateConfig exits 0 or 1 before anything changes' }
+else { $fail++; "FAIL install.ps1 -ValidateConfig (valid, bad line, no file): $($got -join ',')" }
+$keptAt = $iText.IndexOf('$bad = @(Get-ConfigProblem $prevText)')
+if ($keptAt -gt 0 -and $keptAt -lt $txStart -and $iText.Substring($keptAt, 120) -match 'if \(\$bad\) \{ throw ') { 'ok   install.ps1 refuses a kept config with bad lines before the transaction' }
+else { $fail++; 'FAIL install.ps1 must throw on Get-ConfigProblem of a kept config before the transaction' }
+# A new config may not send the key in clear text to another host unless asked to.
+$urls = 'http://127.0.0.1:7422/', 'http://127.9.9.9/', 'http://[::1]:7422/', 'http://LocalHost:7422/', 'http://10.0.0.5:7422/', 'http://127.0.0.1@evil.example/', 'http://127.0.0.1.evil.example/',
+    'http://localhost.evil.example/', "http://$env:COMPUTERNAME/", 'http://[2001:db8::1]/', 'http://[/'
+$got = @($urls | ForEach-Object { [int](Test-LoopbackUrl $_) }) -join ''
+$httpIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -match 'AllowInsecureAppsecUrl' -and $_.Clauses[0].Item2.Extent.Text -match '^\{\s*throw ' }
+$ref = if ($httpIf) { foreach ($c in @('http://10.0.0.5/', $false, 'none'), @('http://10.0.0.5/', $true, 'none'), @('http://10.0.0.5/', $false, $PSCommandPath), @('https://10.0.0.5/', $false, 'none'), @('http://127.0.0.1/', $false, 'none')) {
+    $AppsecUrl = $c[0]; $AllowInsecureAppsecUrl = $c[1]; $ConfigPath = Join-Path $PSScriptRoot $c[2]; if ($c[2] -ne 'none') { $ConfigPath = $c[2] }
+    [int][bool](& ([scriptblock]::Create($httpIf.Clauses[0].Item1.Extent.Text))) } }
+if ($got -eq '11110000000' -and ($ref -join '') -eq '10000' -and $httpIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses plain http to another host for a new config' }
+else { $fail++; "FAIL install.ps1 plain-http check: loopback $got, refused $($ref -join '')" }
+# No local CrowdSec needed only for a remote AppSec with a key (given, or in a kept config) and without the hub task.
+$need = $top | Where-Object { $_.Extent.Text -match '^\$needCrowdsec = ' }
+$got = if ($need) { foreach ($c in @('k', $true, 'https://waf/', $false), @('', $true, 'https://waf/', $false), @('k', $false, 'https://waf/', $false), @('k', $true, 'http://127.0.0.1:7422/', $false), @('', $true, 'https://waf/', $true)) {
+    $ApiKeyFile = $c[0]; $NoHubTask = $c[1]; $url = $c[2]; $haveConfig = $c[3]; . ([scriptblock]::Create($need.Extent.Text)); [int]$needCrowdsec } }
+if (($got -join '') -eq '01110') { 'ok   install.ps1 needs no local CrowdSec for a remote AppSec with a key and -NoHubTask' } else { $fail++; "FAIL install.ps1 `$needCrowdsec: $($got -join '')" }
+# Exit codes, from the last statements: 0 only for AppSec's 200, 1 for a rejected key, 3 for anything else.
+$tail = @($top | Where-Object { $_.Extent.StartOffset -gt $iText.IndexOf('$code = Get-AppsecStatus $AppsecUrl $key') } | ForEach-Object { $_.Extent.Text }) -join "`n"
+$tmp = [IO.Path]::GetTempFileName() + '.ps1'
+$got = foreach ($c in 200, 401, 0, 403, 500) {
+    Set-Content $tmp "`$code = $c; `$AppsecUrl = 'u'; `$ConfigPath = 'c'`n$tail`nexit 9"
+    & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy Bypass -File $tmp *>&1 | Out-Null
+    $LASTEXITCODE
+}
+Remove-Item $tmp, ($tmp -replace '\.ps1$', '')
+if (($got -join ',') -eq '0,1,3,3,3') { 'ok   install.ps1 exits 0 only when AppSec answers 200' } else { $fail++; "FAIL install.ps1 exit codes for 200, 401, none, 403, 500: $($got -join ',')" }
+# -NoHubTask: nothing registered, and our old task removed as the transaction's last step, so an earlier failure keeps it.
+$nh = $tx.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$NoHubTask' }
+$last2 = @($tx.Body.Statements)[-2..-1]
+$got = if ($nh) { foreach ($c in @($true, $true), @($true, $false), @($false, $true)) {
+    & { $NoHubTask = $true; $oldTask = $c[0]; $TaskName = 't'; $script:un = 0
+        function Unregister-ScheduledTask { $script:un++; if (-not $c[1]) { throw 'x' } }
+        try { . ([scriptblock]::Create($nh.Extent.Text)) 6>$null; "$script:un ok" } catch { "$script:un threw" } } } }
+if (($got -join ',') -eq '1 ok,1 threw,0 ok' -and $last2[0] -eq $nh -and $last2[1].Extent.Text -eq '$installed = $true' -and
+    $reg.Extent.StartOffset -gt $nh.ElseClause.Extent.StartOffset -and $reg.Extent.EndOffset -lt $nh.ElseClause.Extent.EndOffset) { 'ok   install.ps1 -NoHubTask registers no task and removes ours last' }
+else { $fail++; "FAIL install.ps1 -NoHubTask (task there, removal fails, no task): $($got -join ',')" }
+# The way back: replaced DLLs are kept as a -SourceDir, both or none, and not replaced by a rerun with the same DLLs.
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "pv-$([guid]::NewGuid())"
+New-Item -ItemType Directory $tmp | Out-Null
+$tg = @(foreach ($a in 'x64', 'x86') { @{ arch = $a; dst = "$tmp\$a.dll"; bak = "$tmp\$a.dll.bak" } })
+$got = foreach ($c in @('v1', 'v2', 2), @('v2', 'v2', 2), @('v2', 'v3', 1), @('v2', 'v1', 2)) {
+    Remove-Item "$tmp\*.bak"
+    foreach ($t in $tg) { [IO.File]::WriteAllText($t.dst, "$($c[1])$($t.arch)") }
+    foreach ($t in @($tg[0..($c[2] - 1)])) { [IO.File]::WriteAllText($t.bak, "$($c[0])$($t.arch)") }
+    Save-PreviousDll $tg "$tmp\previous" 6>$null
+    "$(foreach ($t in $tg) { [IO.File]::ReadAllText("$tmp\previous\$($t.arch)\crowdsec-iis-bouncer.dll") })"
+}
+Remove-Item -LiteralPath $tmp -Recurse
+$sv = $iText.IndexOf('-ine $previous) { Save-PreviousDll $Targets $previous }')
+if (($got -join ',') -eq 'v1x64 v1x86,v1x64 v1x86,v1x64 v1x86,v2x64 v2x86' -and $sv -gt $tx.Extent.EndOffset -and $sv -lt $iText.IndexOf('Remove-Item -LiteralPath $f -Force', $sv)) { 'ok   install.ps1 keeps the replaced DLLs in the install folder (which uninstall.ps1 removes)' }
+else { $fail++; "FAIL install.ps1 Save-PreviousDll: $($got -join ',')" }
+$got = Get-OtherBouncer "name,ip,revoked,last_pull,type,version,auth_type`ncrowdsec-iis-bouncer,,validated,,,,api-key`ncrowdsec-iis-bouncer@10.0.0.1,10.0.0.1,validated,,,,api-key`nfw,127.0.0.1,validated,,,,api-key`n"
+if (($got -join ',') -eq 'fw' -and -not (Get-OtherBouncer '')) { 'ok   install.ps1 finds other bouncers in cscli''s list' } else { $fail++; "FAIL Get-OtherBouncer: $($got -join ',')" }
+# IIS stops for the whole server: said before it happens.
+if ($iText -match "Write-Warning 'Stopping IIS on the whole server[^\r\n]*\r?\n[^\r\n]*\r?\n\s*& \`$IisReset /stop") { 'ok   install.ps1 warns before it stops IIS' } else { $fail++; 'FAIL install.ps1 must warn right before iisreset /stop' }
+# The hub script itself, against stand-ins for cscli, crowdsec, the service and the event log. cscli writes to stderr, as the real one.
+$hubStr = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match 'function Stop-WithEvent' }, $true))
+if ($hubStr.Count -ne 1) { $fail++; 'FAIL install.ps1: hub script text not found' }
+else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "hub $([guid]::NewGuid())"
+    New-Item -ItemType Directory $tmp | Out-Null
+    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@exit /b 0'
+    Set-Content "$tmp\crowdsec.cmd" -Encoding Ascii '@echo level=fatal 1>&2', '@exit /b %BADCFG%'
+    $Cscli = "$tmp\cscli.cmd"; $Crowdsec = "$tmp\crowdsec.cmd"; $CrowdsecConfig = 'c.yaml'
+    Set-Content "$tmp\hub.ps1" -Encoding UTF8 (& ([scriptblock]::Create($hubStr[0].Extent.Text)))
+    Set-Content "$tmp\run.ps1" -Encoding Ascii @'
+param($HubFail, $HubNew, $BadCfg, $Svc)
+$env:HUBFAIL = $HubFail; $env:HUBNEW = $HubNew; $env:BADCFG = $BadCfg; $global:mode = $Svc
+$ErrorActionPreference = 'Stop'  # a host that sets it: the hub script must still survive native stderr
+Add-Type -AssemblyName System.ServiceProcess
+$global:st = [ServiceProcess.ServiceControllerStatus]'Running'
+$global:svcObj = New-Object psobject
+$svcObj | Add-Member ScriptProperty Status { $global:st }
+$svcObj | Add-Member ScriptMethod Stop { [Console]::WriteLine('STOP'); if ($global:mode -ne 'hang') { $global:st = [ServiceProcess.ServiceControllerStatus]'Stopped' } }
+$svcObj | Add-Member ScriptMethod WaitForStatus { param($s, $t) if ("$global:st" -ne $s) { [Console]::WriteLine("WAITED $($t.TotalSeconds)"); throw 'timeout' } }
+$svcObj | Add-Member ScriptMethod Start { [Console]::WriteLine('START'); if ($global:mode -ne 'dead') { $global:st = [ServiceProcess.ServiceControllerStatus]'Running' } }
+function Get-Service { $global:svcObj }
+function Get-CimInstance { param($c, $Filter) if ($Filter -eq "Name='crowdsec'") { [pscustomobject]@{ ProcessId = 4242 } } }
+function Stop-Process { param($Id, [switch]$Force) [Console]::WriteLine("KILL $Id"); $global:st = [ServiceProcess.ServiceControllerStatus]'Stopped' }
+function Start-Sleep { }
+function Write-EventLog { param($LogName, $Source, $EventId, $EntryType, $Message) [Console]::WriteLine("EVENT $EventId $EntryType $(($Message -split ' ')[3..5] -join ' ')") }
+. "$PSScriptRoot\hub.ps1"
+exit $LASTEXITCODE
+'@
+    $hubCases = @(
+        @('no change', 'none 0 0 ok', '0'),
+        @('new rules', 'none 1 0 ok', '0 STOP START EVENT 1005 Information CrowdSec was restarted'),
+        @('stop hangs', 'none 1 0 hang', '0 STOP WAITED 60 KILL 4242 START EVENT 1005 Information CrowdSec was restarted'),
+        @('does not start', 'none 1 0 dead', '1 STOP START EVENT 1005 Error CrowdSec did not'),
+        @('no egress', 'update 0 0 ok', '1 EVENT 1005 Error cscli hub update'),
+        @('upgrade fails', 'upgrade 0 0 ok', '1 EVENT 1005 Error cscli hub upgrade'),
+        @('list fails', 'list 0 0 ok', '1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list'),
+        @('bad config, no change', 'none 0 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
+        @('bad config, new rules', 'none 1 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'))
+    foreach ($c in $hubCases) {
+        Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+        $a = $c[1] -split ' '
+        # As the task runs it: Windows PowerShell -File.
+        $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" $a[0] $a[1] $a[2] $a[3] 2>$null }
+        $got = (@("$LASTEXITCODE") + @($out | Where-Object { $_ -cmatch '^(STOP|START|WAITED|KILL|EVENT)\b' })) -join ' '
+        if ($got -ceq $c[2]) { "ok   hub script: $($c[0])" } else { $fail++; "FAIL hub script, $($c[0]): got '$got', want '$($c[2])'" }
+    }
+    Remove-Item -LiteralPath $tmp -Recurse
+}
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

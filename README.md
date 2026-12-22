@@ -33,11 +33,14 @@ that changes the module, scripts or test kit runs the live IIS + CrowdSec test o
 - **Native IIS module** in C++: no .NET dependency, no VC++ redistributable (static CRT).
 - **Runs first:** hooks `RQ_BEGIN_REQUEST` at priority `FIRST`, before URL Rewrite site rules,
   authentication and ASP.NET.
-- **Inspects the full request:** client IP, raw URI, host, verb, headers and the request body (up to
-  `max_body_bytes`).
+- **Inspects** the client IP, raw URI, host, verb, headers and the first `max_body_bytes` of the
+  request body (64 KB by default). A longer body is logged, or blocked if you choose.
 - **Closes parser gaps between AppSec and ASP.NET:** `%u` encoding, repeated parameter names,
   `Content-Type` spellings, charsets, compressed bodies and non-canonical multipart are normalized or
-  blocked, so an attack cannot slip past AppSec while ASP.NET still reads it.
+  blocked. This covers the differences we know of; [some remain](docs/limits.md#request-inspection).
+- **Policy per site and path:** log-only, body limits or a single check can be changed for one
+  application without opening the rest of the server.
+- **Works behind a proxy:** the real client IP comes from `X-Forwarded-For`, only from proxies you list.
 - **Safe rollout:** starts in log-only mode; switch to blocking once the logs are clean.
 - **Fails closed on timeouts** and on failures of large requests; a circuit breaker protects IIS
   when the engine is down.
@@ -52,7 +55,7 @@ For each request the module calls the local CrowdSec AppSec engine and acts on i
 |---|---|---|
 | 200 | Request continues | Request continues |
 | 403 (or 431) | Logged (event 1001), request continues | Client gets 403 (event 1000) |
-| Error status, unreachable, or circuit breaker open | `appsec_failure_action` (default `passthrough`) | `appsec_failure_action` (default `passthrough`) |
+| Error status, unreachable, or circuit breaker open | Logged, request continues | `appsec_failure_action`: `ban` (default, 403) or `passthrough` |
 | Timeout, or any failure of a request that sends AppSec over 16 KiB | Logged, request continues | Client gets 403 |
 
 The full request flow, URI and body normalization, and every detection reason are in
@@ -98,8 +101,9 @@ Restart-Service crowdsec
 ### 2. Get the module
 
 Either build it yourself (`build.cmd`, needs Visual Studio Build Tools with C++), or unzip the
-[latest release](https://github.com/DustyStudy/cs-iis-bouncer/releases/latest) zip (it unpacks to
-`out\`).
+[latest release](https://github.com/DustyStudy/cs-iis-bouncer/releases/latest) zip. Releases after
+v0.4.0 hold the DLLs (`out\`), the install scripts, the license and an SBOM; v0.4.0 and older hold only
+`out\`.
 
 > [!IMPORTANT]
 > Do not take DLLs from an Actions run artifact: pull request runs, forks included, upload artifacts
@@ -122,8 +126,8 @@ $dlls | ForEach-Object {
 
 ### 3. Install
 
-In an **elevated** PowerShell, from a checkout of the same tag (after a local build, set
-`$out = '.\out'` first):
+In an **elevated** PowerShell, from the unzip folder, or for v0.4.0 and older from a checkout of the same
+tag (after a local build, set `$out = '.\out'` first):
 
 ```powershell
 .\scripts\install.ps1 -SourceDir $out
@@ -137,16 +141,40 @@ The script:
 - registers the module for all sites;
 - adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`, `cscli hub upgrade`,
   restart CrowdSec only if something changed), because CrowdSec on Windows does not update its rules
-  by itself.
+  by itself. It logs event 1005 when a step fails.
+
+> [!WARNING]
+> An upgrade stops IIS for the whole server while the DLLs are replaced. Plan a short outage.
 
 | Option | Effect |
 |---|---|
 | `-ApiKeyFile <file>` | Use an existing bouncer key. |
 | `-AppsecUrl <url>` | AppSec endpoint other than `http://127.0.0.1:7422/`. |
 | `-Enforce` | Start in blocking mode (`log_only: false`). |
+| `-NoHubTask` | Do not create the daily hub task, and remove an existing one. For fleets that test hub rules before rolling them out. |
+| `-AllowInsecureAppsecUrl` | Accept plain `http://` to AppSec on another machine (key, cookies and bodies cross the network in clear text). |
+| `-ValidateConfig` | Only check the existing config; exits 0 or 1 and changes nothing. |
 
 An existing config is kept (`-Enforce` only sets `log_only: false` in it). If `-ApiKeyFile` or an
-explicit `-AppsecUrl` differ from its values, the install stops (the same values are fine).
+explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Installed, and AppSec answered a test request. |
+| 1 | Not installed (rolled back), or installed but AppSec refused the API key or IIS did not start. |
+| 3 | Installed, but requests are not being inspected: AppSec did not answer as expected. |
+
+**Go back to the previous version:** an upgrade keeps the DLLs it replaced.
+
+```powershell
+.\scripts\install.ps1 -SourceDir "$env:ProgramFiles\CrowdSec IIS Bouncer\previous"
+```
+
+Add `-NoHubTask` if you installed with it. v0.4.0 ignores the settings it does not know, overrides
+included.
+
+**AppSec on another server:** pass `-AppsecUrl`, `-ApiKeyFile` and `-NoHubTask`; CrowdSec is then not
+needed on the IIS server. Later upgrades need only `-NoHubTask`. IIS Shared Configuration is not supported (the install stops).
 
 ### 4. Switch to blocking
 
@@ -174,9 +202,36 @@ see [Deployment and trust](docs/limits.md#deployment-and-trust) for its permissi
 | `appsec_url` | `http://127.0.0.1:7422/` | AppSec endpoint. Use the IP address of AppSec's `listen_addr`, not a host name: a name is resolved per connection and its addresses tried in turn (`localhost` tries `::1` first; a refused connect takes about 2 s, past the timeout, so AppSec is never reached). The module logs event 1003 at start for a name. |
 | `api_key` | (required) | Bouncer key from `cscli bouncers add`. Without it the module is **disabled and every request passes uninspected**. |
 | `appsec_timeout_ms` | `200` | One deadline (10-60000) for all AppSec work of a request: connect, sending headers and body, and the answer, for both calls when the decoded path is checked too. A request that times out is blocked, so [size it for `max_body_bytes`](docs/limits.md#timeouts-and-body-size). |
-| `appsec_failure_action` | `passthrough` | `passthrough` or `ban` when AppSec fails. Timeouts and failures of requests over 16 KiB always fail closed. |
+| `appsec_failure_action` | `ban` | What happens when AppSec fails and `log_only` is off: `ban` blocks, `passthrough` lets small requests through uninspected. Timeouts and failures of requests over 16 KiB block either way. Up to v0.4.0 the default was `passthrough`; a config that names a value keeps it. |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks. |
 | `max_body_bytes` | `65536` | How much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this. |
+| `body_limit_action` | `log` | A body longer than `max_body_bytes` whose inspected part is clean: `pass`, `log` (event 1006) or `block`. Padding hides a payload past the limit, so use `block` where large bodies are not expected. |
+| `log_query` | `names` | Query strings in events: `full`, `names` (values shown as `...`) or `none`. |
+| `trusted_proxies` | (none) | Comma-separated addresses or CIDR ranges of your load balancers. Only requests from these get their client IP from `client_ip_header`. |
+| `client_ip_header` | `X-Forwarded-For` | The header those proxies append the client address to. |
+| `max_concurrent_bodies` | `32` | Requests with a body that may be read at once per worker process (1-1000). |
+| `max_concurrent_bodies_per_client` | `8` | The same for one client address. Behind a proxy, set `trusted_proxies`, or all clients share this. |
+| `override` | (none) | Repeatable. Other settings for one site or path, see below. |
+
+### Overrides
+
+```yaml
+override: site=Default Web Site; path=/legacy/upload; allow=multipart
+override: site=Telemetry; log_only=true
+override: path=/api/import; max_body_bytes=1048576; body_limit_action=block
+```
+
+Each needs a `site` (the IIS site name) or a `path` (it and everything under it), and at least one of
+`log_only`, `appsec_failure_action`, `max_body_bytes`, `body_limit_action`, `off=true` (not inspected
+at all) or `allow`. `allow` turns off local checks and still asks AppSec: `charset`, `multipart`,
+`encoding`, `body_type`, `structured`, `form_copy`, `header`. Later lines win.
+What each one gives up: [docs/limits.md](docs/limits.md#overrides).
+
+A line the module cannot read is logged (event 1003) and ignored, so check a hand-edited file first:
+
+```powershell
+.\scripts\install.ps1 -ValidateConfig
+```
 
 ## Monitoring
 
@@ -191,11 +246,16 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 |---|---|
 | 1000 | Request blocked. |
 | 1001 | Detected in `log_only` mode, not blocked. |
-| 1002 | AppSec or bouncer failure, skipped body inspection, or a body read timeout (at most once a minute). |
-| 1003 | Config problem (module disabled or init failed), or `appsec_url` uses a host name. **Watch for it.** |
-| 1004 | Module started, with the active settings. |
+| 1002 | AppSec or bouncer failure, skipped body inspection, or a body read timeout (at most once a minute per kind). |
+| 1003 | Config problem: an invalid line, the module disabled or init failed, `appsec_url` uses a host name or plain http to another machine. **Alert on it.** |
+| 1004 | Module started, with its version, the active settings and whether AppSec answered. |
+| 1005 | From the daily hub task, not the module: rules updated, or the update, config test or CrowdSec restart failed. |
+| 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). |
+| 1007 | Totals of a worker process (requests, blocked, detected, passed uninspected), every 15 minutes under traffic and when it stops. |
+| 1008 | Protection lost (AppSec does not answer, gives no verdicts, or refuses the API key) or restored. **Alert on it.** |
 
-Full event details and rate limits: [docs/how-it-works.md](docs/how-it-works.md#event-log).
+A blocked client sees a request ID; the event has the same `request_id`. Full event details and rate
+limits: [docs/how-it-works.md](docs/how-it-works.md#event-log).
 
 ## Limits
 
@@ -208,14 +268,17 @@ The most important ones; [docs/limits.md](docs/limits.md) has all of them.
   CVE-2026-105519, recent SharePoint bugs, Sitecore CVE-2025-53690 or ViewState abuse.
 - **Query strings made by URL Rewrite (or ARR) rules are never inspected.**
   [Details](docs/limits.md#request-inspection).
-- **Only the first `max_body_bytes` of a body are inspected.**
+- **Only the first `max_body_bytes` of a body are inspected.** Event 1006 shows when that happened;
+  `body_limit_action: block` refuses such requests.
 - **Large bodies can make AppSec time out, and timeouts block.** Size `appsec_timeout_ms` for
   `max_body_bytes`. [Details](docs/limits.md#timeouts-and-body-size).
 - **Some legitimate requests are blocked:** compressed request bodies (`Content-Encoding: gzip`),
   unusual charsets and non-canonical multipart uploads. Run in `log_only` mode first.
   [Known cases](docs/limits.md#known-legitimate-senders-that-are-blocked).
-- **The client IP is the TCP peer:** no `X-Forwarded-For` support yet, so behind a load balancer or
-  CDN every request carries the proxy's IP.
+- **`log_only` does not stop CrowdSec from banning.** AppSec still reports the hits, and CrowdSec
+  scenarios can turn them into IP bans that other bouncers on the same CrowdSec enforce.
+- **Behind a load balancer or CDN, set `trusted_proxies`.** Without it every request carries the
+  proxy's IP.
 - **Not for isolating co-hosted sites:** every app pool can read the API key.
 - Only `ban` is enforced (`captcha` and `challenge` get 403). No LAPI decision stream, no metrics
   push, no MSI.
@@ -234,8 +297,18 @@ checks, fuzzing, CI and live test results are in [docs/testing.md](docs/testing.
 a turn. The build and every Windows check stay in CI. [REVIEW.md](REVIEW.md) says what code review
 treats as Important here.
 
-**Unreleased:** `scripts/check.sh`, the Claude Code Stop hook and deny rules, `REVIEW.md`, and more
-paths in CODEOWNERS.
+**Unreleased:** 
+- Fixed: repeated multipart fields were not joined for AppSec, so a payload split over them passed; a
+  request whose AppSec connection failed right after a timeout passed under `passthrough`; longer bodies
+  were allowed without an event.
+- Changed: `appsec_failure_action` defaults to `ban` (a config that names a value keeps it); query values in
+  events are masked; client values in events are quoted; install.ps1 refuses invalid config lines, and
+  a config or config folder other users can change, and exits 3 when AppSec does not answer.
+- Added: `body_limit_action`, `override`, `trusted_proxies`, `client_ip_header`, `log_query`,
+  `max_concurrent_bodies(_per_client)`; events 1006 to 1008 and request IDs; `-NoHubTask`,
+  `-ValidateConfig`, `-AllowInsecureAppsecUrl` and a way back after an upgrade; DLL version info, an SBOM and
+  the scripts in the release zip; releases wait for the live test and the fuzz run.
+- `scripts/check.sh`, the Claude Code Stop hook and deny rules, `REVIEW.md`, and more paths in CODEOWNERS.
 
 ## Security
 

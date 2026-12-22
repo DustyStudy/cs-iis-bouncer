@@ -45,9 +45,19 @@ $gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern '/GS-|/sdl
 if ($gsOff) { $fail++; $gsOff | ForEach-Object { "FAIL hardening opt-out: $($_.Path):$($_.LineNumber)" } }
 else { 'ok   no /GS-, /sdl-, /Qspectre-, /guard:cf-, /guard:ehcont-, safebuffers, strict_gs_check(off), guard(nocf|ignore) or spectre(nomitigation)' }
 
+# version.h is the one place the version is set: its string and numbers agree, and both DLLs carry it.
+$vh = Get-Content (Join-Path $root 'src\version.h') -Raw
+$ver = [regex]::Match($vh, '(?m)^#define CSB_VERSION "([^"]+)"').Groups[1].Value
+$nums = (@('MAJOR', 'MINOR', 'PATCH' | ForEach-Object { [regex]::Match($vh, "(?m)^#define CSB_VERSION_$_ (\d+)").Groups[1].Value }) -join '.')
+if ($ver -and $ver -eq $nums) { "ok   version.h: $ver" } else { $fail++; "FAIL version.h: CSB_VERSION '$ver' is not MAJOR.MINOR.PATCH ($nums)" }
+
 foreach ($arch in 'x64', 'x86') {
     $dll = Join-Path $OutDir "$arch\crowdsec-iis-bouncer.dll"
     if (-not (Test-Path $dll)) { $fail++; "FAIL $arch missing $dll"; continue }
+    $vi = (Get-Item $dll).VersionInfo
+    $fixed = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)", "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
+    if ($ver -and $vi.FileVersion -eq $ver -and $vi.ProductVersion -eq $ver -and $fixed[0] -eq $ver -and $fixed[1] -eq $ver) { "ok   $arch version $ver" }
+    else { $fail++; "FAIL $arch FileVersion '$($vi.FileVersion)' ($($fixed[0])), ProductVersion '$($vi.ProductVersion)' ($($fixed[1])), version.h says '$ver'" }
     $text = @{
         headers    = (& $dumpbin.FullName /nologo /headers $dll | Out-String)
         loadconfig = (& $dumpbin.FullName /nologo /loadconfig $dll | Out-String)

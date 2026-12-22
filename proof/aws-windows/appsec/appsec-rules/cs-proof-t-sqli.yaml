@@ -1,7 +1,8 @@
 name: custom/t-sqli
-description: "T-SQLI: live-test rule, any argument matches union...select"
+description: "T-SQLI: live-test rule, any argument matches union...select, or is exactly the join test 28e needs"
 seclang_rules:
   - SecRule ARGS "@rx (?i)union.*select" "id:9002,phase:2,deny,status:403,t:urlDecodeUni,log,msg:'T-SQLI'"
+  - SecRule ARGS "@streq lane28,join" "id:9012,phase:2,deny,status:403,log,msg:'T-JOIN'"
 labels:
   type: exploit
   service: http

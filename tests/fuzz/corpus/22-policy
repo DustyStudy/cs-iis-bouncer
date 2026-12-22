@@ -1,0 +1,4 @@
+Shop
+/api/x
+override: site=Shop; path=/api; log_only=true; allow=multipart
+log_only: false

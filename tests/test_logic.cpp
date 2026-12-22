@@ -40,12 +40,13 @@ int main() {
     CHECK(!c.log_only);
     CHECK(c.max_body_bytes == 1024);
 
-    // Config: defaults are safe (log only, passthrough on failure).
+    // Config: defaults are safe (log only; once enforcing, an AppSec failure blocks).
     errs.clear();
     c = ParseConfig("", &errs);
     CHECK(errs.empty());
     CHECK(c.log_only);
-    CHECK(!c.failure_blocks);
+    CHECK(c.failure_blocks);
+    CHECK(c.body_limit == BodyLimit::Log);
     CHECK(c.appsec_timeout_ms == 200);
     CHECK(c.max_body_bytes == 65536);
     CHECK(c.api_key.empty());
@@ -58,7 +59,7 @@ int main() {
     CHECK(errs.size() == 7);
     CHECK(c.log_only);
     CHECK(c.appsec_timeout_ms == 200);
-    CHECK(!c.failure_blocks);
+    CHECK(c.failure_blocks);
     CHECK(c.appsec_url == "http://127.0.0.1:7422/");
 
     // Origin form (engine 1.8.3 mishandles absolute-form URIs, crowdsec#4903).
@@ -421,8 +422,9 @@ int main() {
         CHECK(FormCopyLimit(8u << 20) == 10u << 20);        // AppSec's default max_body_size
         CHECK(FormCopyLimit(16u << 20) == 16u << 20);       // README: AppSec's limit raised to max_body_bytes
         CHECK(FormCopyLimit(0xFFFFFFFFu) == 0xFFFFFFFFu);   // no overflow
-        Config pass;  // defaults: passthrough, log_only
+        Config pass;
         pass.log_only = false;
+        pass.failure_blocks = false;
         CHECK(!FailureBlocks(pass, 0));                     // bodiless: engine down still passes (live 0c/23a)
         CHECK(!FailureBlocks(pass, kFailClosedBytes));
         CHECK(FailureBlocks(pass, kFailClosedBytes + 1));
@@ -1019,6 +1021,168 @@ int main() {
     CHECK(Utf8CutLength("a\x80") == 2 && Utf8CutLength("a\xFF") == 2 && Utf8CutLength("a\xC0") == 2);
     CHECK(Utf8CutLength("a\xC3\xA9\x80") == 4 && Utf8CutLength("\x80\x80\x80\x80") == 4 && Utf8CutLength("a\xF5\x80") == 3);
     CHECK(!UnsafeStructuredBody("application/xml", std::string_view("<a>t\xE4\xB8", Utf8CutLength("<a>t\xE4\xB8")), true));
+
+    // Config: the newer keys, and what each refuses.
+    auto parse = [](const std::string& text, size_t errors) {
+        std::vector<std::string> e;
+        Config out = ParseConfig(text, &e);
+        CHECK(e.size() == errors);
+        return out;
+    };
+    {
+        Config d = parse("", 0);
+        CHECK(d.log_query == LogQuery::Names && d.trusted_proxies.empty() && d.client_ip_header == "X-Forwarded-For");
+        CHECK(d.max_concurrent_bodies == 32 && d.max_concurrent_bodies_per_client == 8 && d.overrides.empty());
+        Config n = parse("body_limit_action: Block\nlog_query: NONE\ntrusted_proxies: 10.0.0.0/8, 192.0.2.10 ,2001:db8::/32\n"
+                         "client_ip_header: X-Real-IP\nmax_concurrent_bodies: 64\nmax_concurrent_bodies_per_client: 1000\n", 0);
+        CHECK(n.body_limit == BodyLimit::Block && n.log_query == LogQuery::None && n.trusted_proxies.size() == 3);
+        CHECK(n.client_ip_header == "X-Real-IP" && n.max_concurrent_bodies == 64 && n.max_concurrent_bodies_per_client == 1000);
+        n = parse("body_limit_action: drop\nlog_query: some\nclient_ip_header: a b\nmax_concurrent_bodies: 0\n"
+                  "max_concurrent_bodies_per_client: 1001\n", 5);
+        CHECK(n.body_limit == BodyLimit::Log && n.client_ip_header == "X-Forwarded-For" && n.max_concurrent_bodies == 32);
+        // All or nothing, and no ports, brackets, short forms or out-of-range prefixes.
+        for (const char* bad : {"10.0.0.0/33", "10.0.0.0/", "10.0.0.1:80", "[::1]", "10.0.0", "proxy.example", "::1/129", "10.0.0.1/-1", "/8"})
+            CHECK(parse(std::string("trusted_proxies: 192.0.2.1, ") + bad + "\n", 1).trusted_proxies.empty());
+        for (const char* bad : {"log_only=true", "site=A", "path=/a", "path=a; off=true", "site=A; off=maybe", "site=; off=true",
+                                "site=A; allow=", "site=A; allow=charset,nope", "site=A; color=red", "site=A; off", "site=A; max_body_bytes=16777217"})
+            CHECK(parse(std::string("override: ") + bad + "\n", 1).overrides.empty());
+    }
+
+    // Overrides: site and path scope, order, and a path that does not decode to the cooked one.
+    {
+        Config o = ParseConfig("log_only: false\noverride: site=Default Web Site; path=/API/; log_only=true; allow=multipart, encoding\n"
+                               "override: path=/health; off=true\n"
+                               "override: site=Shop; max_body_bytes=1000; body_limit_action=block; appsec_failure_action=passthrough\n"
+                               "override: site=shop; path=/feed; max_body_bytes=0; body_limit_action=pass\n", nullptr);
+        CHECK(o.overrides.size() == 4);
+        Policy p = PolicyFor(o, "default web SITE", "/api/x", false);
+        CHECK(p.log_only && !p.off && p.allow == (kCheckMultipart | kCheckEncoding) && p.failure_blocks);
+        CHECK(PolicyFor(o, "Default Web Site", "/Api", false).log_only);
+        CHECK(!PolicyFor(o, "Default Web Site", "/apix", false).log_only);
+        CHECK(!PolicyFor(o, "Default Web Site", "/x/api/", false).log_only);
+        CHECK(!PolicyFor(o, "Other", "/api/x", false).log_only);
+        CHECK(PolicyFor(o, "Other", "/health", false).off && !PolicyFor(o, "Other", "/healthz", false).off);
+        p = PolicyFor(o, "Shop", "/", false);
+        CHECK(p.max_body_bytes == 1000 && p.body_limit == BodyLimit::Block && !p.failure_blocks);
+        p = PolicyFor(o, "Shop", "/feed/1", false);
+        CHECK(p.max_body_bytes == 0 && p.body_limit == BodyLimit::Pass);
+        // Ambiguous path: a path override never loosens, a site override still holds.
+        CHECK(!PolicyFor(o, "Other", "/health/x", true).off);
+        // System.Web serves these as /admin/x and /health/x: a stricter path override applies, a weaker one does not.
+        Config t = parse("override: path=/admin; log_only=false\noverride: path=/health; off=true\n", 0);
+        for (const char* u : {"/admin/x", "//admin/x", "///Admin//x", "/(S(abc))/admin/x"}) CHECK(!PolicyFor(t, "s", u, false).log_only);
+        CHECK(PolicyFor(t, "s", "/x//admin", false).log_only && PolicyFor(t, "s", "/", false).log_only);
+        // ASP.NET Core routes "/admin/x\\..\\..\\public" under /admin although its cooked path is /public.
+        CHECK(PolicyFor(t, "s", "/public", false).log_only && !PolicyFor(t, "s", "/public", true).log_only);
+        CHECK(!PolicyFor(t, "s", "/health", true).off);
+        Config w = parse("override: site=a; path=/admin; log_only=false; max_body_bytes=9999999\n", 0);
+        CHECK(PolicyFor(w, "b", "/public", true).log_only && PolicyFor(w, "a", "/public", true).max_body_bytes == 9999999);
+        Config u = parse("override: path=/\xD0\xB0\xD0\xB4; log_only=false\n", 0);  // Cyrillic, small letters
+        CHECK(!PolicyFor(u, "s", "/\xD0\x90\xD0\x94/x", false).log_only);              // capitals
+        CHECK(PolicyFor(t, "s", "/health//x", false).off && !PolicyFor(t, "s", "//health/x", false).off);
+        CHECK(parse("override: site=A; site=B; off=true\n", 1).overrides.empty());  // would cover only B
+        CHECK(parse("max_body_bytes: 1\nmax_body_bytes: 2\n", 1).max_body_bytes == 2);
+        CHECK(parse("max_body_bytes: 1\nmax_body_bytes: x\n", 1).max_body_bytes == 1);
+        p = PolicyFor(o, "Default Web Site", "/api/x", true);
+        CHECK(!p.log_only && p.allow == 0);
+        p = PolicyFor(o, "Shop", "/feed/1", true);
+        CHECK(p.max_body_bytes == 1000 && p.body_limit == BodyLimit::Block && !p.failure_blocks);
+        Config strict = ParseConfig("log_only: true\noverride: path=/pay; log_only=false\noverride: path=/; allow=header\n", nullptr);
+        CHECK(!PolicyFor(strict, "s", "/pay/1", true).log_only);  // a stricter path override still applies
+        CHECK(PolicyFor(strict, "s", "/any", false).allow == kCheckHeader && PolicyFor(strict, "s", "/", false).allow == kCheckHeader);
+    }
+
+    // Client address behind trusted proxies: never from an untrusted peer, never past the first untrusted hop.
+    {
+        Config px = ParseConfig("trusted_proxies: 10.0.0.0/8, 192.0.2.10, 2001:db8:1::/47, 172.16.0.0/12\n", nullptr);
+        auto ip = [&](const std::string& peer, const std::vector<std::string>& xff) {
+            Headers h;
+            for (const auto& v : xff) h.emplace_back("x-forwarded-FOR", v);
+            return ClientIp(peer, px, h);
+        };
+        CHECK(ip("203.0.113.9", {"1.2.3.4"}) == "203.0.113.9");  // spoofed by a direct client
+        CHECK(ip("10.1.2.3", {"1.2.3.4"}) == "1.2.3.4");
+        CHECK(ip("10.1.2.3", {}) == "10.1.2.3" && ip("10.1.2.3", {""}) == "10.1.2.3" && ip("10.1.2.3", {"1.2.3.4,"}) == "10.1.2.3");
+        CHECK(ip("10.1.2.3", {"6.6.6.6, 1.2.3.4"}) == "1.2.3.4");  // the left entry came from the client
+        CHECK(ip("10.1.2.3", {"6.6.6.6, 1.2.3.4, 192.0.2.10"}) == "1.2.3.4");
+        CHECK(ip("10.1.2.3", {"6.6.6.6", "1.2.3.4"}) == "1.2.3.4");  // two header lines are one list
+        CHECK(ip("10.1.2.3", {"1.2.3.4, unknown, 10.9.9.9"}) == "10.9.9.9");
+        CHECK(ip("10.1.2.3", {"10.0.0.1, 10.0.0.2"}) == "10.0.0.1");  // every hop trusted
+        CHECK(ip("10.1.2.3", {"1.2.3.4:5123"}) == "1.2.3.4" && ip("10.1.2.3", {"[2001:DB8:9::1]:443"}) == "2001:db8:9::1");
+        // /47 of 2001:db8:1:: is 2001:db8:0:: to 2001:db8:1:ffff...
+        CHECK(ip("2001:db8:1::5", {"1.2.3.4"}) == "1.2.3.4" && ip("2001:db8:0:ffff::", {"1.2.3.4"}) == "1.2.3.4");
+        CHECK(ip("2001:db8:2::", {"1.2.3.4"}) == "2001:db8:2::");
+        CHECK(ip("172.31.255.255", {"1.2.3.4"}) == "1.2.3.4" && ip("172.32.0.0", {"1.2.3.4"}) == "172.32.0.0");
+        CHECK(ip("192.0.2.11", {"1.2.3.4"}) == "192.0.2.11" && ip("", {"1.2.3.4"}).empty());
+        CHECK(ip("10.1.2.3", {"1.2.3.4\" ip=5.5.5.5"}) == "10.1.2.3");
+        unsigned char a[16];
+        for (const char* bad : {"", "1.2.3", "1.2.3.4:", "1.2.3.4:x", "[::1", "[1.2.3.4]", "[::1]x", "::1%4", "1.2.3.4567"}) CHECK(!ParseIp(bad, a));
+        CHECK(IsLoopbackHost("LocalHost") && IsLoopbackHost("127.9.9.9") && IsLoopbackHost("::1") && IsLoopbackHost("[::1]"));
+        CHECK(!IsLoopbackHost("128.0.0.1") && !IsLoopbackHost("::2") && !IsLoopbackHost("127.0.0.1.example") && !IsLoopbackHost(""));
+    }
+
+    // Event text: a client value cannot end its quotes or add a line, and query values are masked.
+    CHECK(LogValue("a\" ip=1.2.3.4\\\r\n") == "\"a\\\" ip=1.2.3.4\\\\\\x0D\\x0A\"");
+    CHECK(LogValue(std::string(512, 'a')) == "\"" + std::string(512, 'a') + "\"" && LogValue(std::string(513, 'a')).size() == 517);
+    CHECK(LogValue("x\x85y\xC3") == "\"x\\x85y\\xC3\"");  // no C1 control character (U+0085 ends a line)
+    CHECK(LogValue(std::string(512, '\t')).size() < 525);              // the escaped length is what is capped
+    CHECK(LogUri("/a?token=s3cret&b&c=&d=1=2", LogQuery::Names) == "/a?token=...&...&...&d=...");
+    CHECK(LogUri("/r?QWxhZGRpbg==&x=1&&", LogQuery::Names) == "/r?...&x=...&&");  // base64 padding is not a name
+    CHECK(LogUri("/a?x=1", LogQuery::Full) == "/a?x=1" && LogUri("/a?x=1", LogQuery::None) == "/a?..." && LogUri("/a", LogQuery::Names) == "/a");
+    CHECK(LogUri("/a?", LogQuery::Names) == "/a?" && LogUri("/a?s3cret", LogQuery::Names) == "/a?...");
+
+    // Multipart: AppSec sees repeated fields joined as ASP.NET joins them (it keeps each part's value apart).
+    {
+        const std::string ct = "multipart/form-data; boundary=b1";
+        auto fld = [](const std::string& name, const std::string& v) {
+            return "--b1\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + v + "\r\n";
+        };
+        const std::string end = "--b1--\r\n";
+        auto copy = [&](const std::string& body, const std::string& query = "", const Headers& h = {}, bool cut = false) {
+            std::string out;
+            CHECK(MultipartCopy(ct, body, cut, query, h, 1 << 20, &out));
+            CHECK(out.empty() || (out.size() > body.size() && out.substr(out.size() - body.size()) == body));
+            CHECK(out.empty() || !UnsafeMultipart(ct, out, cut));  // still one canonical form
+            return out;
+        };
+        const std::string hpp = fld("id", "1/*") + fld("id", "*/union/*") + fld("ID", "*/select 1");
+        CHECK(copy(hpp + end) == fld("id", "1/*,*/union/*,*/select 1") + hpp + end);
+        CHECK(copy(fld("a", "1") + fld("b", "2") + end).empty());  // nothing repeated: the body as sent
+        CHECK(copy(end).empty());
+        CHECK(copy(fld("x[cmd]", "who&=%41+\r\nami") + end).find(fld("x.cmd", "who&=%41+\r\nami")) == 0);  // bytes kept
+        CHECK(copy(fld("id", "*/b") + end, "id=1%2F*").find(fld("id", "1/*,*/b")) == 0);  // Request.Params
+        CHECK(copy(fld("id", "1/*") + end, "", {{"Cookie", "id=*/b"}}).find(fld("id", "1/*,*/b")) == 0);
+        CHECK(copy(hpp + "--b1\r\nContent-Dispo", "", {}, true).find(fld("id", "1/*,*/union/*,*/select 1")) == 0);
+        const std::string file = "--b1\r\nContent-Disposition: form-data; name=\"id\"; filename=\"f\"\r\n\r\nzz\r\n";
+        // filename="": a field to ASP.NET Core, a file to System.Web. AppSec gets both joins.
+        const std::string empty = "--b1\r\nContent-Disposition: form-data; name=\"id\"; filename=\"\"\r\n\r\n*/x/*\r\n";
+        CHECK(copy(fld("id", "1/*") + empty + fld("id", "*/2") + end).find(fld("id", "1/*,*/x/*,*/2") + fld("id", "1/*,*/2")) == 0);
+        CHECK(copy(empty + fld("id", "*/2") + end, "id=1%2F*").find(fld("id", "1/*,*/2")) != std::string::npos);
+        CHECK(copy(fld("a", "1") + empty + end).empty());
+        // Two empty file inputs with one name change only their own join: the others are not sent twice.
+        const std::string noFile = "--b1\r\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\r\n\r\n\r\n";
+        const std::string both = fld("n", "1") + fld("n", "2") + noFile + noFile + end;
+        CHECK(copy(both) == fld("f", ",") + fld("n", "1,2") + both);
+        CHECK(copy(fld("id", "1") + file + end).empty());  // a file is not a form field
+        CHECK(copy(fld("a", "1") + end, "%22%0D%0A=1", {{"Cookie", "\"%0D=2"}}).empty());
+        std::string out;
+        CHECK(!MultipartCopy(ct, hpp + end, false, "", {}, hpp.size() + end.size() + 10, &out) && out.empty());  // over the limit
+        CHECK(!MultipartCopy(ct, fld("id", "1") + end, false, "id=%0D%0A--b1--", {}, 1 << 20, &out) && out.empty());  // would split it
+        CHECK(MultipartCopy("application/json", "{}", false, "", {}, 100, &out) && out.empty());
+        CHECK(MultipartCopy("multipart/mixed", hpp, false, "", {}, 1 << 20, &out) && out.empty());  // refused by UnsafeMultipart
+    }
+
+    // Limits a one-character edit would move: JSON depth 1000, boundary length 70.
+    auto deep = [](size_t n) {
+        std::string s;
+        for (size_t i = 0; i < n; ++i) s += "{\"\":";
+        return s + "1" + std::string(n, '}');
+    };
+    CHECK(!UnsafeStructuredBody("application/json", deep(1000), false) && UnsafeStructuredBody("application/json", deep(1001), false));
+    for (size_t n : {size_t{70}, size_t{71}}) {
+        const std::string bnd(n, 'b');
+        CHECK(UnsafeMultipart("multipart/form-data; boundary=" + bnd, "--" + bnd + "--\r\n", false) == (n > 70));
+    }
 
     std::printf(g_fails ? "%d test(s) FAILED\n" : "all tests passed\n", g_fails);
     return g_fails ? 1 : 0;

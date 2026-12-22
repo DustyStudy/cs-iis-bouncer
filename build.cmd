@@ -25,7 +25,10 @@ if "%1"=="x64" (
 )
 rem Explicit /SAFESEH makes the x86 link fail instead of silently dropping the SafeSEH table.
 if "%1"=="x86" set LFLAGS=%LFLAGS% /SAFESEH
-cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" "%ROOT%src\appsec_client.cpp" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" %LFLAGS% winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
+rc /nologo /fo "%OUT%\obj\version.res" "%ROOT%src\version.rc" || exit /b 1
+rem For the SBOM (scripts\make-sbom.ps1): the toolset and SDK this build really used.
+>"%OUT%\obj\toolchain.txt" echo %VCToolsVersion% %WindowsSDKVersion%
+cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" "%ROOT%src\appsec_client.cpp" "%OUT%\obj\version.res" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" %LFLAGS% winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
 cl %CFLAGS% "%ROOT%tests\test_logic.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_logic.exe" || exit /b 1
 echo [%1] unit tests:
 "%OUT%\test_logic.exe" || exit /b 1

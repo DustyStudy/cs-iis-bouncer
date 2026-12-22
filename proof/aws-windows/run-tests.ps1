@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Runs the 25-test live plan (C:\repos\cs-iis-bouncer-live-test-plan.md, rounds 1-5) on the proof instance.
+  Runs the live tests (blocks 0-32) on the proof instance.
 .DESCRIPTION
   Sends every request to http://localhost (no laptop proxy in the way), reads the bouncer's events that each
   request produced, and prints one compact PASS/FAIL/OBSERVE/SKIP table (small enough for SSM's 24,000-char
@@ -153,17 +153,25 @@ function Restart-HttpService {
 }
 
 function Invoke-Recycle([string[]]$Names = $Pools) {
+    $old = @(Get-CimInstance Win32_Process -Filter "Name='w3wp.exe'" | Where-Object { $c = $_.CommandLine; $Names | Where-Object { $c -like "*-ap `"$_`"*" } } | ForEach-Object { [int]$_.ProcessId })
     foreach ($n in $Names) { [void](Invoke-Native $AppCmd 'recycle', 'apppool', "/apppool.name:$n") }
     Start-Sleep -Seconds 2
+    # The old worker serves requests until the new one has started, which takes 2 s longer while AppSec hangs.
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($old -and (Get-Process -Id $old -ErrorAction SilentlyContinue)) {
+        if ($sw.Elapsed.TotalSeconds -gt 30) { Write-Detail "recycle: an old worker of $($Names -join ', ') still runs after 30 s"; break }
+        Start-Sleep -Milliseconds 200
+    }
 }
 
-# key: value lines, as install.ps1 writes them. Each key must already be in the file exactly once.
+# key: value lines, as install.ps1 writes them. A key the file does not have (a kept older config) is added.
 function Set-BouncerConfig([hashtable]$Values) {
     $t = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($BouncerCfg))
     foreach ($k in $Values.Keys) {
         $re = "(?im)^[ \t]*$k[ \t]*:[^\r\n]*"
-        if ([regex]::Matches($t, $re).Count -ne 1) { throw "$BouncerCfg must hold exactly one '$k' line" }
-        $t = [regex]::Replace($t, $re, "${k}: $($Values[$k])")
+        $n = [regex]::Matches($t, $re).Count
+        if ($n -gt 1) { throw "$BouncerCfg holds more than one '$k' line" }
+        $t = if ($n) { [regex]::Replace($t, $re, "${k}: $($Values[$k])") } else { $t.TrimEnd() + "`r`n${k}: $($Values[$k])`r`n" }
     }
     Write-ConfigBytes ((New-Object Text.UTF8Encoding $false).GetBytes($t))
     Write-Detail "config: $(($Values.Keys | ForEach-Object { "$_=$($Values[$_])" }) -join ', ')"
@@ -176,6 +184,15 @@ function Write-ConfigBytes([byte[]]$Bytes) {
         catch { if ($i -ge 20) { throw } }
         Start-Sleep -Milliseconds 300
     }
+}
+
+# Extra lines at the end of the config (override, trusted_proxies: keys Set-BouncerConfig does not find in it). The
+# caller puts the file back with Write-ConfigBytes.
+function Add-BouncerConfig([string[]]$Lines) {
+    $t = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($BouncerCfg)).TrimEnd()
+    Write-ConfigBytes ((New-Object Text.UTF8Encoding $false).GetBytes($t + "`r`n" + ($Lines -join "`r`n") + "`r`n"))
+    Write-Detail "config: added $($Lines -join ' | ')"
+    Invoke-Recycle
 }
 
 function Test-Port([int]$Port) {
@@ -283,6 +300,8 @@ try {
     Write-Detail "curl: $(Invoke-Native curl.exe '-V')"
     Write-Detail "cscli: $(Invoke-Native "$env:ProgramFiles\CrowdSec\cscli.exe" 'version')"
     Wait-AppsecReady
+    # install.ps1 writes ban; most tests below were written for passthrough (23b tests ban).
+    Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
 
     $jsonHit = New-Body 'json-hit.json' '{"VMwareSSOToken":"saml2"}'
     $jsonOk = New-Body 'json-ok.json' '{"VMwareSSOToken":"ok"}'
@@ -425,7 +444,7 @@ try {
         $unexpected = @($ev | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*unexpected error*' })
         # 503 can also be IIS itself (a crashed or disabled pool): a pass also needs at least one bouncer block and
         # the same worker still alive afterwards.
-        $blocked = @($ev | Where-Object { $_.Id -eq 1000 -and (Get-EventText $_) -like '* uri=/x86/params.ashx*' }).Count
+        $blocked = @($ev | Where-Object { $_.Id -eq 1000 -and (Get-EventText $_) -like '* uri="/x86/params.ashx*' }).Count
         $alive = $wp -and (Get-Process -Id $wp -ErrorAction SilentlyContinue)
         $ok21 = -not ($codes | Where-Object { $_ -notin '403', '503' }) -and -not $unexpected -and $blocked -gt 0 -and $alive
         $evSum = ($ev | Group-Object Id | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ' '
@@ -461,7 +480,9 @@ try {
     # ---- 23: CrowdSec down mid-test: passthrough, then ban, then recovery ----
     if (Test-Block @('23a', '23b', '23c')) {
         Stop-CrowdSec
+        $mark = Get-Watermark  # the new worker logs 1008 at start, before Test-Req looks
         Test-Req '23a' 'CrowdSec stopped, GET passthrough' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
+        Set-LastRow (Get-EventsSince $mark | Where-Object { $_.Id -eq 1008 }) '1008 protection lost'
         Set-BouncerConfig @{ appsec_failure_action = 'ban' }
         Test-Req '23b' 'CrowdSec stopped, ban' '/x.aspx' -Want '403|503' -EventId 1002
         Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
@@ -498,6 +519,8 @@ try {
         Test-Req '24d' 'log_only: test 19a' '/params.ashx' POST @($form) $big33 -Want 200 -EventId 1001 -EventText $copyCap
         Test-Req '24e' 'log_only: test 19c (timeout passes)' '/params.ashx' POST @($form) $big27 -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
         Set-BouncerConfig @{ log_only = 'false'; max_body_bytes = 65536 }
+        # AppSec can work on 24e's 8 MB copy long after the module gave up on it; the tests below need its verdict.
+        Restart-CrowdSec
     }
 
     # ---- 26: event 1003 at start only when appsec_url uses a host name (round 7) ----
@@ -524,6 +547,72 @@ try {
         }
         Write-ConfigBytes $cfgBefore; Invoke-Recycle
         Write-Detail 'config: appsec_url restored'
+    }
+
+    # ---- 28: repeated multipart fields reach AppSec joined, as ASP.NET joins them ----
+    if (Test-Block @('28a', '28b', '28c', '28d', '28e')) {
+        $mp = 'Content-Type: multipart/form-data; boundary=b1'
+        function New-Multipart([string]$Name, [string[][]]$Fields) {
+            $s = -join ($Fields | ForEach-Object { "--b1`r`nContent-Disposition: form-data; name=`"$($_[0])`"`r`n`r`n$($_[1])`r`n" })
+            New-Body $Name ($s + "--b1--`r`n")
+        }
+        $hppParts = New-Multipart 'mp-hpp.txt' @(@('id', '1/*'), @('id', '*/union/*'), @('id', '*/select/*'), @('id', '*/pw'))
+        Test-Req '28a' 'multipart HPP: id split over 4 parts' '/params.ashx' POST @($mp) $hppParts -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '28b' 'multipart + query + cookie join (Params)' '/params.ashx?id=1/*' POST @($mp, 'Cookie: id=*/select/*') (New-Multipart 'mp-one.txt' @(@('id', '*/union/*'), @('z', '1'))) -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '28c' 'no FP: multipart checkbox c=a, c=b' '/params.ashx' POST @($mp) (New-Multipart 'mp-ok.txt' @(@('c', 'a'), @('c', 'b'))) -Want 200 -NoBlockEvent
+        # The application must get its own body, not AppSec's copy.
+        Test-Req '28d' 'application still reads id=7,8' '/params.ashx' POST @($mp) (New-Multipart 'mp-78.txt' @(@('id', '7'), @('id', '8'))) -Want 200 -NoBlockEvent
+        $got28 = (Invoke-Req '/params.ashx' POST @($mp) (Join-Path $Bodies 'mp-78.txt')).body
+        Set-LastRow ($got28 -match '(?m)^form=7,8\s*$') "body '$($got28 -replace '\s+', ' ')'"
+        # filename="": a file to System.Web, a field to AppSec. Its value must not split the join (rule 9012 needs it whole).
+        $part = "--b1`r`nContent-Disposition: form-data; name=`"id`""
+        $junk = New-Body 'mp-empty-file.txt' ("$part`r`n`r`nlane28`r`n$part; filename=`"`"`r`n`r`njunk`r`n$part`r`n`r`njoin`r`n--b1--`r`n")
+        Test-Req '28e' 'multipart HPP split by a filename="" part' '/params.ashx' POST @($mp) $junk -Want 403 -EventId 1000 -EventText 'reason=appsec'
+    }
+
+    # ---- 29: a body longer than max_body_bytes is never passed silently ----
+    if (Test-Block @('29a', '29b', '29c', '29d')) {
+        $pad = New-Body 'pad-4k.txt' ('a=' + ('x' * 4000) + '&cmd=whoami')
+        Set-BouncerConfig @{ max_body_bytes = 1024 }
+        Test-Req '29a' 'body over the limit: passed, event 1006' '/params.ashx' POST @($form) $pad -Want 200 -EventId 1006 -EventText 'inspected_bytes=1024 content_length='
+        Set-BouncerConfig @{ body_limit_action = 'block' }
+        Test-Req '29b' 'body_limit_action block' '/params.ashx' POST @($form) $pad -Want 403 -EventId 1000 -EventText 'reason=body_limit'
+        Test-Req '29c' 'no FP: a body under the limit' '/params.ashx' POST @($form) $any -Want 200 -NoBlockEvent
+        Test-Req '29d' 'no FP: chunked, exactly max_body_bytes' '/params.ashx' POST @($form, 'Transfer-Encoding: chunked') (New-Body 'pad-1k.txt' ('a=' + ('x' * 1022))) -Want 200 -NoBlockEvent
+        Set-BouncerConfig @{ body_limit_action = 'log'; max_body_bytes = 65536 }
+    }
+
+    # ---- 30-32: overrides, trusted proxies, config errors. Each adds lines, then the file is put back. ----
+    $cfgClean = [IO.File]::ReadAllBytes($BouncerCfg)
+    if (Test-Block @('30a', '30b', '30c', '30d', '30e', '30f')) {
+        Add-BouncerConfig 'override: path=/params.ashx; log_only=true', 'override: site=Default Web Site; path=/x.aspx; off=true'
+        Test-Req '30a' 'override log_only on one path' "/params.ashx?$hpp" -Want 200 -EventId 1001
+        Test-Req '30b' 'other paths still enforce' "/core/home/form?$hpp" -Want 403 -EventId 1000
+        Test-Req '30c' '/./params.ashx does not get the override' "/./params.ashx?$hpp" -Want 403 -EventId 1000
+        Test-Req '30d' 'override off: not inspected' $XssQuery -Want 200 -NoBlockEvent
+        Test-Req '30f' '//params.ashx does not get the override' "//params.ashx?$hpp" -Want 403 -EventId 1000
+        Test-Req '30e' '/%2e/x.aspx does not get off' "/%2e$XssQuery" -Want '403|400|404'
+        Write-ConfigBytes $cfgClean; Invoke-Recycle
+    }
+    if (Test-Block @('31a', '31b')) {
+        $xff = 'X-Forwarded-For: 198.51.100.7, 203.0.113.9'
+        Test-Req '31a' 'X-Forwarded-For from an untrusted peer ignored' $XssQuery -Headers @($xff) -Want 403 -EventId 1000
+        Set-LastRow (-not ($script:last.events | Where-Object { (Get-EventText $_) -like '*ip=203.0.113.9*' })) 'ip is the peer'
+        Add-BouncerConfig 'trusted_proxies: 127.0.0.0/8, ::1'
+        Test-Req '31b' 'trusted proxy: ip is the last untrusted hop' $XssQuery -Headers @($xff) -Want 403 -EventId 1000 -EventText ' ip=203.0.113.9 peer='
+        Write-ConfigBytes $cfgClean; Invoke-Recycle
+    }
+    if (Test-Block @('32')) {
+        $mark = Get-Watermark
+        Add-BouncerConfig 'log_onyl: false'
+        $r = Invoke-Req '/x.aspx'
+        Start-Sleep -Milliseconds 500
+        $ev = Get-EventsSince $mark
+        $ok32 = ($ev | Where-Object { $_.Id -eq 1003 -and (Get-EventText $_) -like '*log_onyl*' }) -and
+            ($ev | Where-Object { $_.Id -eq 1004 -and (Get-EventText $_) -like '*version=*config_errors=1 appsec_check=ok*' })
+        Add-Row '32' 'unknown config key: 1003, 1004 config_errors=1' '1003 1004' $r.code $(if ($ok32) { 'PASS' } else { 'FAIL' }) (($ev | ForEach-Object { $_.Id }) -join ',')
+        foreach ($e in $ev) { Write-Detail "  [32] event $($e.Id) $(Get-EventText $e)" }
+        Write-ConfigBytes $cfgClean; Invoke-Recycle
     }
 
     # ---- 27: CrowdSec restart probe (bounded stop) ----
