@@ -3,6 +3,7 @@
 // the rest is the attacker-controlled data. Nothing here catches exceptions except std::bad_alloc:
 // logic.cpp throws nothing by design, so anything else (std::out_of_range from a bad substr...) is a bug,
 // even though module.cpp would turn it into the failure action.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -21,7 +22,7 @@ enum Target {
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
     kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kHandlerPath,
-    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kTargets
+    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -141,6 +142,30 @@ void Run(uint8_t sel, std::string_view d) {
         Policy loose = PolicyFor(c, std::string(site), std::string(path), false);
         Policy strict = PolicyFor(c, std::string(site), std::string(path), true);
         if ((strict.off && !loose.off) || (strict.log_only && !loose.log_only) || (strict.allow & ~loose.allow)) abort();
+        break;
+    }
+    case kUnsafeAscii: {  // Content-Type LF query NUL body
+        auto [ct, rest] = Split(d, "\n");
+        auto [query, body] = Split(rest, std::string_view("\0", 1));
+        bool bad = UnsafeAscii(std::string(ct), {}, body, query);
+        // Only a byte >= 0x80, raw or as %XX, makes it unsafe.
+        const bool high = std::any_of(d.begin(), d.end(), [](char c) { return static_cast<uint8_t>(c) >= 0x80; });
+        if (bad && !high && d.find('%') == std::string_view::npos) abort();
+        break;
+    }
+    case kJsonCopy: {  // body; bit 0x80: truncated
+        std::string out;
+        if (!JsonCopy("application/json", d, (sel & 0x80) != 0, 2 * d.size(), &out)) abort();  // never over 2x
+        if (out.empty()) break;
+        if (out.size() <= d.size() || out.size() > 2 * d.size()) abort();
+        if (UnsafeStructuredBody("application/json", d, (sel & 0x80) != 0)) abort();  // a refused body has no copy
+        break;
+    }
+    case kSniffBodyType: {  // Content-Type LF body; bit 0x80: truncated
+        auto [ct, body] = Split(d, "\n");
+        const std::string type = SniffBodyType(std::string(ct), body, (sel & 0x80) != 0);
+        // AppSec's parser reads what it is sent as that type.
+        if (!type.empty() && UnsafeStructuredBody(type, body, (sel & 0x80) != 0)) abort();
         break;
     }
     case kLogText: {
