@@ -39,6 +39,10 @@ bool StartsWithI(const std::string& s, const char* prefix) {
     return s.size() >= p.size() && Lower(s.substr(0, p.size())) == p;
 }
 
+bool EndsWith(const std::string& s, std::string_view end) {
+    return s.size() >= end.size() && s.compare(s.size() - end.size(), end.size(), end) == 0;
+}
+
 bool ParseBool(const std::string& v, bool* out) {
     std::string l = Lower(v);
     if (l == "true" || l == "yes" || l == "1") { *out = true; return true; }
@@ -710,18 +714,28 @@ std::string PercentEncodePath(const std::string& utf8) {
     return out;
 }
 
-std::string HandlerPath(const std::string& cooked) {
+bool PathSpellings(const std::string& cooked, std::vector<std::string>* out) {
     static const char* const kExt[] = {".aspx", ".asmx", ".ashx", ".axd", ".svc", ".cshtml", ".vbhtml", ".rem", ".soap",
                                          ".cshtm", ".vbhtm", ".xamlx", ".xoml", ".rules",  // Web Pages, WF/WCF activation
-                                         ".php", ".asp"};   // PHP over FastCGI, classic ASP: same PATH_INFO split
-    for (size_t b = 0, e; (e = cooked.find('/', b)) != std::string::npos; b = e + 1) {
-        std::string seg = Lower(cooked.substr(b, e - b));
-        for (const char* x : kExt) {
-            size_t n = std::char_traits<char>::length(x);
-            if (seg.size() >= n && seg.compare(seg.size() - n, n, x) == 0) return cooked.substr(0, e);
+                                         ".php", ".asp",    // PHP over FastCGI, classic ASP: same PATH_INFO split
+                                         ".dll", ".exe", ".cfm", ".cfc", ".cfml"};  // ISAPI, CGI, ColdFusion
+    const size_t kMax = 5;  // each one is an AppSec call
+    const std::string plain = WithoutCookieless(cooked);
+    out->assign(1, cooked);
+    if (plain != cooked) out->push_back(plain);
+    for (const std::string* p : {&cooked, &plain}) {
+        if (p == &plain && plain == cooked) break;
+        // The last segment has nothing after it.
+        for (size_t b = 0, e; (e = p->find('/', b)) != std::string::npos; b = e + 1) {
+            const std::string seg = Lower(p->substr(b, e - b));
+            if (std::none_of(std::begin(kExt), std::end(kExt), [&seg](const char* x) { return EndsWith(seg, x); })) continue;
+            const std::string cut = p->substr(0, e);
+            if (std::find(out->begin(), out->end(), cut) != out->end()) continue;
+            if (out->size() == kMax) return false;
+            out->push_back(cut);
         }
     }
-    return cooked;  // the last segment has nothing after it
+    return true;
 }
 
 bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8) {

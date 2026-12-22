@@ -803,7 +803,10 @@ private:
         bool badHeader = !allowed(csb::kCheckHeader) && csb::SpoofedAppsecHeader(headers);
         // max_body_bytes 0 asks for no body inspection: logged, never blocked.
         bool badLimit = capped && pol.max_body_bytes && pol.body_limit == csb::BodyLimit::Block;
-        bool localReject = badCharset || badMultipart || badStructure || badEncoding || badType || badLimit;
+        // The paths IIS or ASP.NET may run for this one; AppSec is asked about each.
+        std::vector<std::string> paths;
+        const bool badPath = !csb::PathSpellings(cooked, &paths);
+        bool localReject = badCharset || badMultipart || badStructure || badEncoding || badType || badLimit || badPath;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated and repeated names' values joined as Request.Form and Request.Params join
         // them (the application keeps the original bytes).
@@ -863,17 +866,15 @@ private:
             // sends the cooked path (plus the raw query), also when the first call failed (a client
             // may have made it fail on purpose). A block (403, 431) from any call blocks; otherwise a failure
             // of either call is a failure; otherwise the request is allowed.
-            // ASP.NET also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the
-            // cooked path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
-            const std::string handler = csb::HandlerPath(cooked);
+            // IIS also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the cooked
+            // path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
             bool reached = status != 0;
-            for (const std::string* alt : {&cooked, &handler}) {
-                if (csb::MapStatus(status) == csb::Verdict::Block || badRequest || alt->empty() ||
-                    !csb::NeedsCookedCheck(rawPath, *alt))
+            for (const std::string& alt : paths) {
+                if (csb::MapStatus(status) == csb::Verdict::Block || badRequest || alt.empty() ||
+                    !csb::NeedsCookedCheck(rawPath, alt))
                     continue;
-                if (alt == &handler && handler == cooked) continue;  // already sent
                 csb::RequestInfo rc = ri;
-                rc.uri = csb::PercentEncodePath(*alt) + (rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery));
+                rc.uri = csb::PercentEncodePath(alt) + (rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery));
                 cookedUri = rc.uri;
                 std::string cookedHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, bodyType);
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{inspectLen});
@@ -936,6 +937,7 @@ private:
                     {badStructure, "structured", ": JSON or XML body AppSec cannot parse"},
                     {badCopy, "form_copy", ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"},
                     {badLimit, "body_limit", ": body longer than max_body_bytes (body_limit_action: block)"},
+                    {badPath, "path", ": more handler segments in the path than AppSec is asked about"},
                     {badHeader, "header", ": client sent an X-Crowdsec-Appsec-* header"},
                     {badRequest, "invalid_header", ": appsec request rejected locally (invalid header)"}};
                 std::string reasons = appsecBlock ? "appsec" : "", what;

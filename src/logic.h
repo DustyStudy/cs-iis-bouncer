@@ -252,11 +252,12 @@ bool NeedsCookedCheck(const std::string& rawPath, const std::string& cookedUtf8)
 // "/health%2Fx" is one segment), or a letter some case tables fold and Windows does not (U+0130, the Kelvin sign).
 bool AmbiguousPath(const std::string& rawPath, const std::string& cookedUtf8);
 
-// The cooked path cut right after its first segment ending (ASCII case-insensitive) in an ASP.NET handler
-// extension (.aspx .asmx .ashx .axd .svc .cshtml .vbhtml .rem .soap) when more follows it: ASP.NET runs that
-// handler and reads the rest as PATH_INFO ("/upload.aspx/a" runs /upload.aspx), so rules anchored on the
-// handler's path must see it. Otherwise cookedUtf8 unchanged.
-std::string HandlerPath(const std::string& cookedUtf8);
+// The paths the application may run for a cooked path, so that rules anchored on a path see it: the cooked path; that
+// without its cookieless groups ("/upl/(S(x))oad.aspx" is /upload.aspx to System.Web, see WithoutCookieless); and
+// either one cut right after each segment ending (ASCII case-insensitive) in a handler extension (.aspx, .axd, .php,
+// .dll...) when more follows it: IIS runs that handler and reads the rest as PATH_INFO ("/upload.aspx/a" runs
+// /upload.aspx). False when there are more than 5 (out holds those): no ordinary path has, so a detection.
+bool PathSpellings(const std::string& cookedUtf8, std::vector<std::string>* out);
 
 enum class Verdict { Allow, Block, Failure };
 // Maps the AppSec HTTP status (0 = transport error or timeout) to a verdict. 431 (headers too large

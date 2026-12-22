@@ -21,7 +21,7 @@ enum Target {
     kParseConfig, kToOriginForm, kBuildAppsecHeaders, kEscapeHash, kEscapeNoHash, kIsFormUrlencoded,
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
-    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kHandlerPath,
+    kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kPathSpellings,
     kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType, kTargets
 };
 
@@ -90,11 +90,16 @@ void Run(uint8_t sel, std::string_view d) {
         UnsafeStructuredBody(std::string(ct), body.substr(0, n), true);
         break;
     }
-    case kHandlerPath: HandlerPath(s); break;
+    case kPathSpellings: {
+        std::vector<std::string> out;
+        PathSpellings(s, &out);
+        if (out.empty() || out.size() > 5 || out[0] != s) abort();
+        break;
+    }
     case kPercentEncodePath: PercentEncodePath(s); break;
     case kNeedsCookedCheck: {
         auto [raw, cooked] = Split(d, std::string_view("\0", 1));
-        NeedsCookedCheck(std::string(raw), std::string(cooked));
+        if (NeedsCookedCheck(std::string(raw), std::string(cooked)) && !AmbiguousPath(std::string(raw), std::string(cooked))) abort();
         break;
     }
     case kAmbiguousBodyType: AmbiguousBodyType(s); break;

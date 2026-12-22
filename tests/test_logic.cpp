@@ -178,17 +178,39 @@ int main() {
     CHECK(NeedsCookedCheck("/Telerik.Web.UI.WebResource%u002Eaxd", "/Telerik.Web.UI.WebResource.axd"));
     CHECK(NeedsCookedCheck("/api\\..\\x/handler.axd", "/x/handler.axd"));
     CHECK(NeedsCookedCheck("/a/./b", "/a/b"));
-    // HandlerPath: ASP.NET runs the first handler segment and reads the rest as PATH_INFO.
-    CHECK(HandlerPath("/upload.aspx/a") == "/upload.aspx");
-    CHECK(HandlerPath("/Telerik.Web.UI.WebResource.axd/") == "/Telerik.Web.UI.WebResource.axd");
-    CHECK(HandlerPath("/v1.0/upload.aspx/x/y") == "/v1.0/upload.aspx");
-    CHECK(HandlerPath("/a/B.AsMx/x") == "/a/B.AsMx" && HandlerPath("/s.svc/js") == "/s.svc");
-    CHECK(HandlerPath("/a.ashx/b.aspx/c") == "/a.ashx");
+    // PathSpellings: IIS runs a handler segment and reads the rest as PATH_INFO. Which one depends on what is mapped
+    // on the server ("/x.php/" selects nothing without PHP), so AppSec gets every cut.
+    using Paths = std::vector<std::string>;
+    auto spell = [](const std::string& cooked) {
+        Paths out;
+        return PathSpellings(cooked, &out) ? out : Paths{"over"};
+    };
+    CHECK(spell("/upload.aspx/a") == Paths({"/upload.aspx/a", "/upload.aspx"}));
+    CHECK(spell("/Telerik.Web.UI.WebResource.axd/") == Paths({"/Telerik.Web.UI.WebResource.axd/", "/Telerik.Web.UI.WebResource.axd"}));
+    CHECK(spell("/v1.0/upload.aspx/x/y") == Paths({"/v1.0/upload.aspx/x/y", "/v1.0/upload.aspx"}));
+    CHECK(spell("/a/B.AsMx/x")[1] == "/a/B.AsMx" && spell("/s.svc/js")[1] == "/s.svc");
+    CHECK(spell("/a.ashx/b.aspx/c") == Paths({"/a.ashx/b.aspx/c", "/a.ashx", "/a.ashx/b.aspx"}));
+    CHECK(spell("/x.php/T.axd/z") == Paths({"/x.php/T.axd/z", "/x.php", "/x.php/T.axd"}));
+    CHECK(spell("/T.axd/y.php/z") == Paths({"/T.axd/y.php/z", "/T.axd", "/T.axd/y.php"}));
+    // Four cuts are asked about; a path with more is a detection.
+    CHECK(spell("/a.asp/b.asp/c.asp/d.asp/e").size() == 5 && spell("/a.asp/b.asp/c.asp/d.asp/e.asp/f") == Paths({"over"}));
+    // A cookieless group left in the path: System.Web takes one more out after its native filter did.
+    CHECK(spell("/admin/upl/(S(x))oad.aspx") == Paths({"/admin/upl/(S(x))oad.aspx", "/admin/upload.aspx"}));
+    CHECK(spell("/a/(S(x)F(y-_1))/b.aspx/c") == Paths({"/a/(S(x)F(y-_1))/b.aspx/c", "/a/b.aspx/c", "/a/(S(x)F(y-_1))/b.aspx", "/a/b.aspx"}));
+    CHECK(spell("/(S(x))/a/(S(x))")[1] == "/a");
+    for (const char* x : {"/wiki/Foo_(bar)", "/a/(b)/c", "/f(x)/g", "/(1(x))/a", "/(S(x)", "/(S(x)/a", "/(", "/(S", "/((x))/a", "/p/Do(S(x))c", "/a/b.aspx",
+                          "/x.aspxfoo/y", "/", "", "/a/b/c", "/files/setup.exe", "/example.com/x"})
+        CHECK(spell(x) == Paths({x}));
+    CHECK(Seconds([&] {
+              std::string p;
+              for (int i = 0; i < 100000; ++i) p += "/(S(x)a(y)";
+              spell(p + "/b");
+              spell(std::string(1000000, '(') + "/(" + std::string(1000000, 'a'));
+          }) < 5);
     for (const char* x : {"/x.cshtml/p", "/x.vbhtml/p", "/x.rem/p", "/x.soap/p", "/x.axd/p", "/x.cshtm/p", "/x.vbhtm/p",
-                          "/x.xamlx/p", "/x.xoml/p", "/x.rules/p", "/wp/xmlrpc.php/x", "/a/Default.ASP/x"})
-        CHECK(HandlerPath(x) == std::string(x).substr(0, std::string(x).size() - 2));
-    CHECK(HandlerPath("/a/b.aspx") == "/a/b.aspx" && HandlerPath("/x.aspxfoo/y") == "/x.aspxfoo/y");
-    CHECK(HandlerPath("/") == "/" && HandlerPath("") == "" && HandlerPath("/a/b/c") == "/a/b/c");
+                          "/x.xamlx/p", "/x.xoml/p", "/x.rules/p", "/wp/xmlrpc.php/x", "/a/Default.ASP/x",
+                          "/app/x.dll/a", "/cgi/x.EXE/a", "/x.cfm/a", "/x.cfc/a", "/x.cfml/a"})
+        CHECK(spell(x) == Paths({x, std::string(x).substr(0, std::string(x).size() - 2)}));
     CHECK(!NeedsCookedCheck("/a/b.aspx", "/a/b.aspx"));
     CHECK(!NeedsCookedCheck("/a%2Fb%41%c3%a9", "/a/bA\xC3\xA9"));
     CHECK(NeedsCookedCheck("/a\\b", "/a/b"));  // AppSec must also see the '/' form http.sys routes on
