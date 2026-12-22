@@ -58,6 +58,9 @@ const LONG64 kFailureGapMs = 30000;     // failures further apart than this are 
 // process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
 SRWLOCK g_slotLock = SRWLOCK_INIT;
 csb::BodySlots g_slots;  // guarded by g_slotLock
+SRWLOCK g_slowLock = SRWLOCK_INIT;
+csb::SlowClients g_slowClients;  // guarded by g_slowLock
+volatile LONG g_slowCount = 0;   // clients in it: 0 (the usual case) skips the lock
 const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
 const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
 
@@ -129,6 +132,31 @@ struct BodyReadSlot {
     }
     BodyReadSlot(const BodyReadSlot&) = delete;
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
+};
+
+// One request's AppSec calls, for csb::SlowClients; admitted is false when this client's recent ones timed out.
+struct AppsecTurn {
+    std::string key;
+    bool admitted = true;
+    bool counted = false;
+    csb::SlowClients::Outcome outcome = csb::SlowClients::Outcome::None;
+    explicit AppsecTurn(const std::string& ip) : key(csb::SlotKey(ip, 8)) {
+        if (!g_slowCount) return;
+        SrwExclusive guard(&g_slowLock);
+        admitted = g_slowClients.Admit(key, static_cast<LONG64>(GetTickCount64()), &counted);
+        InterlockedExchange(&g_slowCount, static_cast<LONG>(g_slowClients.Clients()));
+    }
+    ~AppsecTurn() {
+        if (!admitted || (!g_slowCount && outcome != csb::SlowClients::Outcome::TimedOut)) return;
+        SrwExclusive guard(&g_slowLock);
+        try {
+            g_slowClients.Done(key, static_cast<LONG64>(GetTickCount64()), counted, outcome);
+        } catch (...) {  // no memory to track this client
+        }
+        InterlockedExchange(&g_slowCount, static_cast<LONG>(g_slowClients.Clients()));
+    }
+    AppsecTurn(const AppsecTurn&) = delete;
+    AppsecTurn& operator=(const AppsecTurn&) = delete;
 };
 
 // Byte-for-byte widening. WinHTTP narrows header chars through the ANSI code page and fails the
@@ -839,7 +867,13 @@ private:
         DWORD appsecErr = 0;
         bool badRequest = false;  // WinHTTP refused the client's headers
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
-        if (ask && now >= Load64(&g_skipUntil)) {
+        std::optional<AppsecTurn> turn;
+        if (ask && now >= Load64(&g_skipUntil)) turn.emplace(ri.ip);
+        const bool slowClient = turn && !turn->admitted;
+        if (slowClient) {  // the timeout result, without giving AppSec more work
+            timedOut = true;
+            *sentBytes = SIZE_MAX;
+        } else if (turn) {
             // appsec_timeout_ms is one deadline for every AppSec call of this request, both calls included.
             ULONGLONG deadline = GetTickCount64() + g_cfg.appsec_timeout_ms;
             status = CallAndTrack(appsecHeaders, inspect, inspectLen, deadline, false, &badRequest, &timedOut, &appsecErr);
@@ -871,7 +905,11 @@ private:
                 if (csb::MapStatus(cookedStatus) == csb::Verdict::Block || status == 200) status = cookedStatus;
             }
             if (timedOut) *sentBytes = SIZE_MAX;
+            // A missed connect gave AppSec no work, so it does not count against the client, nor for it while others time out.
+            if (timedOut && appsecErr == ERROR_WINHTTP_TIMEOUT) turn->outcome = csb::SlowClients::Outcome::TimedOut;
+            else if (!timedOut && !badRequest) turn->outcome = csb::SlowClients::Outcome::Answered;
         }
+        turn.reset();
         slot.reset();
         const bool appsecBlock = csb::MapStatus(status) == csb::Verdict::Block;
         localReject |= badHeader || badRequest;
@@ -904,7 +942,8 @@ private:
                      (cookedUri.empty() ? std::string() : " cooked_uri=" + csb::LogValue(csb::LogUri(cookedUri, g_cfg.log_query))) +
                      " appsec_status=" + std::to_string(status) +
                      (appsecErr ? " appsec_error=" + std::to_string(appsecErr) : std::string()) +
-                     " appsec_us=" + std::to_string(us) + bodyNote;
+                     " appsec_us=" + std::to_string(us) +
+                     (slowClient ? " appsec=not-asked-after-timeouts-from-this-client" : "") + bodyNote;
         } catch (...) {
         }
         if (readFailure && v != csb::Verdict::Block) return ApplyFailure(ctx, pol, readFailure, detail, appsecBytes, timedOut, id);
