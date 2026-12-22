@@ -396,8 +396,14 @@ Policy PolicyFor(const Config& c, const std::string& site, const std::string& co
     if (pathAmbiguous) {
         // ASP.NET Core routes "/admin/x\..\..\public" (cooked: /public) under /admin: any path override may be meant.
         stricter(resolve([](const Override&) { return false; }));
-        for (const Override& only : c.overrides)
-            if (!only.path.empty()) stricter(resolve([&only](const Override& o) { return &o == &only; }));
+        for (const Override& o : c.overrides) {  // one pass: a client can send such paths at will
+            if (o.path.empty() || (!o.site.empty() && o.site != s)) continue;
+            if (o.has_off) p.off = p.off && o.set.off;
+            if (o.has_failure) p.failure_blocks = p.failure_blocks || o.set.failure_blocks;
+            if (o.has_log_only) p.log_only = p.log_only && o.set.log_only;
+            if (o.has_max_body) p.max_body_bytes = std::max(p.max_body_bytes, o.set.max_body_bytes);
+            if (o.has_body_limit) p.body_limit = std::max(p.body_limit, o.set.body_limit);
+        }
     }
     return p;
 }

@@ -486,7 +486,8 @@ Remove-Variable ProgramData, ProgramFiles -ErrorAction SilentlyContinue
 $wfn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-WeakAce' }, $true)
 $trAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trusted' }, $true)
 $weakAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$weak' }, $true)
-if ($wfn -and $trAst -and $weakAst -and $weakAst.Right.Extent.Text -match '^@\(foreach \(\$d in \$ConfigDir, \(Split-Path \$ConfigDir\)\)' -and $weakAst.Right.Extent.Text -match 'Where-Object \{ Test-WeakAce \$_ \}') {
+# At top level: it must also run when the installer has just created the folder.
+if ($wfn -and $trAst -and $weakAst -and $weakAst -in $ast.EndBlock.Statements -and $weakAst.Right.Extent.Text -match '^@\(foreach \(\$d in \$ConfigDir, \(Split-Path \$ConfigDir\)\)' -and $weakAst.Right.Extent.Text -match 'Where-Object \{ Test-WeakAce \$_ \}') {
     . ([scriptblock]::Create($trAst.Extent.Text + "`n" + $wfn.Extent.Text))
     $ace = { param($sid, $rights, $inh = 'None', $type = 'Allow') # Generic bits (as an inherit-only ACE can hold them) cannot go through FileSystemAccessRule's constructor: a stand-in rule.
         [pscustomobject]@{ IdentityReference = [Security.Principal.SecurityIdentifier]$sid; AccessControlType = [Security.AccessControl.AccessControlType]$type

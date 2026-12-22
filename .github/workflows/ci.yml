@@ -208,7 +208,7 @@ jobs:
     needs: [build, hardening, scripts, secrets]
     permissions:
       contents: read
-    uses: ./.github/workflows/live-test.yml
+    uses: ./.github/workflows/live-test.yml # zizmor: ignore[self-repository] same commit either way; actionlint 1.7.12 rejects $/
     with:
       artifact: crowdsec-iis-bouncer
 

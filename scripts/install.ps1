@@ -340,14 +340,12 @@ Assert-NoLink $ConfigDir
 # off sibling bouncers' services that read their config through an inherited entry. Our config has its own
 # protected ACL, an admin owner and the link checks, which do not depend on the folder's ACL.
 if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
-else {
-    # Others who may delete or rename files there, or the folder itself through its parent, can remove our config (locked or
-    # not): the module then passes everything.
-    $weak = @(foreach ($d in $ConfigDir, (Split-Path $ConfigDir)) {
-        (Get-Acl -LiteralPath $d).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { Test-WeakAce $_ } |
-            ForEach-Object { "$($_.IdentityReference.Value) on $d" } })
-    if ($weak) { throw "These entries let others delete or rename files in $ConfigDir, so they could remove this bouncer's config and turn it off: $($weak -join '; '). Remove them (other bouncers there need only read access) and rerun." }
-}
+# Others who may delete or rename files there, or the folder itself (also a new one) through its parent, can remove our
+# config (locked or not): the module then passes everything.
+$weak = @(foreach ($d in $ConfigDir, (Split-Path $ConfigDir)) {
+    (Get-Acl -LiteralPath $d).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { Test-WeakAce $_ } |
+        ForEach-Object { "$($_.IdentityReference.Value) on $d" } })
+if ($weak) { throw "These entries let others delete or rename files in $ConfigDir, so they could remove this bouncer's config and turn it off: $($weak -join '; '). Remove them (other bouncers there need only read access) and rerun." }
 Assert-NoLink $ConfigDir, $ConfigPath
 # Everything from here to the scheduled task is one transaction: record what exists now, and the catch
 # block below puts back whatever was changed (config bytes, Event Log keys, IIS config, DLLs, hub script).

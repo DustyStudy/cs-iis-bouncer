@@ -1075,6 +1075,8 @@ int main() {
         // ASP.NET Core routes "/admin/x\\..\\..\\public" under /admin although its cooked path is /public.
         CHECK(PolicyFor(t, "s", "/public", false).log_only && !PolicyFor(t, "s", "/public", true).log_only);
         CHECK(!PolicyFor(t, "s", "/health", true).off);
+        Config w = parse("override: site=a; path=/admin; log_only=false; max_body_bytes=9999999\n", 0);
+        CHECK(PolicyFor(w, "b", "/public", true).log_only && PolicyFor(w, "a", "/public", true).max_body_bytes == 9999999);
         Config u = parse("override: path=/\xD0\xB0\xD0\xB4; log_only=false\n", 0);  // Cyrillic, small letters
         CHECK(!PolicyFor(u, "s", "/\xD0\x90\xD0\x94/x", false).log_only);              // capitals
         CHECK(PolicyFor(t, "s", "/health//x", false).off && !PolicyFor(t, "s", "//health/x", false).off);
