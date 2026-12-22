@@ -40,9 +40,10 @@ inline std::string SlotKey(const std::string& ip, unsigned bytes) {
     return std::string(buf) + "/" + std::to_string(bytes * 8);
 }
 
-// The body slots: `total` at once, at most `cap` for one client (key) and 2 * cap for an IPv6 /48 (wide; equal to
-// key for IPv4). As slots run out a client's share shrinks with them, so a few clients at their cap cannot hold
-// every slot; one that holds none may take any free slot, and one alone always reaches its cap.
+// The body slots: `total` at once, at most `cap` for one client (key). Once half of them are taken, at most 2 * cap
+// for an IPv6 /48 (wide; equal to key for IPv4): one host may hold a whole /48, or many customers share it. As slots
+// run out a client's share shrinks with them, so a few clients at their cap cannot hold every slot; one that holds
+// none may take any free slot, and one alone always reaches its cap.
 class BodySlots {
 public:
     enum class Result { Taken, ClientFull, Full };
@@ -50,7 +51,8 @@ public:
     Result Take(const std::string& key, const std::string& wide, unsigned cap, unsigned total) {
         unsigned& own = counts_[key];  // may throw; nothing is counted then
         unsigned* group = wide == key ? nullptr : &counts_[wide];
-        const bool share = Fits(own, cap, total) && (!group || Fits(*group, 2 * int64_t{cap}, total));
+        const bool scarce = (int64_t{total} - used_) * 2 <= total;
+        const bool share = Fits(own, cap, total) && (!group || !scarce || Fits(*group, 2 * int64_t{cap}, total));
         if (share && used_ < total) {
             ++own;
             if (group) ++*group;

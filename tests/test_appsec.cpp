@@ -275,6 +275,16 @@ static void TestBodySlots() {
         CHECK(p.TakeAll("2001:db8:2::1") == 6);
         CHECK(p.Take("192.0.2.1") == Result::Taken);
     }
+    {
+        // Unrelated customers of one mobile carrier or campus share a /48: all served while most slots are free.
+        Pool p{{}, 8, 1000};
+        for (int i = 0; i < 100; ++i) CHECK(p.Take("2001:db8:1:" + std::to_string(i) + "::1") == Result::Taken);
+        // One host rotating its /64s still leaves half of the slots to others.
+        unsigned held = 100;
+        for (int i = 100; i < 1000; ++i) held += p.TakeAll("2001:db8:1:" + std::to_string(i) + "::1");
+        CHECK(held == 500);
+        CHECK(p.TakeAll("192.0.2.1") == 8);
+    }
     // A client alone reaches any configured cap (sites behind a proxy missing from trusted_proxies set it high).
     for (unsigned cap : {1u, 8u, 16u, 24u, 31u, 32u, 1000u}) {
         Pool p{{}, cap, 32};
