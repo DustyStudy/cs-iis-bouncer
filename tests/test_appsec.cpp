@@ -313,18 +313,30 @@ static void TestBodyLimitLog() {
         // Ten harmless long bodies used the minute's events up; another client's is now logged all the same.
         csb::BodyLimitLog log;
         int logged = 0;
-        for (int i = 0; i < 50; ++i) logged += log.ShouldLog("noise", t0 + i, &dropped);
+        for (int i = 0; i < 50; ++i) logged += log.ShouldLog("noise", "a/x", t0 + i, &dropped);
         CHECK(logged == 10);
-        CHECK(log.ShouldLog("other", t0 + 60, &dropped) && dropped == 40);
-        CHECK(!log.ShouldLog("other", t0 + 61, &dropped));
+        CHECK(log.ShouldLog("other", "a/x", t0 + 60, &dropped) && dropped == 40);
+        CHECK(!log.ShouldLog("other", "a/x", t0 + 61, &dropped));
+        // So is the same client's body for another path or host (its padded payload).
+        CHECK(log.ShouldLog("noise", "a/login", t0 + 62, &dropped) && dropped == 1);
+        CHECK(log.ShouldLog("noise", "b/x", t0 + 63, &dropped));
+        CHECK(!log.ShouldLog("noise", "a/login", t0 + 64, &dropped));
         // The next minute starts afresh and reports what was dropped.
-        CHECK(log.ShouldLog("noise", t0 + 60000, &dropped) && dropped == 1);
+        CHECK(log.ShouldLog("noise", "a/x", t0 + 60000, &dropped) && dropped == 1);
+    }
+    {
+        // One client with many paths does not use up the others' events.
+        csb::BodyLimitLog log;
+        int logged = 0;
+        for (int i = 0; i < 1000; ++i) logged += log.ShouldLog("noise", std::to_string(i), t0 + i, &dropped);
+        CHECK(logged == 10);
+        CHECK(log.ShouldLog("other", "a/x", t0 + 2000, &dropped));
     }
     {
         // Many clients cannot flood the log.
         csb::BodyLimitLog log;
         int logged = 0;
-        for (int i = 0; i < 10000; ++i) logged += log.ShouldLog(std::to_string(i), t0 + i, &dropped);
+        for (int i = 0; i < 10000; ++i) logged += log.ShouldLog(std::to_string(i), "a/x", t0 + i, &dropped);
         CHECK(logged == 100);
     }
 }

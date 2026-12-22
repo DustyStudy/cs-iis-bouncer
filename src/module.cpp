@@ -132,10 +132,10 @@ struct BodyReadSlot {
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
 };
 
-bool ShouldLogBodyLimit(const std::string& ip, LONG64 now, LONG* suppressed) {
+bool ShouldLogBodyLimit(const std::string& ip, const std::string& path, LONG64 now, LONG* suppressed) {
     const std::string key = csb::SlotKey(ip, 6);  // one IPv6 host may hold many /64s
     SrwExclusive guard(&g_bodyLimitLock);
-    return g_bodyLimitLog.ShouldLog(key, now, suppressed);
+    return g_bodyLimitLog.ShouldLog(key, path, now, suppressed);
 }
 
 // Byte-for-byte widening. WinHTTP narrows header chars through the ANSI code page and fails the
@@ -893,7 +893,7 @@ private:
                 InterlockedIncrement64(&g_count.bodyPartial);
                 LONG dropped = 0;
                 try {
-                    if (pol.body_limit != csb::BodyLimit::Pass && ShouldLogBodyLimit(ri.ip, now, &dropped))
+                    if (pol.body_limit != csb::BodyLimit::Pass && ShouldLogBodyLimit(ri.ip, ri.host + rawPath, now, &dropped))
                         Log(EVENTLOG_WARNING_TYPE, kEvBodyLimit,
                             "body longer than max_body_bytes; only the start was inspected, request passed" + Suppressed(dropped) + where() +
                                 " inspected_bytes=" + std::to_string(bodyLen) +

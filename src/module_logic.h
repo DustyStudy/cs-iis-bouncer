@@ -88,25 +88,26 @@ private:
     unsigned used_ = 0;
 };
 
-// Event 1006: the first kAny of a minute, then only the first of each client, up to kTotal, so one client's
-// harmless long bodies cannot hide another client's.
+// Event 1006: the first kAny of a minute, then only the first of each client and path (host and path), up to kAny
+// paths of one client and kTotal in all, so harmless long bodies cannot hide another client's or another path's.
+// shortcut: a client that uses kAny paths first still hides its next one, body_limit_action block refuses it.
 class BodyLimitLog {
 public:
     static constexpr int64_t kWindowMs = 60000;
     static constexpr unsigned kAny = 10, kTotal = 100;
 
-    bool ShouldLog(const std::string& key, int64_t now, long* suppressed) {
+    bool ShouldLog(const std::string& client, const std::string& path, int64_t now, long* suppressed) {
         *suppressed = 0;
         if (now - start_ >= kWindowMs) {
             start_ = now;
             logged_ = 0;
-            clients_.clear();
+            paths_.clear();
         }
-        if (logged_ >= kAny && (logged_ >= kTotal || clients_.count(key))) {
+        if (logged_ >= kTotal || (logged_ >= kAny && (paths_[client].size() >= kAny || paths_[client].count(path)))) {
             ++suppressed_;
             return false;
         }
-        clients_.insert(key);  // at most kTotal
+        paths_[client].insert(path);  // at most kTotal
         ++logged_;
         *suppressed = suppressed_;
         suppressed_ = 0;
@@ -114,7 +115,7 @@ public:
     }
 
 private:
-    std::unordered_set<std::string> clients_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> paths_;  // by client
     int64_t start_ = 0;
     unsigned logged_ = 0;
     long suppressed_ = 0;
