@@ -14,7 +14,7 @@ At first boot `user_data` pulls `setup.ps1` from the bucket and runs it as SYSTE
 with ASP.NET 4.x and WCF HTTP Activation, the ASP.NET Core 10 Hosting Bundle (SHA512 from Microsoft's
 release metadata), adds a self-signed cert and an HTTPS binding, installs CrowdSec 1.8.3 from the
 GitHub MSI (SHA256-checked), the `appsec-virtual-patching`, `appsec-generic-rules` and
-`appsec-crs-inband` collections, the test rules in `appsec/` (T-JSON, T-XML, T-CMD, T-SQLI) and
+`appsec-crs-inband` collections, the test rules in `appsec/` (T-JSON, T-XML, T-CMD, T-SQLI, T-SCAN) and
 an AppSec listener on `127.0.0.1:7422` (`appsec-default`, `crs-inband`, `custom/cs-proof`), then runs
 `scripts/install.ps1 -Enforce`, writes `default.aspx` and `bitness.aspx`, deploys the test apps,
 smoke-tests each one, and finally writes `C:\cs-proof\done.txt`. Log: `C:\cs-proof\setup.log`.
@@ -28,7 +28,7 @@ Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `ap
 | `/core/home/json`, `/core/home/form`, `/core/min` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
 | `/mvc5/home/json` | CsMvc5 (x64, .NET 4) | classic MVC 5 (App_Code compiled at runtime) |
 
-`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 32) against
+`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 35) against
 `http://localhost` on the instance, including the tests that change the bouncer config, the AppSec
 body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSec, and restores all of
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the

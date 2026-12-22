@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Runs the live tests (blocks 0-32) on the proof instance.
+  Runs the live tests (blocks 0-35) on the proof instance.
 .DESCRIPTION
   Sends every request to http://localhost (no laptop proxy in the way), reads the bouncer's events that each
   request produced, and prints one compact PASS/FAIL/OBSERVE/SKIP table (small enough for SSM's 24,000-char
@@ -300,8 +300,14 @@ try {
     Write-Detail "curl: $(Invoke-Native curl.exe '-V')"
     Write-Detail "cscli: $(Invoke-Native "$env:ProgramFiles\CrowdSec\cscli.exe" 'version')"
     Wait-AppsecReady
-    # install.ps1 writes ban; most tests below were written for passthrough (23b tests ban).
-    Set-BouncerConfig @{ appsec_failure_action = 'passthrough' }
+    # ---- 33: the config as install.ps1 -Enforce wrote it, so before the first change to it ----
+    if (Test-Block @('33a', '33b')) {
+        Test-Req '33a' 'new -Enforce config: a body over 64 KB blocked' '/params.ashx' POST @($form) (New-Body 'x-70k.txt' ('a=' + ('x' * 70000))) -Want 403 -EventId 1000 -EventText 'reason=body_limit'
+        Test-Req '33b' 'no FP: a 2 KB form with that config' '/params.ashx' POST @($form) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
+    }
+
+    # install.ps1 -Enforce writes ban and block; most tests below were written for passthrough and log (23b tests ban, 29b block).
+    Set-BouncerConfig @{ appsec_failure_action = 'passthrough'; body_limit_action = 'log' }
 
     $jsonHit = New-Body 'json-hit.json' '{"VMwareSSOToken":"saml2"}'
     $jsonOk = New-Body 'json-ok.json' '{"VMwareSSOToken":"ok"}'
@@ -309,13 +315,16 @@ try {
     $any = New-Body 'any.txt' 'x=1'
 
     # ---- Baseline ----
-    if (Test-Block @('0a', '0b', '0c', '0d', '0e')) {
+    if (Test-Block @('0a', '0b', '0c', '0d', '0e', '0f', '0g')) {
         Test-Req '0a' 'x.aspx plain' '/x.aspx' -Want 200 -NoBlockEvent
         Test-Req '0b' 'x.aspx XSS query' $XssQuery -Want 403 -EventId 1000
         Stop-CrowdSec
         Test-Req '0c' 'XSS GET, CrowdSec stopped (passthrough)' $XssQuery -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
         Test-Req '0d' 'CrowdSec stopped: 20 KB form fails closed' '/params.ashx' POST @($form) (New-Body 'x-20k.txt' ('a=' + ('x' * 20000))) -Want 403 -EventId 1002 -EventText 'over 16 KiB (fails closed)' -Fresh -MaxUs $max200
         Test-Req '0e' 'CrowdSec stopped: 2 KB form passes' '/params.ashx' POST @($form) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
+        # The decoded path differs, which means a second AppSec call: a stopped engine must not look like a slow one.
+        Test-Req '0f' 'CrowdSec stopped: GET /./x.aspx passes' '/./x.aspx' -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
+        Test-Req '0g' 'CrowdSec stopped: the next small GET passes' '/x.aspx' -Want 200 -NoBlockEvent
         Start-CrowdSec
     }
 
@@ -571,10 +580,17 @@ try {
     }
 
     # ---- 29: a body longer than max_body_bytes is never passed silently ----
-    if (Test-Block @('29a', '29b', '29c', '29d')) {
+    if (Test-Block @('29a', '29b', '29c', '29d', '29e')) {
         $pad = New-Body 'pad-4k.txt' ('a=' + ('x' * 4000) + '&cmd=whoami')
-        Set-BouncerConfig @{ max_body_bytes = 1024 }
+        Set-BouncerConfig @{ max_body_bytes = 1024; body_limit_action = 'log' }
         Test-Req '29a' 'body over the limit: passed, event 1006' '/params.ashx' POST @($form) $pad -Want 200 -EventId 1006 -EventText 'inspected_bytes=1024 content_length='
+        # More than the ten events a minute, all for one path: the first one for another path is still logged.
+        $mark = Get-Watermark
+        foreach ($n in 1..12) { [void](Invoke-Req '/params.ashx' POST @($form) $pad) }
+        Start-Sleep -Milliseconds 300
+        $noise = @(Get-EventsSince $mark | Where-Object { $_.Id -eq 1006 }).Count
+        Test-Req '29e' 'event 1006 for another path after 12 bodies' '/x.aspx' POST @($form) $pad -Want 200 -EventId 1006 -EventText 'uri="/x.aspx"'
+        Set-LastRow ($noise -le 10) "$noise events for the 12"
         Set-BouncerConfig @{ body_limit_action = 'block' }
         Test-Req '29b' 'body_limit_action block' '/params.ashx' POST @($form) $pad -Want 403 -EventId 1000 -EventText 'reason=body_limit'
         Test-Req '29c' 'no FP: a body under the limit' '/params.ashx' POST @($form) $any -Want 200 -NoBlockEvent
@@ -582,16 +598,66 @@ try {
         Set-BouncerConfig @{ body_limit_action = 'log'; max_body_bytes = 65536 }
     }
 
+    # ---- 34: v0.5.0: names, headers, paths and bodies that AppSec used to read in another way than the application ----
+    # Observe: whether http.sys, IIS or CRS lets the request through was not proven.
+    if (Test-Block @(97..122 | ForEach-Object { "34$([char]$_)" })) {
+        $noType = 'Content-Type:'  # curl then sends none
+        Test-Req '34a' 'JSON without a Content-Type' '/params.ashx' POST @($noType) $jsonHit -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34b' 'no FP: harmless JSON without a Content-Type' '/params.ashx' POST @($noType) $jsonOk -Want 200 -NoBlockEvent
+        $bom = Join-Path $Bodies 'json-bom.json'
+        [IO.File]::WriteAllBytes($bom, [byte[]](0xEF, 0xBB, 0xBF) + [IO.File]::ReadAllBytes($jsonHit))
+        Test-Req '34c' 'the same with a UTF-8 byte-order mark' '/params.ashx' POST @($noType) $bom -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34d' 'harmless JSON as text/plain' '/params.ashx' POST @('Content-Type: text/plain') $jsonOk -Want 200 -Observe
+        Test-Req '34e' 'payload in the Content-Type, body {}' '/params.ashx' POST @('Content-Type: lane32/x') (New-Body 'json-empty.json' '{}') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34f' 'payload in Keep-Alive' '/x.aspx' -Headers @('Keep-Alive: lane32') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34g' 'no FP: Keep-Alive: timeout=5, empty Accept' '/x.aspx' -Headers @('Keep-Alive: timeout=5', 'Accept;') -Want 200 -NoBlockEvent
+        Test-Req '34h' 'rule on the name of an empty header' '/x.aspx' -Headers @('X-Lane33;') -Want 403 -EventId 1000 -Observe
+        Test-Req '34i' 'Params join of two cookies, no query' '/params.ashx' -Headers @('Cookie: id=lane28; id=join') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34j' 'no FP: two cookies, no query' '/params.ashx' -Headers @('Cookie: a=1; b=2') -Want 200 -NoBlockEvent
+        Test-Req '34k' 'join not split by a U+0130 name' '/params.ashx?id=lane28&%C4%B0d=junk&id=join' -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34l' 'join of pairs without a name' '/params.ashx?lane28&join' -Want 403 -EventId 1000 -Observe
+        Test-Req '34m' 'indexed name cmd[0]' '/params.ashx' POST @($form) (New-Body 'cmd-index.txt' 'cmd[0]=whoami') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34n' 'no FP: cmd[0]=ls' '/params.ashx' POST @($form) (New-Body 'cmd-index-ok.txt' 'cmd[0]=ls') -Want 200 -NoBlockEvent
+        Test-Req '34o' 'second handler segment /x.php/lane28.axd/z' '/x.php/lane28.axd/z' -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34p' 'more handler segments than AppSec is asked about' '/a.asp/b.asp/c.asp/d.asp/e.asp/f' -Want 403 -EventId 1000 -EventText 'reason=path'
+        Test-Req '34q' 'no FP: PATH_INFO and parentheses' '/params.ashx/Foo_(bar)?id=1' -Want '!403' -NoBlockEvent
+        Test-Req '34r' 'XML with a stray end tag after the root' '/Svc.svc' POST @('Content-Type: application/xml') (New-Body 'xml-tail.xml' '<Item><x>saml2</x></Item><!--x--></z>') -Want 403 -EventId 1000 -EventText 'reason=structured'
+        Test-Req '34s' 'no FP: XML with a comment after the root' '/Svc.svc' POST @('Content-Type: application/xml') (New-Body 'xml-tail-ok.xml' '<Item><x>ok</x></Item><!-- end -->') -Want '!403' -NoBlockEvent
+        Test-Req '34t' 'us-ascii form with %FF' '/params.ashx' POST @("$form; charset=us-ascii") (New-Body 'ascii-ff.txt' 'a=%3C%FFphp') -Want 403 -EventId 1000 -EventText 'reason=charset'
+        Test-Req '34u' 'no FP: utf-8 form with %C3%A9' '/params.ashx' POST @("$form; charset=utf-8") (New-Body 'utf8-e9.txt' 'a=%C3%A9') -Want 200 -NoBlockEvent
+        Test-Req '34v' 'JSON name whose value is {}' '/core/home/json' POST @('Content-Type: application/json') (New-Body 'json-name.json' '{"VMwareSSOToken":"ok","p":{"$lane32":{}}}') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '34w' 'no FP: JSON with [] and {}' '/core/home/json' POST @('Content-Type: application/json') (New-Body 'json-name-ok.json' '{"VMwareSSOToken":"ok","tags":[],"p":{}}') -Want 200 -NoBlockEvent
+        Test-Req '34x' 'method post, cmd=whoami' '/core/home/form' post @($form) (New-Body 'cmd-hit.txt' 'cmd=whoami') -Want 403 -EventId 1000 -EventText 'verb="post"' -Observe
+        Test-Req '34y' 'method post, cmd=ls' '/core/home/form' post @($form) (New-Body 'cmd-ok.txt' 'cmd=ls') -Want 200 -Observe
+        Test-Req '34z' 'GET, Content-Length: 00, charset ibm037' '/x.aspx' -Headers @('Content-Length: 00', 'Content-Type: a/b; charset=ibm037') -Want '403|400' -Observe
+    }
+
+    # ---- 35: the names added for AppSec stay within its 1000 arguments (too_many_args would block) ----
+    if (Test-Block @('35a', '35b')) {
+        Set-BouncerConfig @{ appsec_timeout_ms = 5000 }  # many arguments are slow to inspect
+        $grid = 'token=1&Id=5' + (-join (0..498 | ForEach-Object { "&Lines[$_].Qty=1" }))
+        Test-Req '35a' '501-field grid, Id also in the query' '/params.ashx?Id=5' POST @("$form", 'Cookie: token=1') (New-Body 'grid.txt' $grid) -Want 200 -Observe
+        $map = '{' + ((1..1001 | ForEach-Object { "`"u$_@example.com`":[]" }) -join ',') + '}'
+        Test-Req '35b' 'JSON map of 1001 e-mail names with []' '/params.ashx' POST @('Content-Type: application/json') (New-Body 'json-map.json' $map) -Want 200 -Observe
+        Set-BouncerConfig @{ appsec_timeout_ms = 200 }
+    }
+
     # ---- 30-32: overrides, trusted proxies, config errors. Each adds lines, then the file is put back. ----
     $cfgClean = [IO.File]::ReadAllBytes($BouncerCfg)
-    if (Test-Block @('30a', '30b', '30c', '30d', '30e', '30f')) {
-        Add-BouncerConfig 'override: path=/params.ashx; log_only=true', 'override: site=Default Web Site; path=/x.aspx; off=true'
+    if (Test-Block @('30a', '30b', '30c', '30d', '30e', '30f', '30g', '30h', '30i', '30j')) {
+        Add-BouncerConfig 'override: path=/params.ashx; log_only=true', 'override: site=Default Web Site; path=/x.aspx; off=true', 'override: path=/health; off=true'
         Test-Req '30a' 'override log_only on one path' "/params.ashx?$hpp" -Want 200 -EventId 1001
         Test-Req '30b' 'other paths still enforce' "/core/home/form?$hpp" -Want 403 -EventId 1000
         Test-Req '30c' '/./params.ashx does not get the override' "/./params.ashx?$hpp" -Want 403 -EventId 1000
         Test-Req '30d' 'override off: not inspected' $XssQuery -Want 200 -NoBlockEvent
         Test-Req '30f' '//params.ashx does not get the override' "//params.ashx?$hpp" -Want 403 -EventId 1000
         Test-Req '30e' '/%2e/x.aspx does not get off' "/%2e$XssQuery" -Want '403|400|404'
+        # /health does not exist: anything but 403 without an event means the module let the request through.
+        $xss = $XssQuery.Substring($XssQuery.IndexOf('?'))
+        Test-Req '30g' 'override kept for ;jsessionid and %2F below it' "/health/a%2Fb;jsessionid=1$xss" -Want '!403' -NoBlockEvent
+        Test-Req '30h' '/health/..;/ does not get off' "/health/..;/x.aspx$xss" -Want 403 -EventId 1000
+        Test-Req '30i' '/health%2Fx does not get off' "/health%2Fx$xss" -Want 403 -EventId 1000
+        Test-Req '30j' '/health2 does not get off' "/health2/a$xss" -Want 403 -EventId 1000
         Write-ConfigBytes $cfgClean; Invoke-Recycle
     }
     if (Test-Block @('31a', '31b')) {

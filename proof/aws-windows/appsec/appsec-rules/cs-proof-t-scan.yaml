@@ -1,0 +1,14 @@
+name: custom/t-scan
+description: "T-SCAN: live-test rules for block 34: a header value, a header name, a JSON member name and a path"
+seclang_rules:
+  - SecRule REQUEST_HEADERS "@contains lane32" "id:9021,phase:2,deny,status:403,log,msg:'T-HEADER'"
+  - SecRule REQUEST_HEADERS_NAMES "@rx (?i)^x-lane33$" "id:9022,phase:2,deny,status:403,log,msg:'T-HEADER-NAME'"
+  - SecRule ARGS_NAMES "@contains $lane32" "id:9023,phase:2,deny,status:403,log,msg:'T-NAME'"
+  - SecRule REQUEST_FILENAME "@endsWith /lane28.axd" "id:9024,phase:2,deny,status:403,log,msg:'T-PATH'"
+labels:
+  type: exploit
+  service: http
+  confidence: 3
+  spoofable: 0
+  behavior: "http:exploit"
+  label: "cs-iis-bouncer live test T-SCAN"
