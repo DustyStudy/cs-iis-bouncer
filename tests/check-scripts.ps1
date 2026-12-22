@@ -77,7 +77,7 @@ else {
 # 4. install.ps1's ConvertTo-LogOnlyFalse (-Enforce on a kept config) and Assert-PeDll (source DLL check).
 $fns = @{}
 foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
-    'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer') {
+    'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -243,10 +243,10 @@ $leaks = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Languag
     $n.PipelineElements[0].Extent.Text -match '\$ConfigPath\)|\$(key|fileKey|cfgKey|prevText|prevConfig|text)\b' }, $true) | ForEach-Object { $_.Extent.Text })
 if (-not $leaks) { 'ok   install.ps1 pipes no config text or key into a cmdlet' } else { $fail++; "FAIL install.ps1 pipes config text or the key (Module Logging records it): $($leaks -join ' ;; ')" }
 # The parent of the bouncers folder may have been created by a user after the first owner check: checked again after New-Item.
-$ni = $iText.IndexOf('New-Item -ItemType Directory -Force $ConfigDir')
+$ni = $iText.IndexOf("`nNew-LockedDirectory `$ConfigDir")
 $po = $iText.LastIndexOf("Assert-TrustedOwner (Split-Path `$ConfigDir) 'folder'")
 if ($ni -ge 0 -and $po -gt $ni -and $iText.LastIndexOf('Assert-NoLink (Split-Path $ConfigDir)') -gt $ni) { 'ok   install.ps1 checks the config folder''s parent again after creating it' }
-else { $fail++; 'FAIL install.ps1 must check the owner and links of the config folder''s parent after New-Item' }
+else { $fail++; 'FAIL install.ps1 must check the owner and links of the config folder''s parent after New-LockedDirectory' }
 # Both scripts find ProgramData, Program Files and Windows as the module and IIS do, not from a changeable environment
 # (an elevated admin's HKCU\Environment overrides ProgramFiles: the SYSTEM hub task would run a script from where it points).
 $savedPd = $env:ProgramData; $savedPf = $env:ProgramFiles
@@ -381,14 +381,51 @@ $stopIf = $uText -match '(?m)^if \(\$wasUp[^\r\n]*\$delDlls[^\r\n]*\) \{' -and $
 if ($stopIf -and $uText -match '\$delDlls = @\(if \(-not \$registered\) \{ \$dlls \}\)' -and $uText -match '\$paths = @\(\$InstallDir\) \+ \$delDlls ') {
     'ok   uninstall.ps1 keeps the DLLs while the module is registered'
 } else { $fail++; 'FAIL uninstall.ps1 must delete DLLs and stop IIS only via $delDlls (empty when $registered)' }
-# install.ps1 replaces the bouncers folder's ACL only when it created the folder (siblings keep their access).
-$lockDir = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^Set-LockedAcl \$ConfigDir -Directory$' }, $true)
-$cond = $false
-for ($p = $lockDir.Parent; $lockDir -and $p; $p = $p.Parent) {
-    if ($p -is [System.Management.Automation.Language.IfStatementAst] -and $p.Clauses[0].Item1.Extent.Text -match '^-not \$dirExisted$') { $cond = $true }
+# install.ps1 creates the bouncers folder with its locked ACL in one call (a user could open or swap one that is locked later),
+# and leaves the ACL of an existing folder alone (siblings keep their access).
+if (-not $fns['New-LockedDirectory']) { }  # reported above
+elseif ($iText -match 'Set-(Locked)?Acl[^\r\n]*\$ConfigDir\b' -or $iText -match 'New-Item[^\r\n]*\$ConfigDir(?!\))') { $fail++; 'FAIL install.ps1 must create the bouncers folder only with New-LockedDirectory, and never replace its ACL' }
+else {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "ld-$([guid]::NewGuid())"
+    New-Item -ItemType Directory "$tmp\old" | Out-Null
+    $old = (Get-Acl -LiteralPath "$tmp\old").Sddl
+    New-LockedDirectory "$tmp\old"
+    if ((Get-Acl -LiteralPath "$tmp\old").Sddl -ceq $old) { 'ok   New-LockedDirectory keeps the ACL of an existing folder' } else { $fail++; 'FAIL New-LockedDirectory changed the ACL of an existing folder' }
+    if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        New-LockedDirectory "$tmp\new"
+        $a = Get-Acl -LiteralPath "$tmp\new"
+        $ids = @($a.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { "$($_.IdentityReference.Value) $([int]$_.InheritanceFlags)" } | Sort-Object)
+        if ($a.AreAccessRulesProtected -and ($ids -join ',') -eq 'S-1-5-18 3,S-1-5-32-544 3,S-1-5-32-568 0' -and
+            $a.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') { 'ok   New-LockedDirectory creates the folder with the locked ACL' }
+        else { $fail++; "FAIL New-LockedDirectory ACL: owner $($a.Owner), rules $($ids -join ',')" }
+    } elseif ($env:GITHUB_ACTIONS) { $fail++; 'FAIL New-LockedDirectory ACL check skipped: the CI runner is not elevated' }
+    else { 'skip New-LockedDirectory ACL check (not elevated)' }
+    Remove-Item -LiteralPath $tmp -Recurse
 }
-if ($cond) { 'ok   install.ps1 locks the bouncers folder only if it created it' }
-else { $fail++; 'FAIL install.ps1: Set-LockedAcl $ConfigDir -Directory must run only if -not $dirExisted' }
+# A user with write rights on an EMPTY folder can turn it into a junction in place. An open file in it prevents that, and its real path shows
+# that no link was in the way. The folder is under the repo: the runner's TEMP is an 8.3 path, which fsutil spells out.
+if ($fns['Open-FolderAnchor']) {
+    $Fsutil = Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'
+    $tmp = Join-Path $root "tests\anchor-$([guid]::NewGuid())"
+    New-Item -ItemType Directory "$tmp\pd\cs\bouncers", "$tmp\elsewhere" | Out-Null
+    cmd /c "mklink /J `"$tmp\pd\cs\link`" `"$tmp\elsewhere`"" | Out-Null
+    cmd /c "mklink /J `"$tmp\moved`" `"$tmp\pd`"" | Out-Null
+    $got = foreach ($c in @("$tmp\pd", 'bouncers'), @("$tmp\pd", 'link'), @("$tmp\moved", 'bouncers')) {
+        $ProgramData = $c[0]; $dir = Join-Path $ProgramData "cs\$($c[1])"
+        try {
+            $h = Open-FolderAnchor $dir
+            $held = @(Get-ChildItem -LiteralPath $dir -Force).Count
+            $moved = try { [IO.Directory]::Move($dir, "$dir-m"); 'renamed' } catch { 'stays' }
+            $h.Dispose(); "$held $moved"
+        } catch { 'refused' }
+        @(Get-ChildItem -LiteralPath $dir -Force).Count
+    }
+    if (($got -join ',') -eq '1 stays,0,refused,0,1 stays,0') { 'ok   Open-FolderAnchor holds a real folder in place, refuses one behind a link and leaves no file' }
+    else { $fail++; "FAIL Open-FolderAnchor (real, junction, ProgramData moved with a junction): $($got -join ',')" }
+    cmd /c "rmdir `"$tmp\pd\cs\link`" `"$tmp\moved`""
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+    Remove-Variable ProgramData
+}
 # uninstall.ps1's appcmd removals fail when the entry is absent; 5.1 + Stop throws on their stderr outside a try.
 $uAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\uninstall.ps1'), [ref]$null, [ref]$null)
 $uCalls = @($uAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$AppCmd' }, $true))
@@ -442,6 +479,11 @@ $restore = @($calls | Where-Object { $_.Extent.Text -match '^Invoke-AppCmd resto
 if ($tx -and $tx.Finally -and $restore.Count -eq 1 -and $tx.Finally.Extent.StartOffset -lt $restore[0].Extent.StartOffset -and
     $tx.Finally.Extent.EndOffset -gt $restore[0].Extent.EndOffset) { 'ok   install.ps1 rolls back in finally (also on Ctrl+C)' }
 else { $fail++; 'FAIL install.ps1: the rollback must be in the transaction''s finally block' }
+# The bouncers folder is anchored before the transaction touches it and until the rollback has deleted what it wrote there.
+if ($tx -and $tx.Body.Statements[0].Extent.Text -eq '$anchor = Open-FolderAnchor $ConfigDir' -and
+    $iText.IndexOf('$anchor.Dispose()') -gt $iText.IndexOf('[IO.File]::Delete($ConfigPath)') -and $iText.IndexOf('$anchor.Dispose()') -lt $tx.Finally.Extent.EndOffset -and
+    $iText.IndexOf('$anchor.Dispose()') -eq $iText.LastIndexOf('$anchor.Dispose()')) { 'ok   install.ps1 anchors the bouncers folder for the whole transaction and rollback' }
+else { $fail++; 'FAIL install.ps1 must open the folder anchor as the transaction''s first step and close it after the rollback' }
 # ARM64 runs x64 PowerShell emulated: the native CPU (registry) must be AMD64, checked before any file is touched.
 $a = $iText.IndexOf('.PROCESSOR_ARCHITECTURE')
 if ($a -ge 0 -and $a -lt $iText.IndexOf('Assert-PeDll $t.src') -and $iText -match "\`$osArch -ne 'AMD64'\) \{ throw") { 'ok   install.ps1 refuses non-x64 Windows' }

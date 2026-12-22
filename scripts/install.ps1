@@ -330,18 +330,38 @@ function Get-LockedAcl([switch]$Directory) {
     }
     $acl
 }
-$dirExisted = Test-Path -LiteralPath $ConfigDir
-New-Item -ItemType Directory -Force $ConfigDir | Out-Null
+# Created with the locked ACL in one call: locked a moment later, a user could already hold it open or have made it a junction.
+# A folder that already exists (CrowdSec or another bouncer made it) is left as it is: replacing its ACL would cut off
+# sibling bouncers' services that read their config through an inherited entry. Our config has its own protected ACL,
+# an admin owner and the link checks, which do not depend on the folder's ACL.
+function New-LockedDirectory([string]$Path) {
+    $acl = Get-LockedAcl -Directory
+    if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]$Path, $acl) }
+    else { [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null }
+}
+# Keeps a folder where it is until the returned handle closes: anyone who may write to an EMPTY folder can turn it into a junction,
+# but not while a file is in it, and it cannot be renamed while one is open. fsutil gives the file's real path (without the
+# drive), which shows that no link led elsewhere; a check of the folder alone would be out of date at once.
+function Open-FolderAnchor([string]$Dir) {
+    $f = Join-Path $Dir "crowdsec-iis-bouncer-$([guid]::NewGuid()).lock"
+    $real = $f
+    $pd = Get-Item -LiteralPath $ProgramData -Force
+    if ($pd.Attributes -band [IO.FileAttributes]::ReparsePoint) { $real = [string]@($pd.Target)[0] + $f.Substring($ProgramData.Length) }  # an admin moved ProgramData
+    $h = New-Object IO.FileStream($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+    try {
+        $at = @(& $Fsutil hardlink list $f | Where-Object { $_ })
+        $elsewhere = @([IO.Directory]::GetLogicalDrives() | Where-Object { $_[0] -ne $real[0] -and [IO.File]::Exists($_.Substring(0, 2) + $real.Substring(2)) })
+        if ($at.Count -ne 1 -or $at[0] -ine $real.Substring(2) -or $elsewhere) { throw "$Dir is behind a link or junction (a file created in it is at '$($at -join "', '")'); remove the link and rerun." }
+    } catch { $h.Dispose(); throw }
+    $h
+}
+if (-not (Test-Path -LiteralPath (Split-Path $ConfigDir))) { New-Item -ItemType Directory -Force (Split-Path $ConfigDir) | Out-Null }
+New-LockedDirectory $ConfigDir
 # Again: a user may have created the folder, or its missing parent, since the first check. Ours are owned by Administrators.
 Assert-NoLink (Split-Path $ConfigDir)
 Assert-TrustedOwner (Split-Path $ConfigDir) 'folder'
 Assert-TrustedOwner $ConfigDir 'folder'
-# Links are checked right before each Set-LockedAcl: Set-Acl follows a link swapped in after an earlier check.
 Assert-NoLink $ConfigDir
-# A folder that already existed (CrowdSec or another bouncer made it) keeps its ACL: replacing it would cut
-# off sibling bouncers' services that read their config through an inherited entry. Our config has its own
-# protected ACL, an admin owner and the link checks, which do not depend on the folder's ACL.
-if (-not $dirExisted) { Set-LockedAcl $ConfigDir -Directory }
 # Others who may delete or rename files there, or the folder itself (also a new one) through its parent, can remove our
 # config (locked or not): the module then passes everything.
 $weak = @(foreach ($d in $ConfigDir, (Split-Path $ConfigDir)) {
@@ -488,9 +508,12 @@ $bouncerAdded = $configTouched = $evTouched = $backedUp = $dllsTouched = $hubTou
 $installDirExisted = $true  # until step 3 looks: the rollback removes the folder only if this run created it
 $iisStopped = $false
 $iisDown = $null
+$anchor = $null
 $installed = $false
 $failed = @()
 try {
+    $anchor = Open-FolderAnchor $ConfigDir  # until the rollback is over: every step below goes through this folder's path
+    Assert-TrustedOwner $ConfigDir 'folder'
     # 2. Config (kept if it already exists).
     $text = $null
     if ($configExisted) {
@@ -800,6 +823,7 @@ exit `$failed
             if ($LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
         }
     }
+    if ($anchor) { $anchor.Dispose() }
     if ($iisStopped) {
         # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
         Start-Service $iisUp -ErrorAction SilentlyContinue
