@@ -1,11 +1,16 @@
 @echo off
 rem Builds x64 and x86 DLLs (static CRT) and runs the unit tests. Output: out\x64, out\x86.
+rem build.cmd x64 or build.cmd x86 builds and tests only that one, so the two can run at the same time.
 setlocal
+set ARCHS=x64 x86
+if not "%~1"=="" (
+  set ARCHS=%~1
+  if not "%~1"=="x64" if not "%~1"=="x86" (echo Usage: build.cmd [x64 ^| x86] & exit /b 1)
+)
 set ROOT=%~dp0
 for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSDIR=%%i
 if not defined VSDIR (echo Visual Studio C++ build tools not found & exit /b 1)
-call :build x64 || exit /b 1
-call :build x86 || exit /b 1
+for %%a in (%ARCHS%) do call :build %%a || exit /b 1
 echo Build OK
 exit /b 0
 
