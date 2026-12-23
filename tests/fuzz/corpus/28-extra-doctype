@@ -1,0 +1,4 @@
+text/plain
+
+
+<!DOCTYPE r PUBLIC 'a' "b" [<!ENTITY % c 'd'><!ENTITY e 'f&#60;'><!ATTLIST r g CDATA 'h'>]><r>&e;</r>

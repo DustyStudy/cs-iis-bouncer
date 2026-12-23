@@ -857,6 +857,8 @@ try {
         Test-Req '36t' 'parameter entity as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'param-entity.xml' '<!DOCTYPE r [<!ENTITY % p "x">%p;]><r>ok</r>') -Want 403 -EventId 1000 -EventText 'reason=form_copy'
         # Request["name"] also reads cookies in System.Web, not in ASP.NET Core.
         Test-Req '36u' 'cookie read as an argument, System.Web' '/params.ashx' -Headers @('Cookie: lane36c=go') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        # Request["name"] is the first of two cookies, not their join.
+        Test-Req '36y' 'the same, sent twice' '/params.ashx' -Headers @('Cookie: lane36c=go; lane36c=x') -Want 403 -EventId 1000 -EventText 'reason=appsec'
         Test-Req '36v' 'no FP: the same cookie, ASP.NET Core' '/core/' -Headers @('Cookie: lane36c=go') -Want 200 -NoBlockEvent
         $jar = 'ASP.NET_SessionId=0hq2v5m1x3k4n5b6c7d8e9f0; .ASPXAUTH=' + ('0A1B2C3D4E5F6071' * 16) + '; _ga=GA1.1.1234567890.1766400000; _ga_ABC123DEF4=GS2.1.s1766400000$o3$g1$t1766400500$j60$l0$h0; _gid=GA1.2.987654321.1766400000; _gcl_au=1.1.1122334455.1766400000; _fbp=fb.0.1766400000000.1234567890; _pk_id.1.1fff=0a1b2c3d4e5f6071.1766400000.; OptanonConsent=isGpcEnabled=0&datestamp=Tue+Dec+22+2026+10%3A00%3A00+GMT%2B0100&version=202409.1.0&groups=C0001%3A1%2CC0002%3A0; CookieConsent={stamp:%27abc+/==%27%2Cnecessary:true%2Cver:1}; returnUrl=https%3A%2F%2Fshop.example.com%2Fa%3Fb%3D1; cart=%5B%7B%22id%22%3A1%2C%22q%22%3A2%7D%5D; theme=dark; lang=en-US; tz=Europe/Berlin'
         Test-Req '36w' 'no FP: an ordinary browser cookie jar' '/x.aspx?id=5&page=2' -Headers @("Cookie: $jar") -Want 200 -NoBlockEvent
@@ -1025,6 +1027,7 @@ try {
                 @('i', '600 checkboxes', '/params.ashx', 'application/x-www-form-urlencoded', ((1..600 | ForEach-Object { "ids=$_" }) -join '&')),
                 @('j', 'JSON beacon, 45 KB, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', (& $beacon 46000)),
                 @('k', 'JSON beacon, 60 KB, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', (& $beacon 61000)),
+                @('o', 'JSON chart, 60 KB of numbers, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', "{`"series`":[$('3,' * 30000)4]}"),
                 @('l', 'log line [INFO] as text/plain', '/hash.ashx', 'text/plain', '[INFO] 2026-12-22 10:00:00 upload finished: 3 files, 12 KB'))) {
             $id = "39$($c[0])"
             $h = @("Content-Type: $($c[3])") + $(if ($c[2] -eq '/Svc.asmx') { $soapAction } else { 'X-Proof: 39' })
@@ -1034,8 +1037,8 @@ try {
         }
         # Documented limit: a <link> with text, posted as XML, is refused (docs/limits.md, JSON and XML bodies).
         Test-Req '39m' 'RSS feed as application/rss+xml' '/hash.ashx' POST @('Content-Type: application/rss+xml') (Join-Path $Bodies '39f.txt') -Want '403' -Observe
-        # AppSec now gets the DOCTYPE as text, and the CRS takes a DOCTYPE in a value for an attack (941100).
-        Test-Req '39n' 'HTML page as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'page.html' "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") -Want 200 -Observe
+        # The CRS takes a DOCTYPE in a value for an attack (941100), so AppSec gets only its quoted values.
+        Test-Req '39n' 'no FP: HTML page as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'page.html' "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") -Want 200 -NoBlockEvent
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
         # The default timeout: what a slower call than that means for the largest ordinary ones.
         foreach ($c in @('q', '39d', 'application/xml', '/hash.ashx'), @('r', '39h', 'application/x-www-form-urlencoded', '/params.ashx'), @('s', '39k', 'text/plain;charset=UTF-8', '/hash.ashx')) {

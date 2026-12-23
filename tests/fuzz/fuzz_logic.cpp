@@ -50,7 +50,7 @@ Headers ParseHeaders(std::string_view s) {
 void CheckReadings(const std::vector<Reading>& readings, size_t limit) {
     if (readings.size() > kMaxReadings) abort();
     for (const Reading& r : readings)
-        if (r.type.empty() ? r.query.empty() || !r.body.empty()
+        if (r.type.empty() ? r.query.empty() || !r.body.empty() || r.cookies > r.query.size() + 1  // 1: the '?'
                            : !r.query.empty() || r.body.empty() || r.body.size() > limit || UnsafeStructuredBody(r.type, r.body, false))
             abort();
 }
