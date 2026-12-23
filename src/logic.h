@@ -182,6 +182,8 @@ bool XmlCopy(const std::string& contentType, std::string_view body, bool truncat
 // out: one more call each, at most kMaxReadings:
 // - what did not fit into the primary call's query and copy;
 // - a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy;
+// - any other body that starts as JSON under a type AppSec does not parse, a cut one and a form too: its values, as flat
+//   JSON documents of at most 1000 (lenient JSON, or over 1000 values);
 // - one that starts as XML: a document of all its values, with internal entities expanded and text joined as .NET's readers do.
 // False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body), or a DOCTYPE uses
 // a parameter entity. Then copy is empty and out has the query's readings only, to send when the detection is allowed.
@@ -276,12 +278,10 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated);
 
 // "application/json" or "application/xml" when the body is strict JSON (an object or array) or XML AppSec's parser reads
-// (UnsafeStructuredBody false) but its Content-Type is missing or one AppSec does not parse: a handler that reads the
-// raw stream parses it anyway, and AppSec should too. Also JSON under an XML type, which no XML reader takes. Else "":
-// AppSec is asked about the body as sent only. Never a detection. body: the whole body (one cut short is not complete
-// JSON); loses its UTF-8 byte-order mark when recognised.
-// shortcut: JSON that UnsafeStructuredBody refuses (lenient, deep arrays), over 1000 values, cut or declared as a form stays
-// raw text to AppSec, without an event, detect it if a client uses it. Such XML: see ExtraReadings.
+// (UnsafeStructuredBody false) but its Content-Type is missing or one AppSec does not parse that way: a handler that reads
+// the raw stream parses it anyway, and AppSec should too. Also JSON under an XML type, which no XML reader takes, and JSON
+// or XML declared as a form ("curl -d"): browsers start none with '{', '[' or '<'. Else "", also over 1000 values. Never a
+// detection. body: the whole body (one cut short is not complete JSON); loses its UTF-8 byte-order mark when recognised.
 std::string SniffBodyType(const std::string& contentType, std::string_view* body);
 
 // The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer

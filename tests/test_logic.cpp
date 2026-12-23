@@ -1342,7 +1342,8 @@ int main() {
             return type;
         };
         const std::string j = "{\"VMwareSSOToken\":\"saml2\"}", x = "<?xml version=\"1.0\"?><a><b>saml2</b></a>";
-        for (const char* ct : {"", "text/plain", "text/plain; charset=utf-8", "application/octet-stream", "application/x-ndjson", "bogus", "image/png"}) {
+        for (const char* ct : {"", "text/plain", "text/plain; charset=utf-8", "application/octet-stream", "application/x-ndjson", "bogus", "image/png",
+                               "application/x-www-form-urlencoded"}) {
             CHECK(sniff(ct, j) == "application/json" && sniff(ct, " \r\n[1]") == "application/json");
             CHECK(sniff(ct, x) == "application/xml" && sniff(ct, "\n<a/>") == "application/xml");
             CHECK(sniff(ct, "\xEF\xBB\xBF" + j) == "application/json" && sniff(ct, "\xEF\xBB\xBF" + x) == "application/xml");  // .NET skips the mark
@@ -1560,6 +1561,73 @@ int main() {
             std::string many = "<a>";
             while (many.size() < (1 << 20)) many += unit;
             CHECK(Seconds([&] { ExtraReadings(RequestInfo(), {}, many, false, 2 << 20, 0, &primary, &out); }) < 5);
+        }
+    }
+
+    // ExtraReadings: JSON AppSec's strict parser fails on, or with too many values, as flat documents.
+    {
+        const std::string p = "text/plain";
+        bool ok = true;
+        auto flat = [&ok](const std::string& ct, const std::string& body, bool cut = false, size_t limit = 1 << 20) {
+            std::vector<Reading> out;
+            std::string primary;
+            ok = ExtraReadings(RequestInfo(), {{"Content-Type", ct}}, body, cut, limit, 0, &primary, &out);
+            std::string all;
+            for (const Reading& r : out) {
+                CHECK(r.type == "application/json" && r.query.empty() && r.body.size() <= limit && !UnsafeStructuredBody(r.type, r.body, false));
+                all += r.body;
+            }
+            return all;
+        };
+        const std::string want = "{\"t\":\"saml2\"}";
+        for (const char* ct : {"", "text/plain", "application/octet-stream", "application/x-www-form-urlencoded", "text/xml"})
+            for (const char* body : {"{'t':'saml2'}", "{t:'saml2'}", "{\"t\":\"saml2\",}", "{,,\"t\" : \"saml2\"}", "/* { */ {//x\n't':/**/'saml2'}", "{\"t\":\"saml2\"}\x1E",
+                                     "\xC2\xA0{'t':'saml2'}", "\xA0{'t':'saml2'}", "\xE2\x80\x83{'t'\x0B:'saml2'}", "\xEF\xBB\xBF\xEF\xBB\xBF{'t':'saml2'}", "{'t':'saml2'",
+                                     "{'t':'sam\\\nl\\\r\n2'}", "{'t':'\\saml2'} trailing", "{\"t\":\"saml2\"}{", "{\"t\":\"saml2\" \"u\":\"x\"}"})
+                CHECK(flat(ct, body) == want);
+        CHECK(flat(p, std::string("\0{'t':'saml2'}", 14)) == want);
+        // The names Coraza gives the original; one that only has {} or [] too, and empty names.
+        CHECK(flat(p, "{'a':{'b':['x',{'c':'y'}]},'':{'':'z'}}") == "{\"a.b.0\":\"x\",\"a.b.1.c\":\"y\",\".\":\"z\"}");
+        CHECK(flat(p, "[['x'],,'y']") == "{\"0.0\":\"x\",\"2\":\"y\"}" && flat(p, "{'p':{'$ne':{}}}") == "{\"p.$ne\":\"\"}");
+        CHECK(flat(p, "{\"a\":\"1\"}\n{\"a\":\"2\"}\n\"x\"") == "{\"a\":\"1\",\"a\":\"2\",\"0\":\"x\"}");
+        // Strings are written again: quotes, control bytes, surrogates.
+        CHECK(flat(p, "{'a':'\"\\'\\\"\\\\\\/\t\x01\\v\\0\\u0041\\uD83D\\uDE00\\uD83Dx\\uDE00\\q\\u12\\x41'}") ==
+              "{\"a\":\"\\\"'\\\"\\\\/\\t\\u0001\\u000b\\u0000\\u0041\\uD83D\\uDE00\\ufffdx\\ufffdqu12\\u0041\"}");
+        // Numbers and literals of one path share a member.
+        CHECK(flat(p, "{a:[1,-2.5e3,true,null],b:new Date(5),c:undefined,d:+Infinity,'e':}") ==
+              "{\"a.0\":\"1,-2.5e3,true,null\",\"b.0\":\"5\",\"c\":\"undefined\",\"d\":\"+Infinity\",\"e\":\"\"}");
+        CHECK(flat(p, "[{'x':1,'n':'a'},{'x':2,'n':'b'},{'x':[]}]") == "{\"0.n\":\"a\",\"1.n\":\"b\",\"0.x\":\"1,2,\"}");
+        // No JSON to any parser: no call. "[0].Name=x" is a form.
+        for (const char* text : {"[INFO] SELECT a FROM b", "[link](http://x)", "[2026-12-22 10:00:01] GET /", "{foo bar} 'x'", "{\\rtf1\\ansi 'x'}", "{", "[", "[[[", "[1,",
+                                 "[0].Name=x&[0].Qty='1'", "{0} items", "(new Date('x'))", "{{user.name}}", "[ ] todo"})
+            CHECK(flat(p, text).empty());
+        CHECK(flat("application/x-www-form-urlencoded", "[0].Name=x&[0].Qty=1").empty() && flat("application/x-www-form-urlencoded", "a={'b':1}").empty());
+        // Strict JSON goes whole, as a form too (curl -d); cut or over 1000 values it is flat.
+        CHECK(flat("application/x-www-form-urlencoded", "{\"a\":[\"x\"]}") == "{\"a\":[\"x\"]}" && flat(p, "{\"a\":[\"x\"", true) == "{\"a.0\":\"x\"}");
+        std::string many = "{\"VMwareSSOToken\":\"saml2\"", nested, beacon = "[";
+        for (int k = 0; k < 1500; ++k) many += ",\"k" + std::to_string(k) + "\":\"v\"";
+        CHECK(flat(p, many + "}").find("{\"VMwareSSOToken\":\"saml2\",\"k0\":\"v\"") == 0 && ok);
+        CHECK(Has(flat(p, many + "}"), "}{\"k999\":\"v\"") && Has(flat(p, many + "}"), "\"k1499\":\"v\"}"));
+        for (int k = 0; k < 100; ++k) nested += "[";
+        CHECK(Has(flat(p, "{\"n\":" + nested + "1" + std::string(100, ']') + ",'t':'saml2'}"), "\"t\":\"saml2\""));
+        // An ordinary beacon near max_body_bytes: 2.3x as flat members, but its numbers share theirs.
+        for (int k = 0; beacon.size() < 60000; ++k) {
+            beacon += k ? ",{" : "{";
+            for (const char* f : {"ts", "x", "y", "dx", "dy", "w", "h", "sx", "sy"}) beacon += "\"" + std::string(f) + "\":" + std::to_string(1000 + k) + (f == std::string("sy") ? "}" : ",");
+        }
+        CHECK(flat(p, beacon + "]", false, 131072).size() < 60000 && ok);
+        // Too many strings, too long paths or too deep: refused, in bounded time.
+        std::string strings = "['a'", deepNames, brackets(1 << 20, '[');
+        for (int k = 0; k < 8000; ++k) strings += ",'a'";
+        CHECK(flat(p, strings + "]").empty() && !ok);
+        CHECK(!flat(p, strings.substr(0, 4 * 7999)).empty() && ok);
+        for (int k = 0; k < 900; ++k) deepNames += "{'aaaaaaaaaa':{},'b':";
+        CHECK(flat(p, deepNames).empty() && !ok);
+        CHECK(Seconds([&] { flat(p, brackets); CHECK(!ok); }) < 5);
+        for (const char* unit : {"/*", "//\n", "{a:", "[1,", "'a',", "1,", "{},", "{'a':1},", "\\", "\xC2\xA0", "new a(", "{\"a\":'"}) {
+            std::string body = "[";
+            while (body.size() < (1 << 20)) body += unit;
+            CHECK(Seconds([&] { flat(p, body, false, 2 << 20); }) < 5);
         }
     }
 

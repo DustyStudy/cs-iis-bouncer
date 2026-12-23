@@ -84,3 +84,7 @@
 ".asp/"
 "%2F"
 "..;"
+"new Date("
+"\\x41"
+"{'a':'"
+"undefined"

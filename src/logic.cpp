@@ -2117,6 +2117,251 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
     }
 }
 
+// Writes the values of a JSON body AppSec's strict parser fails on, or that has too many of them, as flat documents it
+// reads: {"a.b.0":"v"} gives the name json.a.b.0, as {"a":{"b":["v"]}} does. Reads what any .NET or JavaScript parser
+// takes: single quotes, bare names, comments, repeated commas, "new Date(1)", several documents in a row, any whitespace.
+// It ends at the first thing none of them takes, with the values before it: a streaming reader has returned those.
+// Numbers, true, false, null, {} and [] hold no payload: those with one path, array indexes aside, share a member, so that
+// a chart is a few arguments. shortcut: a rule that compares one such number, or needs two fields that fall into different
+// documents, can miss in a body of over 1000 values; AppSec takes no more arguments in one request.
+class FlatJson {
+public:
+    // limit: of one document.
+    FlatJson(std::string_view body, size_t limit) : s_(body), limit_(limit), left_((std::max)(body.size() * 8, size_t{4096})) {}
+
+    // False when the values with their paths pass 8x the body (what Coraza allows the same document as JSON; at least 4096
+    // bytes) or kMaxReadings documents, or nest over 1000 deep.
+    bool Write(std::vector<Reading>* out) {
+        Skip();
+        if (i_ < s_.size() && (s_[i_] == '{' || s_[i_] == '[')) Walk();
+        if (!named_) docs_.clear(), scalars_.clear();  // "[0].x=1", "[2026-12-22 10:00] GET /"
+        for (const auto& s : scalars_) Put(s.second.first, s.second.second);
+        if (!ok_) return false;
+        for (std::string& d : docs_) out->push_back({"", std::move(d) + "}", "application/json"});
+        return true;
+    }
+
+private:
+    struct Level {
+        size_t path, plain;  // the lengths of its path in path_ and plain_
+        size_t index;        // the commas so far
+        char close;
+        bool any, value;     // it has a member; the last thing in it is a value
+    };
+
+    void Skip() {
+        while (i_ < s_.size()) {
+            const unsigned char c = static_cast<unsigned char>(s_[i_]);
+            const std::string_view two = s_.substr(i_, 2), three = s_.substr(i_, 3);
+            if (c <= ' ' || c == 0x85 || c == 0xA0) {  // the last two: Latin-1's
+                ++i_;
+            } else if (UnicodeWs(two)) {
+                i_ += 2;
+            } else if (UnicodeWs(three) || three == "\xEF\xBB\xBF") {
+                i_ += 3;
+            } else if (two == "//") {
+                i_ = (std::min)(s_.find_first_of("\r\n", i_), s_.size());
+            } else if (two == "/*") {
+                const size_t e = s_.find("*/", i_ + 2);
+                i_ = e == std::string_view::npos ? s_.size() : e + 2;
+            } else {
+                return;
+            }
+        }
+    }
+
+    // One character or escape at i_, as strict JSON.
+    void Char(std::string* out) {
+        static const char hex[] = "0123456789abcdef";
+        char c = s_[i_++];
+        if (c == '\\') {
+            if (i_ == s_.size()) return;
+            c = s_[i_++];
+            const long v = c == 'u' ? Hex4(s_, i_) : -1;
+            if (v >= 0) {
+                const std::string_view unit = s_.substr(i_, 4);
+                i_ += 4;
+                if (v < 0xD800 || v > 0xDFFF) {
+                    out->append("\\u").append(unit);
+                    return;
+                }
+                const long low = v < 0xDC00 && s_.substr(i_, 2) == "\\u" ? Hex4(s_, i_ + 2) : -1;
+                if (low < 0xDC00 || low > 0xDFFF) {
+                    *out += "\\ufffd";
+                    return;
+                }
+                out->append("\\u").append(unit).append(s_.substr(i_, 6));
+                i_ += 6;
+                return;
+            }
+            if (c == 'x' && i_ + 1 < s_.size() && HexVal(s_[i_]) >= 0 && HexVal(s_[i_ + 1]) >= 0) {
+                out->append("\\u00").append(s_.substr(i_, 2));
+                i_ += 2;
+                return;
+            }
+            const std::string_view line = s_.substr(i_ - 1, 3);  // an escaped line break is no character
+            if (c == '\n' || c == '\r' || line == "\xE2\x80\xA8" || line == "\xE2\x80\xA9") {
+                i_ += c == '\n' ? 0 : c == '\r' ? line.substr(0, 2) == "\r\n" : 2;
+                return;
+            }
+            if (std::string_view("bfnrt").find(c) != std::string_view::npos) {
+                *out += '\\';
+                *out += c;
+                return;
+            }
+            c = c == 'v' ? '\v' : c == '0' ? '\0' : c;
+        }
+        if (static_cast<unsigned char>(c) < 0x20) {
+            *out += c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t" : std::string("\\u00") + hex[c >> 4] + hex[c & 15];
+            return;
+        }
+        if (c == '"' || c == '\\') *out += '\\';
+        *out += c;
+    }
+
+    // The quoted string at i_, which may be cut.
+    std::string String() {
+        std::string out;
+        const char quote = s_[i_++];
+        while (i_ < s_.size() && s_[i_] != quote) Char(&out);
+        i_ += i_ < s_.size();
+        return out;
+    }
+
+    // The bare name at i_; "" when there is none.
+    std::string Bare() {
+        std::string out;
+        while (i_ < s_.size()) {
+            const unsigned char c = static_cast<unsigned char>(s_[i_]);
+            if (UnicodeWs(s_.substr(i_, 2)) || UnicodeWs(s_.substr(i_, 3))) break;
+            if (!IsAlnum(s_[i_]) && c < 0x80 && !strchr("_$.-+", c ? c : ' ') && s_.substr(i_, 2) != "\\u") break;
+            Char(&out);
+            while (c >= 0x80 && i_ < s_.size() && (s_[i_] & 0xC0) == 0x80) Char(&out);
+        }
+        return out;
+    }
+
+    bool Quote() const { return s_[i_] == '"' || s_[i_] == '\''; }
+
+    // A member's size counts whether it shares one or not: that bounds the work.
+    bool Spend(size_t value) {
+        const size_t cost = path_.size() + value + 6;
+        ok_ = ok_ && cost <= left_;
+        if (ok_) left_ -= cost;
+        return ok_;
+    }
+
+    void Put(const std::string& path, const std::string& value) {
+        const size_t cost = path.size() + value.size() + 6;
+        if (docs_.empty() || members_ == kMaxArgs || cost >= limit_ - docs_.back().size()) {
+            ok_ = ok_ && docs_.size() < kMaxReadings && limit_ >= 2 && cost <= limit_ - 2;
+            if (!ok_) return;
+            docs_.push_back("{");
+            members_ = 0;
+        }
+        std::string& d = docs_.back();
+        if (members_++) d += ',';
+        d.append("\"").append(path).append("\":\"").append(value).append("\"");
+    }
+
+    void Scalar(const std::string& value) {
+        if (!Spend(value.size())) return;
+        const auto it = scalars_.find(plain_);
+        if (it != scalars_.end()) it->second.second.append(",").append(value);
+        else scalars_.emplace(plain_, std::make_pair(path_, value));
+        ok_ = scalars_.size() <= kMaxReadings * kMaxArgs;
+    }
+
+    void Walk() {
+        std::vector<Level> open;
+        while (ok_) {
+            Skip();
+            if (i_ == s_.size()) return;
+            path_.resize(open.empty() ? 0 : open.back().path);
+            plain_.resize(open.empty() ? 0 : open.back().plain);
+            if (open.empty()) {
+                path_ = "0";  // of a value that is a document
+            } else {
+                Level& top = open.back();
+                if (s_[i_] == ',') {
+                    ++i_;
+                    ++top.index;
+                    top.value = false;
+                    continue;
+                }
+                if (s_[i_] == top.close) {
+                    ++i_;
+                    if (!top.any && open.size() > 1) Scalar("");  // Coraza makes no argument of it: its name would be missed
+                    open.pop_back();
+                    continue;
+                }
+                if (top.value) return;
+                std::string name;
+                if (top.close == '}') {
+                    if (Quote()) name = String();
+                    else if ((name = Bare()).empty()) return;
+                    Skip();
+                    if (i_ == s_.size() || s_[i_] != ':') return;
+                    ++i_;
+                    Skip();
+                    if (i_ == s_.size()) return;
+                    named_ = true;
+                    plain_.append(".").append(name);
+                } else {
+                    name = std::to_string(top.index);
+                }
+                if (open.size() > 1) path_ += '.';
+                path_ += name;
+                top.any = top.value = true;
+                if (top.close == '}' && (s_[i_] == ',' || s_[i_] == '}')) {  // Newtonsoft: undefined
+                    Scalar("");
+                    continue;
+                }
+            }
+            const char c = s_[i_];
+            if (Quote()) {
+                const std::string value = String();
+                named_ = true;
+                if (Spend(value.size())) Put(path_, value);
+                continue;
+            }
+            char close = c == '{' ? '}' : c == '[' ? ']' : '\0';
+            if (close) {
+                ++i_;
+            } else {
+                const std::string word = Bare(), l = Lower(word);
+                if (word.empty()) return;
+                if (l == "new") {
+                    Skip();
+                    if (Bare().empty()) return;
+                    Skip();
+                    if (i_ == s_.size() || s_[i_] != '(') return;
+                    ++i_;
+                    close = ')';
+                } else if (strchr("+-.0123456789", l[0]) || l == "true" || l == "false" || l == "null" || l == "undefined" ||
+                           l == "nan" || l == "infinity") {
+                    Scalar(word);
+                    continue;
+                } else {
+                    return;
+                }
+            }
+            if (open.empty()) path_.clear();
+            ok_ = open.size() < 1000;
+            open.push_back({path_.size(), plain_.size(), 0, close, false, false});
+        }
+    }
+
+    const std::string_view s_;
+    const size_t limit_;
+    size_t left_, i_ = 0;
+    std::string path_, plain_;                                            // of the value being read, escaped; without indexes
+    std::map<std::string, std::pair<std::string, std::string>> scalars_;  // by plain_: the first path, the values
+    std::vector<std::string> docs_;
+    size_t members_ = 0;  // of the last document
+    bool ok_ = true, named_ = false;
+};
+
 // XML 1.0's Char production, which Go's decoder enforces on text and attributes (raw or as &#N;) even when not Strict.
 bool XmlChar(unsigned long c) {
     return c == 0x9 || c == 0xA || c == 0xD || (c >= 0x20 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFFD) ||
@@ -2866,7 +3111,7 @@ bool UnsafeStructuredBody(const std::string& contentType, std::string_view body,
 
 std::string SniffBodyType(const std::string& contentType, std::string_view* inspected) {
     const std::string sent = Trim(AppsecContentType(Trim(contentType)));
-    if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart") || IsFormUrlencoded(contentType)) return "";
+    if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart")) return "";
     const bool xml = IsXmlType(sent);
     std::string_view body = *inspected;
     if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);  // .NET's readers skip it, AppSec's JSON parser fails on it
@@ -2901,7 +3146,7 @@ static bool TypedReadings(const std::string& contentType, std::string_view body,
     if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart")) return true;
     if (typed.substr(0, 3) == "\xEF\xBB\xBF") typed.remove_prefix(3);
     const size_t i = typed.find_first_not_of(" \t\r\n");
-    if (i == std::string_view::npos || typed[i] != '<' || !XmlMarkup(typed, i)) return true;
+    if (i == std::string_view::npos || typed[i] != '<' || !XmlMarkup(typed, i)) return FlatJson(typed, limit).Write(out);
     std::string values;
     return IsXmlType(sent) || (XmlValues(typed, true, bodyCut).Write(&values) && XmlReadings(values, limit, out));
 }
