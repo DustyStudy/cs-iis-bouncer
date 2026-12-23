@@ -1524,6 +1524,30 @@ int main() {
               "<t>pay&lt;1</t><t>pay2</t><t>pay3</t><t>pay4</t><t v=\"pay5\"/>");
         CHECK(Has(extra(p, "<!DOCTYPE r [<!-- ]> ' --><!ENTITY a 'l2'><!ATTLIST r x CDATA 'sam&a;'>]><r/>"), "<t v=\"saml2\"/>"));
         CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST y xml:space (default|preserve) 'preserve'>]><r>uni<x/> <x/>on<y> </y>select</r>"), "<t>union select</t>"));
+        // A default "preserve" that is another attribute's, or not the first declared, keeps no blank.
+        for (const char* list : {"r u CDATA 'preserve'", "r xml:space (default|preserve) 'default'><!ATTLIST r xml:space (default|preserve) 'preserve'",
+                                 "r xml:space ( default | preserve ) #IMPLIED u CDATA 'preserve'><!ATTLIST r xml:space (default|preserve) 'preserve'",
+                                 "r u NMTOKEN #REQUIRED xml:space CDATA #FIXED 'default' v CDATA 'preserve'"}) {
+            const std::string both = extra(p, "<!DOCTYPE r [<!ATTLIST " + std::string(list) + ">]><r>un<i> </i>ion<i>&#32;</i>select</r>");
+            CHECK(Has(both, "<t>union&#32;select</t>") && Has(both, "<t>un ion&#32;select</t>"));
+        }
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST r u CDATA #IMPLIED xml:space (default|preserve) '&#112;reserve'>]><r>un<i>  </i>ion</r>"), "<t>un  ion</t>"));
+        // DtdProcessing.Ignore has no defaults, so that XmlDocument drops the blank.
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST r xml:space (default|preserve) 'preserve'>]><r>un<i>  </i>ion</r>"), "<t>union</t>"));
+        // .NET leaves out a '&' or a CR that ends an entity in an attribute's default.
+        for (const char* end : {"&#38;", "&#x26;", "&#13;", "sa&#38;"})
+            for (const char* use : {"&b;", "&d;"}) {
+                const std::string start = Has(end, "sa") ? "" : "sa";
+                const std::string both = extra(p, "<!DOCTYPE r [<!ENTITY b \"" + std::string(end) + "\"><!ENTITY d '&b;'><!ATTLIST c t CDATA '" + start + use + "ml2' u CDATA 'x'>]><r><c/></r>");
+                CHECK(Has(both, "<t v=\"saml2\"/>") && (Has(both, "<t v=\"sa&amp;ml2\"/>") || Has(both, "<t v=\"sa\rml2\"/>")));
+            }
+        CHECK(!Has(extra(p, "<!DOCTYPE r [<!ENTITY b '&#38;amp;'><!ATTLIST c t CDATA 'sa&b;ml2'>]><r><c/></r>"), "saml2"));
+        // DtdProcessing.Ignore ends the subset at the first ']' outside quotes, whatever is around it.
+        for (const char* subset : {"<!x ]>", "<!-- ]>", "<?p ]>", " \"]'\" ]>", " ' ' ] >", "<!-- ' ?> --> \"]>\" ]>", "<!-->]>", "<!ENTITY a ']>'><!x ]\r\n>"})
+            for (const char* tail : {"", "<!-- -->]><r/>", "<!-- ?>]><r/><!-- ' -->"})
+                CHECK(Has(extra(p, "<!DOCTYPE r [" + std::string(subset) + "<r a='&#112;ay'><t>sam&#108;2</t></r>" + tail), ">saml2</t>") &&
+                      Has(extra(p, "<!DOCTYPE r SYSTEM \"[]\" [" + std::string(subset) + "<r a='&#112;ay'><t>sam&#108;2</t></r>" + tail), "<t v=\"pay\"/>"));
+        CHECK(extra(p, "<!DOCTYPE r [<!-- a --><?p ' ?><!ENTITY a \"]>\">]><r>x</r>") == "<t>]&gt;</t><t>x</t>");
         // Adobe Illustrator's SVG, and declarations of external entities, pass.
         CHECK(Has(extra("application/octet-stream", "<?xml version=\"1.0\"?><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/svg11.dtd\" [\r\n"
                         "<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">\r\n<!ENTITY % x \"y\"><!ENTITY e SYSTEM 'f'>]>\r\n<svg xmlns=\"&ns_svg;\"><g/>&e;</svg>"),
@@ -1620,13 +1644,40 @@ int main() {
                                      "{'t':'sam\\\nl\\\r\n2'}", "{'t':'\\saml2'} trailing", "{\"t\":\"saml2\"}{", "{\"t\":\"saml2\" \"u\":\"x\"}"})
                 CHECK(flat(ct, body) == want);
         CHECK(flat(p, std::string("\0{'t':'saml2'}", 14)) == want);
+        // "\u" and four characters, blanks around the digits or NULs behind them, as int.Parse(HexNumber) takes them.
+        for (const char* t : {"\\u  74", "\\u74  ", "\\u 074", "\\u 74 ", "\\u\t\n74", "\\u\x0B" "74\x0C", "\\u\r74\r"}) {
+            CHECK(flat(p, "{\"" + std::string(t) + "\":\"saml2\"}") == "{\"\\u0074\":\"saml2\"}");
+            CHECK(flat(p, "{'x':['a" + std::string(t) + "b']}") == "{\"x.0\":\"a\\u0074b\"}");
+        }
+        for (const std::string& nuls : {std::string("\\u74\0\0", 6), std::string("\\u74 \0", 6), std::string("\\u074\0", 6)})
+            CHECK(flat(p, "{\"x\":\"" + nuls + "\"}") == "{\"x\":\"\\u0074\"}");
+        CHECK(flat(p, "{\"x\":\"\\u  9\t \\uD83D\\uDE00\\uD83D\\uDE0 \"}") == "{\"x\":\"\\u0009 \\uD83D\\uDE00\\ufffd\\u0DE0\"}");
+        CHECK(flat(p, "{'x':'\\u +74\\u-074\\u0x74\\u7 4x\\u    '}") == "{\"x\":\"u +74u-074u0x74u7 4xu    \"}");
+        CHECK(flat(p, "{'x':'\\u" + std::string("7\0" "4 ", 4) + "'}") == "{\"x\":\"u7\\u00004 \"}" && flat(p, "{'x':'\\u 74'}") == "{\"x\":\"u 74\"}");
+        // DataContractJsonSerializer reads on after a value (each run with .NET Framework 4.8 and .NET 10).
+        const std::string rest = ",\"cmd\":\"\\u0077hoami\"}", seen = "\"cmd\":\"\\u0077hoami\"";
+        for (const char* x : {"1 2", "\"a\" 1", "1'", "I!", "1/*", "1//", "true false", "[1]2", "[] \"a\" 2", "1\"y\"", "1'\"", "-", "NaN/**/", "1\x0B\"y\"", "1\xC2\xA0/*", "1/*\n",
+                              "1 {\"y\":2}", "[1]{\"y\":2}", "[1]\"y\":2", "\"a\"{\"y\":\"b\"}", "1\\", "null }{\"y\":1"})
+            CHECK(Has(flat(p, "{\"x\":" + std::string(x) + rest), seen) && ok);
+        for (const char* x : {"{\"x\":1}\"cmd\":\"\\u0077hoami\"", "{\"x\":{}}\"cmd\":\"\\u0077hoami\"}", "[1]\"cmd\":\"\\u0077hoami\"", "{\"x\":1 , {\"cmd\":\"\\u0077hoami\"}",
+                              "{\"__type\":\"M:#\"\"cmd\":\"\\u0077hoami\"}", "{ \"__type\" : \"\" \"a\":1,\"cmd\":\"\\u0077hoami\"}"})
+            CHECK(Has(flat(p, x), seen) && ok);
+        for (const char* x : {"[[] \"\\u0077hoami\"]", "[{} \"\\u0077hoami\" 1]", "[1/* ' */,\"\\u0077hoami\"]"}) CHECK(Has(flat(p, x), ":\"\\u0077hoami\"") && ok);
+        CHECK(Has(flat(p, "[1 {\"cmd\":\"\\u0077hoami\"}]"), "\"0.cmd\":\"\\u0077hoami\"") && Has(flat(p, "[2,1 {\"a\":[1 2,\"\\u0077hoami\"]}]"), "\"1.a.1\":\"\\u0077hoami\""));
+        // The values without a comma between them are one to it, and a number is all up to the next blank, ',', ']' or '}'.
+        CHECK(flat(p, "{\"a\":\"un\" Nion,\"b\":\"\" 1 2}") == "{\"a\":\"un\",\"a\":\"unNion\",\"b\":\"\",\"b\":\"12\",\"a\":\"Nion\",\"b\":\"1,2\"}");
+        CHECK(Has(flat(p, "{\"a\":1'or'1'='1}"), "\"a\":\"1'or'1'='1\"") && Has(flat(p, "[1\"\\u0077\"]"), "\"0\":\"1\\\"\\\\u0077\\\"\""));
+        CHECK(Has(flat(p, "[]\"un\" 1ion"), ":\"un1ion\"") && Has(flat(p, "[1}\"\\u0077hoami\"]"), ":\"\\u0077hoami\"") && Has(flat(p, "{\"x\":{1\"\"},\"y\":\"\\u0077\"}"), "\"y\":\"\\u0077\"")
+               && Has(flat(p, "[-}]\"cmd\":\"\\u0077hoami\""), "\"cmd\":\"\\u0077hoami\"") && ok);
+        // Newtonsoft with SupportMultipleContent: a comma between documents.
+        CHECK(flat(p, "{\"a\":1},{\"cmd\":\"\\u0077hoami\"}") == "{\"cmd\":\"\\u0077hoami\",\"a\":\"1\"}" && Has(flat(p, "[1],,['x']"), ":\"x\""));
         // The names Coraza gives the original; one that only has {} or [] too, and empty names.
         CHECK(flat(p, "{'a':{'b':['x',{'c':'y'}]},'':{'':'z'}}") == "{\"a.b.0\":\"x\",\"a.b.1.c\":\"y\",\".\":\"z\"}");
         CHECK(flat(p, "[['x'],,'y']") == "{\"0.0\":\"x\",\"2\":\"y\"}" && flat(p, "{'p':{'$ne':{}}}") == "{\"p.$ne\":\"\"}");
         CHECK(flat(p, "{\"a\":\"1\"}\n{\"a\":\"2\"}\n\"x\"") == "{\"a\":\"1\",\"a\":\"2\",\"0\":\"x\"}");
         // Strings are written again: quotes, control bytes, surrogates.
         CHECK(flat(p, "{'a':'\"\\'\\\"\\\\\\/\t\x01\\v\\0\\u0041\\uD83D\\uDE00\\uD83Dx\\uDE00\\q\\u12\\x41'}") ==
-              "{\"a\":\"\\\"'\\\"\\\\/\\t\\u0001\\u000b\\u0000\\u0041\\uD83D\\uDE00\\ufffdx\\ufffdqu12\\u0041\"}");
+              "{\"a\":\"\\\"'\\\"\\\\/\\t\\u0001\\u000B\\u0000\\u0041\\uD83D\\uDE00\\ufffdx\\ufffdqu12\\u0041\"}");
         // Numbers and literals of one path share a member.
         CHECK(flat(p, "{a:[1,-2.5e3,true,null],b:new Date(5),c:undefined,d:+Infinity,'e':}") ==
               "{\"a.0\":\"1,-2.5e3,true,null\",\"b.0\":\"5\",\"c\":\"undefined\",\"d\":\"+Infinity\",\"e\":\"\"}");
@@ -1636,6 +1687,16 @@ int main() {
                                  "[0].Name=x&[0].Qty='1'", "{0} items", "(new Date('x'))", "{{user.name}}", "[ ] todo"})
             CHECK(flat(p, text).empty());
         CHECK(flat("application/x-www-form-urlencoded", "[0].Name=x&[0].Qty=1").empty() && flat("application/x-www-form-urlencoded", "a={'b':1}").empty());
+        for (const char* text : {"[INFO] user 'x' logged in", "[NOTICE] \"GET /\" 200", "[Note: \"x\" is 'y']", "[1] see \"x\"", "[1](http://x/'y')", "{1} of \"n\"", "[I'm here] 'x'", "[Net]\nkey=\"v\"", "[Net]\nNAT=1\nI=\"v\"",
+                                 "[12:30:45.123] \"x\"", "[10/Dec/2026:10:00:00 +0000] \"GET /\"", "{ color: red; }", "[-] x 'y'"})
+            CHECK(flat(p, text).empty() && ok);
+        // Long text that starts as JSON to that reader too: a printed matrix, an INI file.
+        for (const char* unit : {"[1.2345678 2.3456789]\n", "[[1 2 3]\n [4 5 6]]\n", "-1 12345678 I/O,", "[Net]\nNAT=1\nI=\"v\"\n", "[-1e5]\tNaN\n"}) {
+            std::string body = "[";
+            while (body.size() < (1 << 20)) body += unit;
+            flat(p, body, false, 2 << 20);
+            CHECK(ok);
+        }
         // Strict JSON goes whole, as a form too (curl -d); cut or over 1000 values it is flat.
         CHECK(flat("application/x-www-form-urlencoded", "{\"a\":[\"x\"]}") == "{\"a\":[\"x\"]}" && flat(p, "{\"a\":[\"x\"", true) == "{\"a.0\":\"x\"}");
         std::string many = "{\"VMwareSSOToken\":\"saml2\"", nested, beacon = "[";

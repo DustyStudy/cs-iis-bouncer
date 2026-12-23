@@ -2212,7 +2212,8 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
 // Writes the values of a JSON body AppSec's strict parser fails on, or that has too many of them, as flat documents it
 // reads: {"a.b.0":"v"} gives the name json.a.b.0, as {"a":{"b":["v"]}} does. Reads what any .NET or JavaScript parser
 // takes: single quotes, bare names, comments, repeated commas, "new Date(1)", several documents in a row, any whitespace.
-// It ends at the first thing none of them takes, with the values before it: a streaming reader has returned those.
+// It ends at the first thing none of them takes, with the values before it: a streaming reader has returned those. The one
+// reader that goes on there is DataContractJsonSerializer's: see WalkContract.
 // Numbers, true, false, null, {} and [] hold no payload: those with one path, array indexes aside, share a member, so that
 // a chart is a few arguments. After the first 1000 values a string of under 16 bytes in an array goes once per path; after 4000,
 // or half the budget, plain words and numbers (see Harmless) share a member too. shortcut: a rule that compares such a number
@@ -2227,7 +2228,11 @@ public:
     // over 1000 deep.
     bool Write(std::vector<Reading>* out) {
         Skip();
-        if (i_ < s_.size() && (s_[i_] == '{' || s_[i_] == '[')) Walk();
+        if (i_ < s_.size() && (s_[i_] == '{' || s_[i_] == '[')) {
+            Walk();
+            if (i_ < s_.size()) parted_ = (std::min)(parted_, item_);
+            if (parted_ < s_.size()) WalkContract();
+        }
         if (!named_) docs_.clear(), shared_.clear();  // "[0].x=1", "[2026-12-22 10:00] GET /"
         for (const auto& s : shared_) Put(s.first, s.second);
         if (!ok_) return false;
@@ -2266,27 +2271,53 @@ private:
         }
     }
 
+    // The four characters of a "\u" escape at s_[i] as int.Parse(HexNumber) reads them in JavaScriptSerializer and
+    // DataContractJsonSerializer: blanks around the digits, then NULs, are no part of the number. -1: none.
+    long Unit(size_t i) const {
+        std::string_view v = s_.substr((std::min)(i, s_.size()), 4);
+        if (v.size() < 4) return -1;
+        auto blank = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+        while (!v.empty() && !v.back()) v.remove_suffix(1);
+        while (!v.empty() && blank(v.back())) v.remove_suffix(1);
+        while (!v.empty() && blank(v.front())) v.remove_prefix(1);
+        return v.empty() ? -1 : Hex4(std::string(4 - v.size(), '0').append(v), 0);
+    }
+
+    static void Escape(std::string* out, long unit) {
+        static const char hex[] = "0123456789ABCDEF";
+        *out += "\\u";
+        for (int shift = 12; shift >= 0; shift -= 4) *out += hex[unit >> shift & 15];
+    }
+
+    // One character, no escape, as strict JSON.
+    static void Plain(std::string* out, char c) {
+        if (c == '\n' || c == '\r' || c == '\t') {
+            *out += c == '\n' ? "\\n" : c == '\r' ? "\\r" : "\\t";
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            Escape(out, c);
+        } else {
+            if (c == '"' || c == '\\') *out += '\\';
+            *out += c;
+        }
+    }
+
     // One character or escape at i_, as strict JSON.
     void Char(std::string* out) {
-        static const char hex[] = "0123456789abcdef";
         char c = s_[i_++];
         if (c == '\\') {
             if (i_ == s_.size()) return;
             c = s_[i_++];
-            const long v = c == 'u' ? Hex4(s_, i_) : -1;
+            const long v = c == 'u' ? Unit(i_) : -1;
             if (v >= 0) {
-                const std::string_view unit = s_.substr(i_, 4);
                 i_ += 4;
-                if (v < 0xD800 || v > 0xDFFF) {
-                    out->append("\\u").append(unit);
-                    return;
-                }
-                const long low = v < 0xDC00 && s_.substr(i_, 2) == "\\u" ? Hex4(s_, i_ + 2) : -1;
+                if (v < 0xD800 || v > 0xDFFF) return Escape(out, v);
+                const long low = v < 0xDC00 && s_.substr(i_, 2) == "\\u" ? Unit(i_ + 2) : -1;
                 if (low < 0xDC00 || low > 0xDFFF) {
                     *out += "\\ufffd";
                     return;
                 }
-                out->append("\\u").append(unit).append(s_.substr(i_, 6));
+                Escape(out, v);
+                Escape(out, low);
                 i_ += 6;
                 return;
             }
@@ -2307,12 +2338,7 @@ private:
             }
             c = c == 'v' ? '\v' : c == '0' ? '\0' : c;
         }
-        if (static_cast<unsigned char>(c) < 0x20) {
-            *out += c == '\n' ? "\\n" : c == '\r' ? "\\r" : c == '\t' ? "\\t" : std::string("\\u00") + hex[c >> 4] + hex[c & 15];
-            return;
-        }
-        if (c == '"' || c == '\\') *out += '\\';
-        *out += c;
+        Plain(out, c);
     }
 
     // The quoted string at i_, which may be cut.
@@ -2388,11 +2414,17 @@ private:
         std::vector<Level> open;
         while (ok_) {
             Skip();
+            item_ = i_;
             if (i_ == s_.size()) return;
             path_.resize(open.empty() ? 0 : open.back().path);
             plain_ = open.empty() ? 0 : open.back().plain;
             if (open.empty()) {
                 path_ = "0";  // of a value that is a document
+                if (s_[i_] == ',') {  // Newtonsoft takes one between two documents
+                    ++i_;
+                    continue;
+                }
+                if (s_[i_] != '{' && s_[i_] != '[') parted_ = (std::min)(parted_, item_);
             } else {
                 Level& top = open.back();
                 if (s_[i_] == ',') {
@@ -2451,6 +2483,7 @@ private:
                     close = ')';
                 } else if (strchr("+-.0123456789", l[0]) || l == "true" || l == "false" || l == "null" || l == "undefined" ||
                            l == "nan" || l == "infinity") {
+                    if (Number(c) && i_ < s_.size() && !NumberEnds(s_[i_])) parted_ = (std::min)(parted_, item_);  // "1/*"
                     Share(word);
                     continue;
                 } else {
@@ -2463,9 +2496,119 @@ private:
         }
     }
 
+    // What starts a number to DataContractJsonSerializer, and what ends it.
+    static bool Number(char c) { return c == '-' || (c >= '0' && c <= '9') || c == 'I' || c == 'N'; }
+    static bool Blank(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+    static bool NumberEnds(char c) { return Blank(c) || c == ',' || c == ']' || c == '}'; }
+
+    // The body again as DataContractJsonSerializer (JsonReaderWriterFactory) reads it, for what follows parted_, where Walk and
+    // it part. It goes on after a value without a comma ({"a":1 2,"b":"x"}, {"a":1}"b":"x"), joins such values, and takes all up
+    // to NumberEnds as one number, quotes and "/*" too. It ends at a comment, a single quote or a bare name, as text that only
+    // starts like JSON soon has one. Takes a little more than that reader: a wrong bracket, a number in place of a name.
+    void WalkContract() {
+        std::vector<Level> open;
+        std::string joined;  // the values since the last comma, name or bracket
+        size_t pieces = 0;
+        bool text = false;                 // one of them is more than a number: "[[1 2]\n [3 4]]" needs no joins
+        bool field = false, type = false;  // text can follow, it is the value of "__type"
+        bool odd = false, loose = false;  // a number that is none, text can follow the end
+        const auto array = [&open] { return !open.empty() && open.back().array; };
+        const auto end = [&] {
+            if (pieces > 1 && text) Text(joined, array());
+            joined.clear();
+            pieces = 0;
+            field = type = text = false;
+        };
+        const auto step = [&](const std::string& name) {
+            if (!path_.empty()) path_ += '.';
+            path_ += name;
+            if (!open.empty()) open.back().any = true;
+        };
+        path_.clear();
+        plain_ = 0;
+        for (i_ = 0; ok_;) {
+            while (i_ < s_.size() && (Blank(s_[i_]) || !s_[i_])) ++i_;
+            if (i_ == s_.size()) break;
+            const char c = s_[i_];
+            if (c == '{' || c == '[') {
+                end();
+                const size_t first = s_.find_first_not_of(" \t\r\n", ++i_);
+                if (c == '{' && open.empty() && first != std::string_view::npos && s_[first] != '"' && s_[first] != '}') break;
+                const bool in = array();
+                ok_ = open.size() < 1000;
+                open.push_back({path_.size(), plain_, 0, c == '{' ? '}' : ']', false, false, c == '[' || in});
+                if (c == '[' && first != std::string_view::npos && s_[first] != ']') step("0");
+            } else if (c == '}' || c == ']') {
+                end();
+                ++i_;
+                if (open.empty()) continue;
+                const Level top = open.back();
+                open.pop_back();
+                field = !top.any;         // text behind "[]" is in it
+                loose |= c != top.close;  // "[1}" can leave the list open
+                path_.resize(top.path);
+                plain_ = top.plain;
+                if (!top.any && i_ > parted_ && !path_.empty()) Share("");
+                named_ |= odd && open.empty();
+            } else if (c == ',') {
+                end();
+                ++i_;
+                if (open.empty()) continue;
+                Level& top = open.back();
+                path_.resize(top.path);
+                plain_ = top.plain;
+                ++top.index;
+                if (top.close == ']') step(std::to_string(top.index));
+            } else {
+                std::string value;
+                const size_t from = i_;
+                bool number = false;
+                if (c == '"') {
+                    if (pieces && !type) break;
+                    value = String();
+                    while (i_ < s_.size() && Blank(s_[i_])) ++i_;
+                    const bool name = i_ < s_.size() && s_[i_] == ':';
+                    if (!name && (pieces || (!field && !loose && open.empty()))) break;
+                    named_ = true;
+                    if (name) {
+                        ++i_;
+                        if (pieces) {  // that reader takes the type hint with a comma behind it or none
+                            end();
+                            path_.resize(open.empty() ? 0 : open.back().path);
+                            plain_ = open.empty() ? 0 : open.back().plain;
+                        }
+                        field = true;
+                        type = value == "__type";
+                        loose |= type || (!open.empty() && open.back().close == ']');  // [[1]"a":"b"] leaves the list open too
+                        step(value);
+                        plain_ = Hash(value + '\n' + std::to_string(plain_));
+                        continue;
+                    }
+                } else {
+                    while (i_ < s_.size() && !NumberEnds(s_[i_])) ++i_;
+                    const std::string_view word = s_.substr(from, i_ - from);
+                    if (!Number(c) && word != "true" && word != "false" && word != "null") break;
+                    number = std::all_of(word.begin(), word.end(), [](char d) { return IsAlnum(d) || (d && strchr("+-._:/", d)); });
+                    odd |= !number;
+                    for (char d : word) Plain(&value, d);
+                }
+                if (i_ > parted_) {
+                    if (number) Share(value);
+                    else Text(value, array());
+                }
+                joined += value;
+                ++pieces;
+                text |= !number;
+            }
+        }
+        named_ |= odd && field && i_ == s_.size();
+        end();
+    }
+
     const std::string_view s_;
     const size_t limit_;
     size_t left_, i_ = 0;
+    size_t item_ = 0, parted_ = std::string_view::npos;          // where Walk's last item starts; see WalkContract
     std::string path_;                                           // of the value being read, escaped
     unsigned long long plain_ = 0;                               // a hash of it without the indexes
     std::vector<std::pair<std::string, std::string>> shared_;    // the first path, the values
@@ -2812,7 +2955,19 @@ public:
             if (!Fits()) return false;
             // XmlDocument drops the blank in "&a; &b;" and keeps "&#32;" alone between two tags (mostly: not after an entity),
             // XElement does the opposite: once more its way, and with entities once with neither kept.
-            if (!again_ || pass_++ == (entities_.empty() ? 1 : 2)) break;
+            sent_ = true;
+            if (again_ && pass_ < (entities_.empty() ? 1 : 2)) {
+                ++pass_;
+            } else if (ignored_ != std::string_view::npos) {
+                body_ = body_.substr(ignored_);
+                ignored_ = std::string_view::npos;
+                entities_.clear();
+                spaces_.clear();
+                sent_ = again_ = false;
+                pass_ = 0;
+            } else {
+                break;
+            }
             dense_.clear(), spaced_.clear();
             runs_ = segRuns_ = segDense_ = segSpaced_ = work_ = 0;
             gap_ = false;
@@ -2856,7 +3011,9 @@ private:
                             work_ += it->second.size() + 1;
                             if (depth >= 16 || work_ > cap_) return false;
                             if (kind == Kind::Attribute) {
-                                if (!Decode(it->second, kind, depth + 1, to)) return false;
+                                std::string_view value = it->second;
+                                if (drop_ && Lossy(value)) value.remove_suffix(1);
+                                if (!Decode(value, kind, depth + 1, to)) return false;
                             } else {
                                 again_ = true;
                                 Piece(to, false);
@@ -2931,8 +3088,11 @@ private:
     // The text between two tags: one value to a reader, whatever comments and CDATA sections it is made of.
     bool Segment() { return !all_ || runs_ == segRuns_ || Emit(segDense_, segSpaced_); }
 
+    // .NET leaves out the '&' or CR at the end of an entity's replacement text in the default of an attribute.
+    static bool Lossy(std::string_view replacement) { return !replacement.empty() && (replacement.back() == '&' || replacement.back() == '\r'); }
+
     bool Attribute(std::string_view v) {
-        if (pass_) return true;  // sent by the first
+        if (sent_) return true;
         std::string text;
         if (!Decode(v, Kind::Attribute, 0, &text)) return false;
         if (!text.empty()) loose_.append("<t v=\"").append(text).append("\"/>");
@@ -3005,7 +3165,8 @@ private:
             j = (std::min)(s.find('>', j), n);
         } else {
             const std::string_view element = name();
-            bool preserve = preserved_.count(element) || (!open_.empty() && open_.back().preserve);
+            const auto space = spaces_.find(element);
+            bool preserve = space == spaces_.end() ? !open_.empty() && open_.back().preserve : space->second;
             for (;;) {
                 while (j < n && (Ws(s[j]) || s[j] == '/')) ++j;
                 if (j == n || s[j] == '>') break;
@@ -3052,7 +3213,7 @@ private:
         std::vector<std::string_view> defaults;
         // Its values only: "<!DOCTYPE" in a value is an attack to the CRS (941100), and every HTML page starts with it.
         auto show = [&](std::string_view v) {
-            if (!all_ || pass_ || v.empty()) return;
+            if (!all_ || sent_ || v.empty()) return;
             std::string text;
             Decode(v, Kind::Literal, 0, &text);
             loose_.append("<t>").append(text).append("</t>");
@@ -3071,8 +3232,13 @@ private:
         };
         for (bool subset = false; i < n && (subset || s[i] != '>');) {
             if (!subset) {
-                if (quote()) show(literal());
-                else subset = s[i++] == '[';
+                if (quote()) {
+                    show(literal());
+                } else if (s[i++] == '[') {
+                    subset = true;
+                    if (!doctype_) ignored_ = IgnoredSubset(s, i);
+                    doctype_ = true;
+                }
             } else if (s[i] == ']') {
                 subset = false;
                 ++i;
@@ -3091,11 +3257,16 @@ private:
                 if (entity && token().empty() && quote()) {  // a value: neither external nor "% name"
                     const std::string value = Replacement(literal());
                     show(value);
+                    lossy_ |= Lossy(value);
                     entities_.emplace(name, value);
                 }
+                std::string_view attr;  // of an ATTLIST: the attribute being declared
                 while (i < n && s[i] != '>') {
                     if (!quote()) {
-                        ++i;
+                        const std::string_view word = token();
+                        const bool none = word == "#IMPLIED" || word == "#REQUIRED";
+                        if (none && attr == "xml:space") spaces_.emplace(name, false);
+                        if (none || attr.empty()) attr = none ? std::string_view() : word;
                         continue;
                     }
                     const std::string_view v = literal();
@@ -3104,16 +3275,49 @@ private:
                         continue;
                     }
                     defaults.push_back(v);
-                    if (v == "preserve") preserved_.insert(name);  // xml:space, or an attribute that only looks like it
+                    std::string text;
+                    if (attr == "xml:space") spaces_.emplace(name, Decode(v, Kind::Attribute, 0, &text) && text == "preserve");
+                    attr = {};
                 }
                 i += i < n;
             }
         }
         *at = i = (std::min)(i + 1, n);
-        if (!all_ || pass_) return true;
-        for (std::string_view v : defaults)
+        // It ends there to that reader too, which then differs only in having no default xml:space.
+        if (ignored_ == i && std::none_of(spaces_.begin(), spaces_.end(), [](const auto& e) { return e.second; })) ignored_ = std::string_view::npos;
+        if (!all_ || sent_) return true;
+        for (std::string_view v : defaults) {
             if (!Attribute(v)) return false;
+            drop_ = lossy_;
+            const bool ok = !drop_ || Attribute(v);
+            drop_ = false;
+            if (!ok) return false;
+        }
         return Fits();
+    }
+
+    // Past the DOCTYPE whose internal subset starts at s[i], as XmlReader with DtdProcessing.Ignore finds its end: at the first
+    // ']' outside quotes, even in a comment or a declaration. npos when that reader refuses the document there.
+    static size_t IgnoredSubset(std::string_view s, size_t i) {
+        for (char in = 0; i < s.size(); ++i) {  // in: the quote it is in, '-' for a comment, '?' for a processing instruction
+            const char c = s[i];
+            if (c == ']' && in != '"' && in != '\'') {
+                i = s.find_first_not_of(" \t\r\n", i + 1);
+                return i != std::string_view::npos && s[i] == '>' ? i + 1 : std::string_view::npos;
+            }
+            if (in) {
+                if (in == '-' ? s.substr(i, 3) == "-->" : in == '?' ? s.substr(i, 2) == "?>" : c == in) in = 0;
+            } else if (c == '"' || c == '\'') {
+                in = c;
+            } else if (s.substr(i, 4) == "<!--") {
+                in = '-';
+                i += 3;
+            } else if (s.substr(i, 2) == "<?") {
+                in = '?';
+                ++i;
+            }
+        }
+        return std::string_view::npos;
     }
 
     // An entity's replacement text: character references are read once in its declaration, and what they give is read again
@@ -3138,7 +3342,7 @@ private:
     const size_t cap_;
     std::string_view body_;
     std::map<std::string_view, std::string> entities_;  // general, internal; the first declaration counts
-    std::set<std::string_view> preserved_;              // the elements whose xml:space defaults to "preserve"
+    std::map<std::string_view, bool> spaces_;           // the elements with an xml:space default: "preserve"; the first counts
     std::map<std::string_view, unsigned> names_;        // how many elements of a name are open
     std::vector<Open> open_;
     std::string loose_;                                      // the DOCTYPE and the attributes
@@ -3152,6 +3356,10 @@ private:
     bool blank_ = false, node_ = false;                      // the text node so far is whitespace only, is in the text
     int pass_ = 0;                                           // 1, 2: another reading of blanks; again_: it can differ
     bool again_ = false;
+    bool sent_ = false;                                      // loose_ is complete
+    bool lossy_ = false, drop_ = false;                      // see Lossy: an entity is, leave it out
+    bool doctype_ = false;                                   // one was read
+    size_t ignored_ = std::string_view::npos;                // where the document goes on to DtdProcessing.Ignore, if it can differ
 };
 
 // Cuts a values document into XML readings of at most limit bytes, between two values. A longer value goes in a CDATA section,
