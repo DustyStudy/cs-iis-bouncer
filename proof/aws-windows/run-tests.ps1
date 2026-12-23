@@ -1038,7 +1038,6 @@ try {
         Add-Row '39t' 'requests of 35c-39l slower than 200 ms (client time)' '-' "$($over.Count) of $($slowTimes.Count)" 'OBSERVE' "ms: $($over -join ', ')"
     }
 
-
     # ---- 30-32: overrides, trusted proxies, config errors. Each adds lines, then the file is put back. ----
     $cfgClean = [IO.File]::ReadAllBytes($BouncerCfg)
     if (Test-Block @('30a', '30b', '30c', '30d', '30e', '30f', '30g', '30h', '30i', '30j')) {
@@ -1057,7 +1056,7 @@ try {
         Test-Req '30j' '/health2 does not get off' "/health2/a$xss" -Want 403 -EventId 1000
         Write-ConfigBytes $cfgClean; Invoke-Recycle
     }
-    if (Test-Block @('31a', '31b', '31c', '31d', '31e')) {
+    if (Test-Block @('31a', '31b', '31c', '31d', '31e', '31f')) {
         $xff = 'X-Forwarded-For: 198.51.100.7, 203.0.113.9'
         Test-Req '31a' 'X-Forwarded-For from an untrusted peer ignored' $XssQuery -Headers @($xff) -Want 403 -EventId 1000
         Set-LastRow (-not ($script:last.events | Where-Object { (Get-EventText $_) -like '*ip=203.0.113.9*' })) 'ip is the peer'
