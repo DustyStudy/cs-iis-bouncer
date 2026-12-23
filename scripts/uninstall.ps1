@@ -184,23 +184,28 @@ function Lock-CrowdsecFolder([string]$Root) {
 function Get-UntrustedItem([string]$Root, [bool]$Locked) {
     $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     if (-not (Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue)) { return }
+    # In a shell at IIS:\ or HKLM:\ the cmdlets below would look for \\?\ paths there; naming the provider does not help Get-Acl in 5.1.
+    if ((Get-Location).Provider.Name -ne 'FileSystem') { Push-Location -LiteralPath $Root.Substring(0, 3); try { return Get-UntrustedItem $Root $Locked } finally { Pop-Location } }
     # A CrowdSec service with an account of its own has to write its database: trusted in data only, since cscli runs as SYSTEM with the rest.
     $svcSid = $null
     try {
         $svc = (Get-CimInstance Win32_Service -Filter "Name='crowdsec'" -ErrorAction Stop).StartName
-        if ($svc -and $svc -ne 'LocalSystem') { $svcSid = ([Security.Principal.NTAccount]($svc -replace '^\.\\', "$([Environment]::MachineName)\")).Translate([Security.Principal.SecurityIdentifier]).Value }
+        if ($svc -and $svc -notin 'LocalSystem', 'NT AUTHORITY\SYSTEM') { $svcSid = ([Security.Principal.NTAccount]($svc -replace '^\.\\', "$([Environment]::MachineName)\")).Translate([Security.Principal.SecurityIdentifier]).Value }
     } catch { "$Root (cannot be checked: the account of the CrowdSec service '$svc' cannot be looked up: $($_.Exception.Message))"; return }
     # \\?\: such paths work over 260 characters whatever LongPathsEnabled says, and Windows takes their names as they are ('x.yaml.' is not 'x.yaml').
     $base = "\\?\$Root"
     $dirs = @(foreach ($d in 'config', 'hub', 'data', 'plugins') { "$Root\$d" })
+    $hidden = '[\p{C}\p{Zl}\p{Zp}]'  # line separators, control characters and the like, which would change how a name looks in the list
     $todo = New-Object Collections.Stack
+    $listed = New-Object 'Collections.Generic.Dictionary[string,object]'  # not @{}, which ignores case and, in 5.1, characters a user can put into a name
     foreach ($r in @($Root) + $dirs) { if (Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue) { $todo.Push((Get-Item -LiteralPath "\\?\$r" -Force -ErrorAction Stop)) } }
     while ($todo.Count) {
         $i = $todo.Pop()
         $p = $i.FullName
         $n = $p.Substring(4)
-        if ($n.Length -ge 248 -or $n -match '[. ](\\|$)|\\(con|prn|aux|nul|com.|lpt.)(\.|\\|$)') { $n = $p }  # only \\?\ reaches these
+        if ($n.Length -ge 248 -or $n -match '[.\s](\\|$)|\\(con|prn|aux|nul|com.|lpt.)(\.|\\|$)') { $n = $p }  # only \\?\ reaches these
         $q = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($n))'"  # a user may have chosen the name
+        if ($n -match $hidden) { $q = "($([regex]::Replace($q, $hidden, { "'+[char]$([int]$args[0].Value[0])+'" })))"; $n = $n -replace $hidden, '?' }
         $link = $i.Attributes -band [IO.FileAttributes]::ReparsePoint
         $delete = "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)"
         # Never a new owner for a link: it would then be followed to where its creator pointed it.
@@ -214,10 +219,15 @@ function Get-UntrustedItem([string]$Root, [bool]$Locked) {
         try {
             # Whoever owns it: a user who may write to an empty folder can make it a junction, and its owner stays. CrowdSec's own links lead into these folders.
             if ($link) {
+                # Compared as Windows takes it, name by name: [IO.Path] would make the folder 'config.' the folder 'config'.
                 $to = [string]@($i.Target)[0] -replace '^\\\\\?\\', ''
                 if ($i.LinkType -eq 'SymbolicLink' -and $to -notmatch '^([A-Za-z]:|\\|UNC\\|Volume\{|GLOBALROOT\\)') { $to = "$($p.Substring(4, $p.LastIndexOf('\') - 4))\$to" }
-                $in = $to -match '^[A-Za-z]:\\' -and @($dirs | Where-Object { "$([IO.Path]::GetFullPath($to))\".StartsWith("$([IO.Path]::GetFullPath($_))\", [StringComparison]::OrdinalIgnoreCase) })
-                if (-not $in) { "$n (a link that leads to '$to', out of the folders checked here; to keep a folder elsewhere, name it under config_paths in CrowdSec's config.yaml)`n    $fix"; continue }
+                $to = $to -replace '\\\.(?=\\|$)', ''
+                for ($dots = [regex]'\\[^\\]+\\\.\.(?=\\|$)'; $dots.IsMatch($to)) { $to = $dots.Replace($to, '', 1) }
+                # Into data only from data when the service's account can write there: cscli would read as SYSTEM what that account chose.
+                $in = @($dirs | Where-Object { ($_ -ne "$Root\data" -or $inData -or -not $svcSid) -and "$to\".StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) })
+                # A target may hold any text, line breaks and quotes too, and an administrator runs what this message says.
+                if (-not $in) { "$n (a link that leads to '$($to -replace '[^\w\\:. ~(){}$-]', '?' -replace '^(.{200}).+', '$1...')', out of the folders trusted here; to keep a folder elsewhere, name it under config_paths in CrowdSec's config.yaml)`n    $fix"; continue }
             }
             # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, once locked also add file and folder. Files: also write and append.
             $mask = if (-not $i.PSIsContainer) { 0x500D0006L } elseif ($Locked) { 0x500D0046L } else { 0x500D0040L }
@@ -235,10 +245,14 @@ function Get-UntrustedItem([string]$Root, [bool]$Locked) {
             $gone = $false
             for ($at = $p; $at.Length -gt $base.Length; $at = $up) {
                 $up = $at.Substring(0, $at.LastIndexOf('\'))
-                try { $gone = @(Get-ChildItem -LiteralPath $up -Force -ErrorAction Stop | ForEach-Object { $_.Name }) -notcontains $at.Substring($up.Length + 1); break } catch { $null = $_ }
+                try {
+                    # Once for each folder: a user may have put thousands of files there that cannot be opened.
+                    if (-not $listed.ContainsKey($up)) { $listed[$up] = New-Object 'Collections.Generic.HashSet[string]' (, [string[]]@(Get-ChildItem -LiteralPath $up -Force -ErrorAction Stop | ForEach-Object { $_.Name })) }
+                    $gone = -not $listed[$up].Contains($at.Substring($up.Length + 1)); break
+                } catch { $null = $_ }
             }
             # One that Windows PowerShell cannot even open (named 'con', say) can only go.
-            if (-not $gone) { "$n (cannot be checked: $($why.Exception.Message))`n    $(if ($why.CategoryInfo.Category -eq 'ObjectNotFound') { $delete } else { "$fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" })" }
+            if (-not $gone) { "$n (cannot be checked: $($why.Exception.Message -replace $hidden, '?'))`n    $(if ($why.CategoryInfo.Category -eq 'ObjectNotFound') { $delete } else { "$fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" })" }
         }
     }
 }

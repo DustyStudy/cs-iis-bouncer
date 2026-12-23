@@ -555,7 +555,8 @@ from `config` into `hub` do not count. To keep a folder elsewhere, name it under
 counts as a finding.
 
 When the CrowdSec service runs under an account of its own, that account may own and change files in `data`, and nowhere
-else. The commands that the scripts print leave it that right.
+else. The commands that the scripts print leave it that right. A link into `data` from the other folders then counts
+too: the account would choose what `cscli` reads through it.
 
 ## Port guard
 
