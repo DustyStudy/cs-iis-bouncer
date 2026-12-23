@@ -35,7 +35,7 @@ Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `ap
 body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSec, and restores all of
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
 full detail to `C:\cs-proof\results.txt`. Test 9 (HTTP/2 request trailers) is not automated.
-OBSERVE rows record what happens and fail nothing; among them are known limits and false positives (39m, 39n) and the
+OBSERVE rows record what happens and fail nothing; among them are known limits and false positives (39m) and the
 largest ordinary bodies with the default `appsec_timeout_ms` (39q to 39s).
 
 `custom/cs-proof` turns off CRS rule 920420, which refuses content types outside a short list, `text/plain` among them:
