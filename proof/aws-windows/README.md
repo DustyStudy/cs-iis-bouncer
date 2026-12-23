@@ -11,11 +11,11 @@ and an instance role limited to the SSM Agent channel APIs (not `AmazonSSMManage
 reading the six artifact keys, with `kms:Decrypt` only via S3 for that bucket.
 
 At first boot `user_data` pulls `setup.ps1` from the bucket and runs it as SYSTEM. It installs IIS
-with ASP.NET 4.x and WCF HTTP Activation, the ASP.NET Core 10 Hosting Bundle (SHA512 from Microsoft's
+with ASP.NET 4.x, classic ASP and WCF HTTP Activation, the ASP.NET Core 10 Hosting Bundle (SHA512 from Microsoft's
 release metadata), adds a self-signed cert and an HTTPS binding, installs CrowdSec 1.8.3 from the
 GitHub MSI (SHA256-checked), the `appsec-virtual-patching`, `appsec-generic-rules` and
 `appsec-crs-inband` collections, the test rules in `appsec/` (T-JSON, T-XML, T-CMD, T-SQLI, T-SCAN) and
-an AppSec listener on `127.0.0.1:7422` (`appsec-default`, `crs-inband`, `custom/cs-proof`), then runs
+an AppSec listener on `127.0.0.1:7422` with 8 `routines` (`appsec-default`, `crs-inband`, `custom/cs-proof`), then runs
 `scripts/install.ps1 -Enforce`, writes `default.aspx` and `bitness.aspx`, deploys the test apps,
 smoke-tests each one, and finally writes `C:\cs-proof\done.txt`. Log: `C:\cs-proof\setup.log`.
 
@@ -24,20 +24,28 @@ Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `ap
 | Path | Pool | App |
 |---|---|---|
 | `/x.aspx`, `/params.ashx`, `/Svc.asmx`, `/Svc.svc` | DefaultAppPool (x64, .NET 4) | WebForms page, IHttpHandler, ASMX, WCF webHttp |
+| `/hash.ashx`, `/sess.ashx`, `/x.lane`, `/dd/`, `/ee/` | DefaultAppPool | length and SHA-256 of the body; a page with session state; classic ASP under another extension and as a default document; a 404 page with ExecuteURL |
+| `/rw-begin/`, `/rw-auth/`, `/rw-hash/`, `/rw-sess/` | DefaultAppPool | an HTTP module that moves the rest of the path to `id=` of one of these pages (`RewritePath`) |
 | `/x86/...` (same files) | CsX86 (32-bit) | as above, for test 21 |
-| `/core/home/json`, `/core/home/form`, `/core/min` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
+| `/core/home/json`, `/core/home/form`, `/core/min`, `/core/hash` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
 | `/mvc5/home/json` | CsMvc5 (x64, .NET 4) | classic MVC 5 (App_Code compiled at runtime) |
 
-`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 35) against
+`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 39) against
 `http://localhost` on the instance, including the tests that change the bouncer config, the AppSec
 body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSec, and restores all of
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
 full detail to `C:\cs-proof\results.txt`. Test 9 (HTTP/2 request trailers) is not automated.
+OBSERVE rows record what happens and fail nothing; among them are known limits and false positives (39m, 39n) and the
+largest ordinary bodies with the default `appsec_timeout_ms` (39q to 39s).
+
+`custom/cs-proof` turns off CRS rule 920420, which refuses content types outside a short list, `text/plain` among them:
+with it these tests would only show that rule. A server with the CRS as it comes blocks such requests.
 
 Off AWS, `setup.ps1 -FileDir <folder>` takes the same files from a local folder laid out like the
 bucket (`testapps.zip`, `run-tests.ps1`, `bouncer\<arch>\crowdsec-iis-bouncer.dll`,
 `scripts\install.ps1`) and names the certificate `localhost`. The `live-test` workflow
-(`.github/workflows/live-test.yml`) runs it this way on GitHub's Windows Server runners.
+(`.github/workflows/live-test.yml`) runs it this way on GitHub's Windows Server runners. Only there run the checks of the
+locked folders, the port guard, the registry copy of the config and `uninstall.ps1` (with the functions of `live-checks.ps1`).
 
 ## Inputs
 
@@ -96,7 +104,8 @@ curl.exe -s -o NUL -w "%{http_code}`n" "http://$h/.env"    # 403 from the bounce
 
 On the instance: `Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 20`.
 
-Run the live tests (about 15 minutes) and read the table:
+Run the live tests (about 20 minutes) and read the table. SSM cuts the output at 24,000 characters; the whole table is at the
+end of `results.txt`:
 
 ```powershell
 $iid = terraform output -raw instance_id
