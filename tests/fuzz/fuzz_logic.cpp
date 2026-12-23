@@ -23,7 +23,7 @@ enum Target {
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
     kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kPathSpellings,
     kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType,
-    kXmlCopy, kExtraReadings, kTargets
+    kXmlCopy, kExtraReadings, kNeedsSecondLook, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -228,6 +228,23 @@ void Run(uint8_t sel, std::string_view d) {
         if (copy.size() > limit + 3) abort();  // 3: a completed XML tag
         if (!ok && (!copy.empty() || std::any_of(out.begin(), out.end(), [](const Reading& x) { return !x.type.empty(); }))) abort();
         CheckReadings(out, limit);
+        break;
+    }
+    case kNeedsSecondLook: {  // path LF raw path LF query LF processor LF headers
+        auto [path, rest] = Split(d, "\n");
+        auto [rawPath, rest2] = Split(rest, "\n");
+        auto [query, rest3] = Split(rest2, "\n");
+        auto [processor, headers] = Split(rest3, "\n");
+        Look a;
+        PathSpellings(std::string(path), &a.paths);
+        a.raw_path = std::string(rawPath);
+        a.query = std::string(query);
+        a.script = ScriptOf(std::string(path), std::string(processor));
+        a.headers = ParseHeaders(headers);
+        if (NeedsSecondLook(a, a, true)) abort();
+        Look b = a;
+        b.query += "x";
+        if (!NeedsSecondLook(a, b, false)) abort();
         break;
     }
     case kLogText: {

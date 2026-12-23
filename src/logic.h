@@ -89,9 +89,10 @@ std::string ToOriginForm(const std::string& rawUrl);
 // a parameter (Request.Params["x"], Request("x"), $_REQUEST). Net: System.Web.
 enum Script : unsigned { kScriptAsp = 1, kScriptPhp = 2, kScriptNet = 4 };
 
-// The Script bits of a cooked path: a segment ends in .asp, .php or an ASP.NET handler's extension (any case).
-// shortcut: a default document or a rewritten URL ("/" run by index.php) has none, add a setting if rules need it there.
-unsigned ScriptOf(const std::string& cookedPath);
+// The Script bits of a cooked path: a segment ends in .asp, .php or an ASP.NET handler's extension (any case). processor:
+// IScriptMapInfo::GetScriptProcessor of the handler IIS chose, when known ("C:\\PHP\\php-cgi.exe|args", "...\\asp.dll").
+// shortcut: a renamed PHP or a proxy to one has no bit, no name says what it is.
+unsigned ScriptOf(const std::string& cookedPath, const std::string& processor = std::string());
 
 struct RequestInfo {
     std::string ip, uri, host, verb, user_agent;
@@ -189,6 +190,18 @@ bool XmlCopy(const std::string& contentType, std::string_view body, bool truncat
 // a parameter entity. Then copy is empty and out has the query's readings only, to send when the detection is allowed.
 bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
                    unsigned allow, std::string* copy, std::vector<Reading>* out);
+
+// What the first look at a request showed AppSec, and what the application will get now (URL Rewrite, RewritePath).
+struct Look {
+    std::vector<std::string> paths;  // PathSpellings of the cooked path; now: the cooked path alone will do
+    std::string raw_path, query;     // as in the request line, the query without '?'
+    unsigned script = 0;             // the Script bits
+    Headers headers;
+};
+
+// True when AppSec must be asked again: a path, the raw path or the query it was not asked about, a script bit it was not
+// shown, or (compareHeaders) other headers, X-Original-URL aside.
+bool NeedsSecondLook(const Look& first, const Look& now, bool compareHeaders);
 
 // The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
 // make AppSec work much more than for a max_body_bytes body (its time grows with the bytes, ~1-5 ms per KB

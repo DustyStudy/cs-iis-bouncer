@@ -1705,6 +1705,42 @@ int main() {
               out.empty() && copy == "a=1");
     }
 
+    // The second look: field by field, and the script IIS chose.
+    {
+        Look first;
+        first.paths = {"/a?id=1", "/a"};
+        first.raw_path = "/a";
+        first.script = kScriptNet;
+        first.headers = {{"Accept", "x"}, {"X-Foo", "1"}};
+        Look now = first;
+        now.paths = {"/a"};
+        CHECK(!NeedsSecondLook(first, now, true));
+        now.query = "id=1";  // "/a?id=1" was a path
+        CHECK(NeedsSecondLook(first, now, true));
+        now = first;
+        now.paths = {"/A"};
+        CHECK(NeedsSecondLook(first, now, false));
+        now = first;
+        now.raw_path = "/b";
+        CHECK(NeedsSecondLook(first, now, false));
+        now = first;
+        now.script = 0;
+        CHECK(!NeedsSecondLook(first, now, false));
+        now.script = kScriptNet | kScriptPhp;
+        CHECK(NeedsSecondLook(first, now, false));
+        now = first;
+        now.headers.insert(now.headers.begin() + 1, {"X-Original-URL", "/old"});
+        CHECK(!NeedsSecondLook(first, now, true) && !NeedsSecondLook(now, first, true));
+        now.headers.back().second = "2";
+        CHECK(NeedsSecondLook(first, now, true) && !NeedsSecondLook(first, now, false));
+        now.headers.pop_back();
+        CHECK(NeedsSecondLook(first, now, true) && NeedsSecondLook(now, first, true));
+
+        CHECK(ScriptOf("/", "C:\\Program Files\\PHP\\php-cgi.exe") == kScriptPhp && ScriptOf("/x", "\"C:\\p\\PHP.EXE\"|-c \"C:\\x\\asp.dll\"") == kScriptPhp);
+        CHECK(ScriptOf("/x.phtml", "%windir%\\system32\\inetsrv\\asp.dll") == kScriptAsp && ScriptOf("/x", "C:\\F\\v4.0\\aspnet_isapi.dll") == kScriptNet);
+        CHECK(ScriptOf("/x", "C:\\php\\other.exe") == 0 && ScriptOf("/x", "x|php") == 0 && ScriptOf("/x.asp", "C:\\php\\php-cgi.exe") == (kScriptAsp | kScriptPhp));
+    }
+
     // Utf8CutLength: only a trailing incomplete character is dropped.
     CHECK(Utf8CutLength("") == 0 && Utf8CutLength("abc") == 3 && Utf8CutLength("a\xC3") == 1);
     CHECK(Utf8CutLength("a\xE4\xB8") == 1 && Utf8CutLength("a\xF0\x9F\x98") == 1 && Utf8CutLength("a\xF0\x9F\x98\x80") == 5);

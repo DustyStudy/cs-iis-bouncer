@@ -759,8 +759,11 @@ bool PathSpellings(const std::string& cooked, std::vector<std::string>* out) {
     return true;
 }
 
-unsigned ScriptOf(const std::string& cooked) {
-    unsigned script = 0;
+unsigned ScriptOf(const std::string& cooked, const std::string& processor) {
+    const std::string exe = Lower(processor.substr(0, processor.find('|')));
+    const std::string file = Trim(exe.substr(exe.find_last_of("\\/") + 1));
+    unsigned script = (file.compare(0, 3, "php") == 0 ? kScriptPhp : 0) | (file.compare(0, 7, "asp.dll") == 0 ? kScriptAsp : 0) |
+                      (file.compare(0, 16, "aspnet_isapi.dll") == 0 ? kScriptNet : 0);
     for (size_t b = 0, e; b < cooked.size(); b = e + 1) {
         e = std::min(cooked.find('/', b), cooked.size());
         const std::string seg = Lower(cooked.substr(b, e - b));
@@ -3190,6 +3193,24 @@ bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_vi
     if (ok) out->insert(out->end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
     else copy->clear();
     return ok;
+}
+
+bool NeedsSecondLook(const Look& first, const Look& now, bool compareHeaders) {
+    // Field by field: a decoded path "/a?id=1" without a query is not the path "/a" with one.
+    auto differ = [](const Headers& a, const Headers& b) {
+        auto next = [](const Headers& h, size_t i) {  // URL Rewrite adds X-Original-URL to every request it changes
+            while (i < h.size() && Lower(h[i].first) == "x-original-url") ++i;
+            return i;
+        };
+        size_t i = next(a, 0), j = next(b, 0);
+        for (; i < a.size() && j < b.size() && a[i] == b[j]; i = next(a, i + 1)) j = next(b, j + 1);
+        return i < a.size() || j < b.size();
+    };
+    return now.raw_path != first.raw_path || now.query != first.query || (now.script & ~first.script) != 0 ||
+           std::any_of(now.paths.begin(), now.paths.end(), [&first](const std::string& p) {
+               return std::find(first.paths.begin(), first.paths.end(), p) == first.paths.end();
+           }) ||
+           (compareHeaders && differ(first.headers, now.headers));
 }
 
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
