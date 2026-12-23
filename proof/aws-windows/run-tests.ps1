@@ -310,6 +310,7 @@ public class LiveReply { public int Code; public int Ms; public string Body = ""
 public static class LiveClient
 {
     public static int Port = 80;
+    public static int NotOpened;
 
     // Ordinary text in which every line is different, so a lost, repeated or swapped piece changes the hash.
     public static byte[] Text(int length)
@@ -338,12 +339,29 @@ public static class LiveClient
         return m.ToArray();
     }
 
+    // http.sys keeps the port of a client whose upload it refused in TIME_WAIT. When Windows gives a new connection that
+    // port, its SYN can be ignored for 21 s (reproduced without IIS and the module): then again, from another port.
+    private static async Task<TcpClient> Connect()
+    {
+        for (int n = 1; ; n++)
+        {
+            var c = new TcpClient();
+            Task open = c.ConnectAsync(IPAddress.Loopback, Port);
+            if (n == 3 || await Task.WhenAny(open, Task.Delay(2500)) == open) { await open; return c; }
+            Task seen = open.ContinueWith(t => t.Exception);
+            c.Close();
+            System.Threading.Interlocked.Increment(ref NotOpened);
+        }
+    }
+
     // One request on a connection of its own: head and first, then after pauseMs rest (null: nothing more, so the server
     // has to end it). With "Expect: 100-continue" in head, rest goes out on the 100. Ms: from the end of first to the answer.
     public static async Task<LiveReply> Send(string head, byte[] first, byte[] rest, int pauseMs, int limitMs)
     {
         var r = new LiveReply();
-        using (var c = new TcpClient())
+        TcpClient opened;
+        try { opened = await Connect(); } catch (SocketException e) { r.Error = e.Message; return r; }
+        using (TcpClient c = opened)
         {
             Task work = Exchange(c, r, head, first, rest, pauseMs);
             if (await Task.WhenAny(work, Task.Delay(limitMs)) != work) { r.Error = "no answer after " + limitMs + " ms"; c.Close(); }
@@ -354,7 +372,6 @@ public static class LiveClient
 
     private static async Task Exchange(TcpClient c, LiveReply r, string head, byte[] first, byte[] rest, int pauseMs)
     {
-        await c.ConnectAsync(IPAddress.Loopback, Port);
         c.NoDelay = true;
         NetworkStream s = c.GetStream();
         byte[] h = Encoding.GetEncoding(28591).GetBytes(head);  // characters 80 to FF as that byte
@@ -1364,6 +1381,9 @@ try {
         Add-Row '27b' 'AppSec with 8 routines listens within 60 s' '<=60 s' "$listens s" $(if ($listens -le 60) { 'PASS' } else { 'FAIL' }) ''
         Add-Row '27' 'CrowdSec restart: stops within 60 s' 'no kill' '-' $(if ($csKills -eq $k) { 'PASS' } else { 'FAIL' }) $csNote
     }
+
+    # ---- 24z: connections of the test client that did not open at once ----
+    if ([LiveClient]::NotOpened) { Add-Row '24z' 'connections opened again from another port' '-' ([LiveClient]::NotOpened) 'OBSERVE' '' }
 
     # ---- 25: which build is installed ----
     if (Test-Block @('25')) {

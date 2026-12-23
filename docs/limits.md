@@ -203,7 +203,7 @@ Run with `log_only: true` first: event 1001 shows them. For the ones you need, a
 
 With the CRS, AppSec can also block a raw binary body sent as `application/octet-stream` (for example with
 `curl --data-binary`; not a file in a `multipart/form-data` form): it reads a type it does not know as a form. In the live
-test it blocked harmless UTF-16 JSON, and passed 10 bytes of a ZIP header. This is AppSec's verdict, so no `allow`
+test it blocked harmless UTF-16 JSON, and passed 40 KB of random bytes and a DLL. This is AppSec's verdict, so no `allow`
 changes it. Test such a path with `log_only=true` first, then keep that, use `off=true`, or turn the rule off in CrowdSec.
 
 A client that needs more than 10 s to send the first `max_body_bytes` of its body gets 408: at 64 KB that is slower than
