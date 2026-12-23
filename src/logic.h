@@ -43,6 +43,7 @@ struct Config : Policy {
     std::string appsec_url = "http://127.0.0.1:7422/";
     std::string api_key;
     unsigned appsec_timeout_ms = 200;
+    unsigned appsec_routines = 0;  // the "routines" of the AppSec listener, 0: not given
     LogQuery log_query = LogQuery::Names;
     std::vector<Cidr> trusted_proxies;
     std::string client_ip_header = "X-Forwarded-For";

@@ -327,6 +327,8 @@ Config ParseConfig(const std::string& textIn, std::vector<std::string>* errors) 
             else c.api_key = val;
         } else if (key == "appsec_timeout_ms") {
             if (!ParseUInt(val, 10, 60000, &c.appsec_timeout_ms)) err("appsec_timeout_ms must be 10-60000");
+        } else if (key == "appsec_routines") {
+            if (!ParseUInt(val, 0, 1024, &c.appsec_routines)) err("appsec_routines must be 0-1024");
         } else if (key == "appsec_failure_action") {
             if (!ParseFailureAction(val, &c.failure_blocks)) err("appsec_failure_action must be passthrough or ban");
         } else if (key == "log_only") {

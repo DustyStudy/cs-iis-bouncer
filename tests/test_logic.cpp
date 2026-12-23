@@ -1374,6 +1374,8 @@ int main() {
         Config d = parse("", 0);
         CHECK(d.log_query == LogQuery::Names && d.trusted_proxies.empty() && d.client_ip_header == "X-Forwarded-For");
         CHECK(d.max_concurrent_bodies == 32 && d.max_concurrent_bodies_per_client == 8 && d.overrides.empty());
+        CHECK(d.appsec_routines == 0 && parse("appsec_routines: 0", 0).appsec_routines == 0 && parse("appsec_routines: 1024", 0).appsec_routines == 1024);
+        for (const char* bad : {"1025", "-1", "two", ""}) CHECK(parse("appsec_routines: " + std::string(bad), 1).appsec_routines == 0);
         Config n = parse("body_limit_action: Block\nlog_query: NONE\ntrusted_proxies: 10.0.0.0/8, 192.0.2.10 ,2001:db8::/32\n"
                          "client_ip_header: X-Real-IP\nmax_concurrent_bodies: 64\nmax_concurrent_bodies_per_client: 1000\n", 0);
         CHECK(n.body_limit == BodyLimit::Block && n.log_query == LogQuery::None && n.trusted_proxies.size() == 3);
