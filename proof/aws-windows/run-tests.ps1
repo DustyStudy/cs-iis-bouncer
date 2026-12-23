@@ -216,6 +216,18 @@ function Wait-AppsecReady {
         Start-Sleep -Seconds 3
     }
 }
+# AppSec works on after the module stopped waiting, and a new worker process does not know of those calls: until
+# CrowdSec has used under 15% of one CPU for a second, so the next test measures its own load only.
+function Wait-AppsecIdle {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    for ($idle = 0; $idle -lt 2) {
+        if ($sw.Elapsed.TotalSeconds -gt 90) { throw 'CrowdSec still busy after 90 s' }
+        $cpu = (Get-Process crowdsec).TotalProcessorTime.TotalMilliseconds
+        Start-Sleep -Milliseconds 500
+        if ((Get-Process crowdsec).TotalProcessorTime.TotalMilliseconds - $cpu -lt 75) { $idle++ } else { $idle = 0 }
+    }
+    Write-Detail "crowdsec idle after $([int]$sw.Elapsed.TotalSeconds) s"
+}
 # Who holds TCP connections to and on AppSec's port, by state and process.
 function Get-AppsecConnection {
     $parts = foreach ($side in 'RemotePort', 'LocalPort') {
@@ -646,6 +658,7 @@ try {
         # Round 7: slow AppSec calls at once each end at the deadline, and a small GET sent meanwhile still answers
         # quickly (the old sync calls held each IIS thread for about 4 s). Wall-clock bounds include curl and the
         # 1 MB upload, so they are wider than the appsec_us bounds.
+        Wait-AppsecIdle  # 19b and 19c left work behind
         Invoke-Recycle 'DefaultAppPool'
         [void](Invoke-Req '/x.aspx')  # start the worker first, so start-up time is not counted
         $mark = Get-Watermark
@@ -1186,17 +1199,21 @@ try {
         $flood = Get-Head '/params.ashx' @($form, 'Content-Length: 60002', 'X-Forwarded-For: 198.51.100.66')
         $slowForm = [Text.Encoding]::ASCII.GetBytes('a=' + ('x' * 60000))
         foreach ($gate in $true, $false) {
-            if (-not $gate) { Set-BouncerConfig @{ appsec_routines = 0 } }
+            # Both start alike: CrowdSec idle, a new worker process.
+            Wait-AppsecIdle
+            if ($gate) { Invoke-Recycle } else { Set-BouncerConfig @{ appsec_routines = 0 } }
             [void](Invoke-Req '/params.ashx')
             $attack = [LiveClient]::Loop($flood, $slowForm, 12, 8)
             Start-Sleep -Milliseconds 500
             $visits = @(foreach ($n in 1..5) { [LiveClient]::Loop((Get-Head '/x.aspx' @("X-Forwarded-For: 198.51.100.1$n") -Method GET), $null, 1, 7) }) | ForEach-Object { $_.Result }
             $late = @($visits | Where-Object { $_.Code -ne 200 }).Count
             $note = "$late of $($visits.Count) visitor GETs refused, max $(($visits | Measure-Object Ms -Maximum).Maximum) ms; client $(Format-Code $attack.Result)"
-            if ($gate) { Add-Row '31e' 'visitors while one client floods AppSec' '<=5% refused' (Format-Code $visits) $(if ($visits.Count -ge 50 -and $late -le 0.05 * $visits.Count) { 'PASS' } else { 'FAIL' }) $note }
+            # The number of GETs is their pace: Ms does not count the time to connect and send. Measured on 4 CPUs in 12 runs:
+            # 368-875. With one client on every CPU it was 30-52 on Server 2022 but 101-387 on 2025, where only 19e and
+            # 19f show that reliably; the control below varies as much.
+            if ($gate) { Add-Row '31e' 'visitors while one client floods AppSec' '>=200, <=5% refused' (Format-Code $visits) $(if ($visits.Count -ge 200 -and $late -le 0.05 * $visits.Count) { 'PASS' } else { 'FAIL' }) $note }
             else { Add-Row '31f' 'control: the same with appsec_routines 0' '-' (Format-Code $visits) 'OBSERVE' $note }
             Write-Detail "[31e/f] appsec_routines on=$gate $note"
-            Start-Sleep -Seconds 3  # AppSec still works on the forms nobody waits for
         }
         Write-ConfigBytes $cfgClean; Invoke-Recycle
     }
