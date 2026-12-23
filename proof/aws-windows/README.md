@@ -37,7 +37,7 @@ body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSe
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
 full detail to `C:\cs-proof\results.txt`. Test 9 (HTTP/2 request trailers) is not automated.
 OBSERVE rows record what happens and fail nothing; among them are known limits and false positives (39m) and the
-largest ordinary bodies with the default `appsec_timeout_ms` (39q to 39s), and bodies whose verdict is up to the CRS (39w, 39x).
+largest ordinary bodies with the default `appsec_timeout_ms` (39q to 39s), and bodies whose verdict is up to the CRS (39w, 39x, 39z).
 
 Block 40 points `appsec_url` at a stand-in inside the script that answers every call the same and keeps what it was asked
 about, so its rows test the module alone:
@@ -51,6 +51,7 @@ about, so its rows test the module alone:
 | 40g | 32 clients upload 16 MiB at once with `max_body_bytes` 16777216: no 408 |
 | 40h | a 1 MiB upload that pauses for 3.5 s finishes while three other clients fill the read buffers; one of theirs gets 408, or the row fails |
 | 40i | AppSec answers 500: a GET with 12 KB of cookies passes, with event 1002 |
+| 40j | UTF-16 JSON sent as binary data: one call has the value the page reads |
 
 `custom/cs-proof` turns off CRS rule 920420, which refuses content types outside a short list, `text/plain` among them:
 with it these tests would only show that rule. A server with the CRS as it comes blocks such requests.

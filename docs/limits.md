@@ -199,6 +199,11 @@ Run with `log_only: true` first: event 1001 shows them. For the ones you need, a
 
 `log_only=true` or `off=true` for the path also work, but give up more. Newline-delimited JSON is allowed.
 
+With the CRS, AppSec also blocks a raw binary body with a NUL byte (a ZIP, image or PDF sent as
+`application/octet-stream`, for example with `curl --data-binary`; not a file in a `multipart/form-data` form): it reads a
+type it does not know as a form, and CRS rule 920270 refuses NUL there. This is AppSec's verdict, so no `allow` changes
+it. Turn that rule off in CrowdSec for the path, or use `log_only=true` or `off=true` for it.
+
 A client that needs more than 10 s to send the first `max_body_bytes` of its body gets 408: at 64 KB that is slower than
 about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; lower `max_body_bytes` for the path.
 

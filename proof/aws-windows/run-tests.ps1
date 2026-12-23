@@ -1129,13 +1129,10 @@ try {
         # Whether the CRS takes 25,991 '&' for an attack was not measured; 40f shows the module's part of 39v without it.
         Test-Req '39w' 'the same without the attack' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body '39w.txt' ($xmlLong -f 'sealed')) -Want 200 -Observe
         Test-Req '39x' 'SOAP with 60 KB of JSON in CDATA' '/Svc.asmx' POST @('Content-Type: text/xml; charset=utf-8', $soapAction) (New-Body '39x.txt' ($soap11 -f "<![CDATA[$(& $beacon 60000)]]>")) -Want 200 -Observe
-        # Not as text/plain: there the CRS blocks the raw body for its NUL bytes (920270), attack or not.
-        foreach ($c in @('y', 'UTF-16 JSON as octet-stream', 'saml2', 403), @('z', 'no FP: the same without the attack', 'ok', 200)) {
-            $wide = Join-Path $Bodies "39$($c[0]).txt"
-            [IO.File]::WriteAllBytes($wide, [Text.Encoding]::Unicode.GetBytes("{`"VMwareSSOToken`":`"$($c[2])`"}"))
-            if ($c[3] -eq 403) { Test-Req '39y' $c[1] '/dcjson.ashx' POST @($octet) $wide -Want 403 -EventId 1000 -EventText 'reason=appsec' }
-            else { Test-Req '39z' $c[1] '/dcjson.ashx' POST @($octet) $wide -Want 200 -NoBlockEvent; Set-LastRow ($script:last.body -eq 'token=ok') "the page read '$($script:last.body)'" }
-        }
+        # Documented limit: AppSec reads a type it does not know as a form, and the CRS refuses a NUL byte in one (920270).
+        $binary = Join-Path $Bodies '39z.bin'
+        [IO.File]::WriteAllBytes($binary, [byte[]]@(0x50, 0x4B, 3, 4, 0x14, 0, 0, 0, 8, 0))
+        Test-Req '39z' 'binary body with NUL bytes' '/hash.ashx' POST @($octet) $binary -Want 403 -Observe
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
         # The default timeout: what a slower call than that means for the largest ordinary ones.
         foreach ($c in @('q', '39d', 'application/xml', '/hash.ashx'), @('r', '39h', 'application/x-www-form-urlencoded', '/params.ashx'), @('s', '39k', 'text/plain;charset=UTF-8', '/hash.ashx')) {
@@ -1279,6 +1276,14 @@ try {
             # The call with the body as sent does not count: its type says text, so no rule reads the values in it.
             $whole = @($calls | Where-Object { $_ -match 'union {1100}select' -and -not $_.Contains('<!DOCTYPE') }).Count
             Set-LastRow ($whole -ge 1) "$whole of $($calls.Count) calls"
+
+            # Here and not in block 39: the CRS blocks this body for its NUL bytes, attack or not (39z).
+            $wide = Join-Path $Bodies '40j.txt'
+            [IO.File]::WriteAllBytes($wide, [Text.Encoding]::Unicode.GetBytes('{"VMwareSSOToken":"saml2"}'))
+            Test-Req '40j' 'UTF-16 JSON: AppSec sees the value the page reads' '/dcjson.ashx' POST @($octet) $wide -Want 200 -NoBlockEvent
+            $calls = @($fake.Take())
+            $plain = @($calls | Where-Object { $_ -match 'VMwareSSOToken"\s*:\s*"saml2"' }).Count
+            Set-LastRow ($plain -ge 1 -and $script:last.body -eq 'token=saml2') "$plain of $($calls.Count) calls; the page read '$($script:last.body)'"
 
             # Every client uploads the largest body the module inspects. With a memory limit for a few of them the rest got 408.
             Set-BouncerConfig ($asked + @{ max_body_bytes = 16777216 })
