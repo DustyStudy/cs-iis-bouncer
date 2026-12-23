@@ -53,9 +53,9 @@ function Test-Port([string]$HostName, [int]$Port) {
 }
 
 try {
-    # 1. IIS with ASP.NET 4.x, classic ASP, WCF HTTP Activation, the console and the scripting tools (WebAdministration, Microsoft.Web.Administration).
+    # 1. IIS with ASP.NET 4.x, classic ASP, CGI (FastCGI for PHP, row 40e), WCF HTTP Activation, the console and the scripting tools (WebAdministration, Microsoft.Web.Administration).
     Write-Step 'Install IIS features'
-    $r = Install-WindowsFeature Web-Server, Web-Asp-Net45, Web-ASP, NET-WCF-HTTP-Activation45, Web-Mgmt-Console, Web-Scripting-Tools
+    $r = Install-WindowsFeature Web-Server, Web-Asp-Net45, Web-ASP, Web-CGI, NET-WCF-HTTP-Activation45, Web-Mgmt-Console, Web-Scripting-Tools
     if (-not $r.Success) { throw "Install-WindowsFeature failed: $($r.ExitCode)" }
     if ($r.RestartNeeded -eq 'Yes') { Write-Warning 'Feature install asks for a restart; continuing.' }
     Import-Module WebAdministration

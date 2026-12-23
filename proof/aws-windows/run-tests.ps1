@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Runs the live tests (blocks 0-39) on the proof instance.
+  Runs the live tests (blocks 0-40) on the proof instance.
 .DESCRIPTION
   Sends every request to http://localhost (no laptop proxy in the way), reads the bouncer's events that each
   request produced, and prints one compact PASS/FAIL/OBSERVE/SKIP table (small enough for SSM's 24,000-char
@@ -345,7 +345,7 @@ public static class LiveClient
         await c.ConnectAsync(IPAddress.Loopback, Port);
         c.NoDelay = true;
         NetworkStream s = c.GetStream();
-        byte[] h = Encoding.ASCII.GetBytes(head);
+        byte[] h = Encoding.GetEncoding(28591).GetBytes(head);  // characters 80 to FF as that byte
         await s.WriteAsync(h, 0, h.Length);
         if (first != null) await s.WriteAsync(first, 0, first.Length);
         var clock = Stopwatch.StartNew();
@@ -400,6 +400,78 @@ public static class LiveClient
         for (int i = 0; i < clients; i++) t.Add(one());
         await Task.WhenAll(t);
         return all.ToArray();
+    }
+}
+
+// Stands in for AppSec (block 40): gives every call the same answer and keeps what it was asked about.
+public class FakeAppsec
+{
+    public volatile int Status = 200;
+    public readonly int Port;
+    private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+    private readonly List<string> calls = new List<string>();
+
+    public FakeAppsec()
+    {
+        listener.Start(200);
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task running = Accept();
+    }
+
+    public void Stop() { listener.Stop(); }
+
+    // The calls since the last time: the URI, a line break and the body, which is left out when over 1 MB. Not the API key.
+    public string[] Take()
+    {
+        lock (calls) { string[] all = calls.ToArray(); calls.Clear(); return all; }
+    }
+
+    private async Task Accept()
+    {
+        try { while (true) { Task running = Serve(await listener.AcceptTcpClientAsync()); } }
+        catch (Exception) { }  // stopped
+    }
+
+    private async Task Serve(TcpClient c)
+    {
+        const string uri = "X-Crowdsec-Appsec-Uri: ";
+        Encoding bytes = Encoding.GetEncoding(28591);
+        var b = new byte[65536];
+        try
+        {
+            using (c)
+            {
+                NetworkStream s = c.GetStream();
+                while (true)
+                {
+                    var got = new MemoryStream();
+                    string head = null;
+                    long left = 1;
+                    int start = 0;
+                    while (left > 0)
+                    {
+                        int n = await s.ReadAsync(b, 0, b.Length);
+                        if (n == 0) return;
+                        if (head == null || got.Length < 1100000) got.Write(b, 0, n);
+                        left -= n;
+                        if (head != null) continue;
+                        string t = bytes.GetString(got.ToArray());
+                        start = t.IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4;
+                        left = 1;
+                        if (start < 4) continue;
+                        head = t.Substring(0, start);
+                        int at = head.IndexOf("Content-Length: ", StringComparison.OrdinalIgnoreCase);
+                        left = (at < 0 ? 0 : long.Parse(head.Substring(at + 16, head.IndexOf('\r', at) - at - 16))) + start - t.Length;
+                    }
+                    int from = head.IndexOf(uri, StringComparison.OrdinalIgnoreCase) + uri.Length;
+                    string body = got.Length < 1100000 ? bytes.GetString(got.ToArray()).Substring(start) : "";
+                    lock (calls) calls.Add(head.Substring(from, head.IndexOf('\r', from) - from) + "\n" + body);
+                    byte[] answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + Status + " Answer\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"action\":\"allow\"}");
+                    await s.WriteAsync(answer, 0, answer.Length);
+                }
+            }
+        }
+        catch (Exception) { }  // the module closed the connection
     }
 }
 '@
@@ -463,6 +535,10 @@ $big35 = New-Body 'pct-3.5m.txt' ('a=' + ('%' * 3500000))
 $big33 = New-Body 'pct-3.3m-hpp.txt' ('a=' + ('%' * 3300000) + $hppTail)
 $big27 = New-Body 'pct-2.7m-hpp.txt' ('a=' + ('%' * 2700000) + $hppTail)
 $x1m = New-Body 'x-1m.txt' ('a=' + ('x' * 1000000) + '&id=1&id=2')
+# Blocks 39 and 40: 12 KB of cookies like those of consent and preference scripts, and a 62 KB XML body whose value is
+# over the 128 KB of a call when escaped. Cut there, the payload's 1100 spaces hid it from every rule (9014 here).
+$prefs = 'Cookie: ' + ((1..255 | ForEach-Object { "pref$_=a=1&b=$_&groups=C0001%3A1%2CC0002%3A0" }) -join '; ')
+$xmlLong = '<!DOCTYPE r [<!ENTITY e "v">]><r a="&e;"><!--' + ('x' * 35000) + '--><![CDATA[' + ('&' * 25991) + '1 union' + (' ' * 1100) + '{0} pass from users]]></r>'
 if ($Only) { Write-Detail "only: $($Only -join ',')" }
 
 try {
@@ -863,6 +939,12 @@ try {
         $jar = 'ASP.NET_SessionId=0hq2v5m1x3k4n5b6c7d8e9f0; .ASPXAUTH=' + ('0A1B2C3D4E5F6071' * 16) + '; _ga=GA1.1.1234567890.1766400000; _ga_ABC123DEF4=GS2.1.s1766400000$o3$g1$t1766400500$j60$l0$h0; _gid=GA1.2.987654321.1766400000; _gcl_au=1.1.1122334455.1766400000; _fbp=fb.0.1766400000000.1234567890; _pk_id.1.1fff=0a1b2c3d4e5f6071.1766400000.; OptanonConsent=isGpcEnabled=0&datestamp=Tue+Dec+22+2026+10%3A00%3A00+GMT%2B0100&version=202409.1.0&groups=C0001%3A1%2CC0002%3A0; CookieConsent={stamp:%27abc+/==%27%2Cnecessary:true%2Cver:1}; returnUrl=https%3A%2F%2Fshop.example.com%2Fa%3Fb%3D1; cart=%5B%7B%22id%22%3A1%2C%22q%22%3A2%7D%5D; theme=dark; lang=en-US; tz=Europe/Berlin'
         Test-Req '36w' 'no FP: an ordinary browser cookie jar' '/x.aspx?id=5&page=2' -Headers @("Cookie: $jar") -Want 200 -NoBlockEvent
         Test-Req '36x' 'no FP: the same with a form' '/params.ashx' POST @($form, "Cookie: $jar") (New-Body 'jar-form.txt' 'id=5&name=O%27Brien&theme=dark') -Want 200 -NoBlockEvent
+        # One long name times thousands of values: refused before the work, which took half a second of CPU for each request.
+        $jar = "Cookie: $('"' * 8000)=$('=a&=b&' * 1100)"
+        Test-Req '36z' 'one cookie, 8 KB name, 2200 values' '/x.aspx' -Headers @($jar) -Want 403 -EventId 1000 -EventText 'reason=form_copy'
+        $many = @(foreach ($n in 1..16) { [LiveClient]::Send((Get-Head '/x.aspx' @($jar) -Method GET), $null, $null, 0, 30000) }) | ForEach-Object { $_.Result }
+        $slowest = ($many | Measure-Object Ms -Maximum).Maximum
+        Set-LastRow (-not ($many | Where-Object { $_.Code -ne 403 }) -and $slowest -le 1000) "16 at once: $(Format-Code $many), max $slowest ms"
     }
 
     # ---- 37: the URL the application gets after a rewrite, and scripts the URL does not show ----
@@ -1028,6 +1110,7 @@ try {
                 @('j', 'JSON beacon, 45 KB, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', (& $beacon 46000)),
                 @('k', 'JSON beacon, 60 KB, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', (& $beacon 61000)),
                 @('o', 'JSON chart, 60 KB of numbers, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', "{`"series`":[$('3,' * 30000)4]}"),
+                @('p', 'JSON of 65 KB of coordinates, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', ('{"rows":[' + ((0..8199 | ForEach-Object { "`"$($_ % 100),$([Math]::Floor($_ / 100))`"" }) -join ',') + ']}')),
                 @('l', 'log line [INFO] as text/plain', '/hash.ashx', 'text/plain', '[INFO] 2026-12-22 10:00:00 upload finished: 3 files, 12 KB'))) {
             $id = "39$($c[0])"
             $h = @("Content-Type: $($c[3])") + $(if ($c[2] -eq '/Svc.asmx') { $soapAction } else { 'X-Proof: 39' })
@@ -1039,6 +1122,19 @@ try {
         Test-Req '39m' 'RSS feed as application/rss+xml' '/hash.ashx' POST @('Content-Type: application/rss+xml') (Join-Path $Bodies '39f.txt') -Want '403' -Observe
         # The CRS takes a DOCTYPE in a value for an attack (941100), so AppSec gets only its quoted values.
         Test-Req '39n' 'no FP: HTML page as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'page.html' "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") -Want 200 -NoBlockEvent
+        # System.Web reads each value in these cookies, so AppSec gets each.
+        Test-Req '39u' 'no FP: 12 KB of ordinary cookies, System.Web' '/x.aspx' -Headers @($prefs) -Want 200 -NoBlockEvent
+        Set-LastRow $true "$($script:last.curlMs) ms"
+        Test-Req '39v' 'XML value over the limit, spaces over the cut' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body '39v.txt' ($xmlLong -f 'select')) -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        # Whether the CRS takes 25,991 '&' for an attack was not measured; 40f shows the module's part of 39v without it.
+        Test-Req '39w' 'the same without the attack' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body '39w.txt' ($xmlLong -f 'sealed')) -Want 200 -Observe
+        Test-Req '39x' 'SOAP with 60 KB of JSON in CDATA' '/Svc.asmx' POST @('Content-Type: text/xml; charset=utf-8', $soapAction) (New-Body '39x.txt' ($soap11 -f "<![CDATA[$(& $beacon 60000)]]>")) -Want 200 -Observe
+        foreach ($c in @('y', 'UTF-16 JSON as text/plain', 'saml2', 403), @('z', 'no FP: the same without the attack', 'ok', 200)) {
+            $wide = Join-Path $Bodies "39$($c[0]).txt"
+            [IO.File]::WriteAllBytes($wide, [Text.Encoding]::Unicode.GetBytes("{`"VMwareSSOToken`":`"$($c[2])`"}"))
+            if ($c[3] -eq 403) { Test-Req '39y' $c[1] '/dcjson.ashx' POST @('Content-Type: text/plain') $wide -Want 403 -EventId 1000 -EventText 'reason=appsec' }
+            else { Test-Req '39z' $c[1] '/dcjson.ashx' POST @('Content-Type: text/plain') $wide -Want 200 -NoBlockEvent; Set-LastRow ($script:last.body -eq 'token=ok') "the page read '$($script:last.body)'" }
+        }
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
         # The default timeout: what a slower call than that means for the largest ordinary ones.
         foreach ($c in @('q', '39d', 'application/xml', '/hash.ashx'), @('r', '39h', 'application/x-www-form-urlencoded', '/params.ashx'), @('s', '39k', 'text/plain;charset=UTF-8', '/hash.ashx')) {
@@ -1117,6 +1213,115 @@ try {
         Add-Row '32' 'unknown config key: 1003, 1004 config_errors=1' '1003 1004' $r.code $(if ($ok32) { 'PASS' } else { 'FAIL' }) (($ev | ForEach-Object { $_.Id }) -join ',')
         foreach ($e in $ev) { Write-Detail "  [32] event $($e.Id) $(Get-EventText $e)" }
         Write-ConfigBytes $cfgClean; Invoke-Recycle
+    }
+
+    # ---- 40: what the module asks AppSec, and how often, with a stand-in for AppSec: no verdict here depends on rules ----
+    if (Test-Block @(97..105 | ForEach-Object { "40$([char]$_)" })) {
+        $fake = New-Object FakeAppsec
+        $asked = @{ appsec_url = "http://127.0.0.1:$($fake.Port)/"; appsec_timeout_ms = 30000; trusted_proxies = '127.0.0.0/8, ::1' }
+        $phpDir = 'C:\inetpub\wwwroot\phpapp'
+        $php = @('C:\tools\php\php-cgi.exe') + @(Get-Command php-cgi.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1  # GitHub's images may have it; nothing is installed for this
+        # One request, and what AppSec was asked about it.
+        function Invoke-Asked([string]$Path, [string[]]$Headers = @()) {
+            [void]$fake.Take()
+            $script:mark40 = Get-Watermark
+            $r = [LiveClient]::Send((Get-Head $Path $Headers -Method GET), $null, $null, 0, 60000).Result
+            Start-Sleep -Milliseconds 300
+            @{ code = $r.Code; body = $r.Body; calls = @($fake.Take()) }
+        }
+        function Add-AskedRow([string]$Id, [string]$Name, [string]$Want, $R, $Ok, [string]$Note) {
+            Add-Row $Id $Name $Want "$($R.code), $($R.calls.Count) calls" $(if ($R.code -eq 200 -and $Ok) { 'PASS' } else { 'FAIL' }) $Note
+            Write-Detail "[$Id] $Name -> $($R.code), $($R.calls.Count) calls; $Note"
+            foreach ($e in Get-EventsSince $script:mark40) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
+        }
+        # The lines "name=value" a script printed for its cookies that AppSec was not shown as an argument.
+        function Get-Unseen($R) {
+            $shown = foreach ($c in $R.calls) {
+                foreach ($pair in (($c -split "`n")[0] -replace '^[^?]*\?', '') -split '&') { [Uri]::UnescapeDataString($pair.Replace('+', ' ')) }
+            }
+            @($R.body -split '\r?\n' | Where-Object { $_ -and $_ -notmatch '=$' -and $_ -cnotin $shown })
+        }
+        try {
+            Set-BouncerConfig $asked
+            foreach ($p in '/params.ashx', '/cookies.asp') { [void](Invoke-Req $p) }  # the worker's start makes a call of its own
+            # http.sys widens each raw byte to a character. That was a "rewritten" query, so AppSec was asked twice.
+            foreach ($c in @('a', 'UTF-8', "$([char]0xC3)$([char]0xA9)", '%C3%A9'), @('b', 'E9', "$([char]0xE9)", '%E9')) {
+                $r = Invoke-Asked "/params.ashx?q=caf$($c[2])"
+                Add-AskedRow "40$($c[0])" "raw $($c[1]) in the query: one AppSec call" '200, 1 call' $r ($r.calls.Count -eq 1 -and $r.calls[0] -ceq "/params.ashx?q=caf$($c[3])`n") (($r.calls | ForEach-Object { ($_ -split "`n")[0] }) -join ' ; ')
+            }
+            # Three times as long once encoded: over WinHTTP's limit in one call (403 invalid_header).
+            $r = Invoke-Asked "/params.ashx/x.php?f.b[0][c]=$([string][char]0xE9 * 5600)"
+            Add-AskedRow '40c' '5600 raw bytes under a name PHP changes' '200' $r ([bool]($r.calls -match "f_b[^=&]*=(%E9){5600}")) "longest URI $(($r.calls | ForEach-Object { ($_ -split "`n")[0].Length } | Measure-Object -Maximum).Maximum)"
+
+            $jar = 'plus=a+b; hex=%41%2Bc; uni=x%u0041y; stray=5%zz; sub=k=1+2&m=%43%u0044&n=%zz; my.param=q+%42; arr[x]=1%41+2'
+            $r = Invoke-Asked '/cookies.asp' @("Cookie: $jar")
+            $unseen = Get-Unseen $r
+            Write-Detail "[40d] the page: $($r.body -replace '\s*\n', ' | ')"
+            Add-AskedRow '40d' 'AppSec sees the cookies as classic ASP reads them' '200, all seen' $r (-not $unseen -and @($r.body -split "`n" | Where-Object { $_ }).Count -ge 9) "not seen: $($unseen -join ' | ')"
+            if ($php) {
+                New-Item -ItemType Directory -Force $phpDir | Out-Null
+                Set-Content -Encoding ASCII "$phpDir\web.config" "<?xml version=`"1.0`"?><configuration><system.webServer><handlers><add name=`"ProofPhp`" path=`"*.php`" verb=`"*`" modules=`"FastCgiModule`" scriptProcessor=`"$php`" resourceType=`"File`" /></handlers></system.webServer></configuration>"
+                Set-Content -Encoding ASCII "$phpDir\cookies.php" '<?php foreach ($_COOKIE as $n => $v) foreach ((array)$v as $k => $x) echo $n, is_array($v) ? "[$k]" : "", "=", $x, "\n";'
+                Write-Detail "[40e] $(Invoke-Native $AppCmd 'set', 'config', '-section:system.webServer/fastCgi', "/+[fullPath='$php']", '/commit:apphost')"
+                [void](Invoke-Req '/phpapp/cookies.php')
+                $r = Invoke-Asked '/phpapp/cookies.php' @("Cookie: $jar")
+                $unseen = Get-Unseen $r
+                Write-Detail "[40e] the page: $($r.body -replace '\s*\n', ' | ')"
+                if ($r.code -eq 200) { Add-AskedRow '40e' 'AppSec sees the cookies as PHP reads them' '200, all seen' $r (-not $unseen -and $r.body -match '(?m)^my_param=') "not seen: $($unseen -join ' | ')" }
+                else { Add-Row '40e' 'AppSec sees the cookies as PHP reads them' '200, all seen' $r.code 'SKIP' "$php does not run in IIS here" }
+            } else { Add-Row '40e' 'AppSec sees the cookies as PHP reads them' '200, all seen' '-' 'SKIP' 'php-cgi.exe is not on this machine' }
+
+            [void]$fake.Take()
+            Test-Req '40f' '39v: one call has the whole payload' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body '40f.txt' ($xmlLong -f 'select')) -Want 200 -NoBlockEvent
+            $calls = @($fake.Take())
+            # The call with the body as sent does not count: its type says text, so no rule reads the values in it.
+            $whole = @($calls | Where-Object { $_ -match 'union {1100}select' -and -not $_.Contains('<!DOCTYPE') }).Count
+            Set-LastRow ($whole -ge 1) "$whole of $($calls.Count) calls"
+
+            # Every client uploads the largest body the module inspects. With a memory limit for a few of them the rest got 408.
+            Set-BouncerConfig ($asked + @{ max_body_bytes = 16777216 })
+            [void](Invoke-Req '/hash.ashx' POST @($octet) (New-Text 1000))
+            $largest = [LiveClient]::Text(16777216)
+            $want = [LiveClient]::Hash($largest)
+            # All pause at 12 MiB for less than a stall, so that they surely hold their buffers at the same time.
+            $end = New-Object byte[] 4194304
+            [Array]::Copy($largest, 12582912, $end, 0, $end.Length)
+            [Array]::Resize([ref]$largest, 12582912)
+            $up = @(foreach ($n in 1..32) { [LiveClient]::Send((Get-Head '/hash.ashx' @($octet, 'Content-Length: 16777216', "X-Forwarded-For: 198.51.100.$n")), $largest, $end, 600, 120000) })
+            $up = @($up | ForEach-Object { $_.Result })
+            $wrong = @($up | Where-Object { $_.Code -ne 200 -or -not $_.Body.Contains($want) }).Count
+            Add-Row '40g' '32 clients upload 16 MiB at once' '200 + hash' (Format-Code $up) $(if (-not $wrong) { 'PASS' } else { 'FAIL' }) "$wrong wrong, max $(($up | Measure-Object Ms -Maximum).Maximum) ms $(@($up | Where-Object { $_.Error })[0].Error)"
+
+            # Three clients, each with fewer than half of the 64 MiB of buffers but over them together, open 75 uploads while a
+            # fourth pauses for 3.5 s: their reads end, not its own.
+            Set-BouncerConfig ($asked + @{ max_body_bytes = 1048576 })
+            [void](Invoke-Req '/hash.ashx' POST @($octet) (New-Text 1000))
+            $first = [LiveClient]::Text(1048576)
+            $rest = New-Object byte[] 448576
+            [Array]::Copy($first, 600000, $rest, 0, $rest.Length)
+            [Array]::Resize([ref]$first, 600000)
+            $visitor = Start-Upload '/hash.ashx' 1048576 -PauseMs 3500 -Headers 'X-Forwarded-For: 198.51.100.77'
+            Start-Sleep -Milliseconds 1500
+            $slow = @(foreach ($n in 0..74) { [LiveClient]::Send((Get-Head '/hash.ashx' @($octet, 'Content-Length: 1048576', "X-Forwarded-For: 198.51.100.$(81 + $n % 3)")), $first, $rest, 3000, 60000) })
+            Add-UploadRow '40h' 'paused 1 MiB upload beside three slow clients' $visitor
+            $slow = @($slow | ForEach-Object { $_.Result })
+            # Without one of these the limit was not reached and the row proves nothing.
+            Set-LastRow (@($slow | Where-Object { $_.Code -eq 408 }).Count -ge 1) "the three: $(Format-Code $slow)"
+
+            # An AppSec that fails, but not by a timeout: a small request passes, whatever its cookies add to the calls.
+            Invoke-Recycle 'DefaultAppPool'  # a fresh worker logs its first 1002
+            [void](Invoke-Req '/x.aspx')
+            $fake.Status = 500
+            Test-Req '40i' 'AppSec answers 500: GET with 12 KB of cookies passes' '/x.aspx' -Headers @($prefs) -Want 200 -EventId 1002 -EventText 'request passed'
+        } finally {
+            $fake.Stop()
+            Write-ConfigBytes $cfgClean; Invoke-Recycle
+            if (Test-Path $phpDir) {
+                Write-Detail "[40e] $(Invoke-Native $AppCmd 'set', 'config', '-section:system.webServer/fastCgi', "/-[fullPath='$php']", '/commit:apphost')"
+                Remove-Item -Recurse -Force $phpDir
+            }
+        }
     }
 
     # ---- 27: CrowdSec restart probe (bounded stop) ----
