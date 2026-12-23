@@ -531,19 +531,35 @@ std::string RoutedHost(const HTTP_REQUEST* raw) {
     return n > 0 ? std::string(buf, n) : Known(raw, HttpHeaderHost);
 }
 
+std::string Utf8(const wchar_t* w, int chars) {
+    if (chars <= 0) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, chars, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, w, chars, &out[0], n, nullptr, nullptr) != n) return std::string();
+    return out;
+}
+
 // The path IIS routes on, in UTF-8: http.sys has already decoded and canonicalized it. Empty if absent.
 std::string CookedPath(const HTTP_REQUEST* raw) {
     const HTTP_COOKED_URL& cu = raw->CookedUrl;
     if (!cu.pAbsPath) return std::string();
     const wchar_t* end = cu.pAbsPath + cu.AbsPathLength / sizeof(wchar_t);  // lengths are in bytes
     if (cu.pQueryString && cu.pQueryString >= cu.pAbsPath && cu.pQueryString < end) end = cu.pQueryString;
-    int chars = static_cast<int>(end - cu.pAbsPath);
-    if (chars <= 0) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, cu.pAbsPath, chars, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string out(static_cast<size_t>(n), '\0');
-    if (WideCharToMultiByte(CP_UTF8, 0, cu.pAbsPath, chars, &out[0], n, nullptr, nullptr) != n) return std::string();
-    return out;
+    const std::string path = Utf8(cu.pAbsPath, static_cast<int>(end - cu.pAbsPath));
+    return path.empty() ? path : csb::ToOriginForm(path);  // an ARR rule's target is "http://farm/path"
+}
+
+// The query string the application gets, with its '?': http.sys leaves it as sent, a rewrite replaces it.
+std::string CookedQuery(const HTTP_REQUEST* raw) {
+    const HTTP_COOKED_URL& cu = raw->CookedUrl;
+    return cu.pQueryString ? Utf8(cu.pQueryString, cu.QueryStringLength / sizeof(wchar_t)) : std::string();
+}
+
+// The path of the raw URL, as the client sent it (or as a rewrite left it).
+std::string RawPath(const HTTP_REQUEST* raw) {
+    const std::string uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
+    return uri.substr(0, uri.find('?'));
 }
 
 // Only "the engine is not there" errors trip the breaker. Timeouts and HTTP error statuses can be
@@ -707,21 +723,47 @@ public:
         return Run(ctx, info);
     }
 
+    // After every module's BEGIN_REQUEST, so after URL Rewrite's site and application rules. What its global rules
+    // changed shows here too: the first look sends the client's own query.
+    REQUEST_NOTIFICATION_STATUS OnPostBeginRequest(IHttpContext* ctx, IHttpEventProvider*) override { return Again(ctx, true); }
+
+    // The last point before the handler: after HttpContext.RewritePath, and with the handler known.
+    REQUEST_NOTIFICATION_STATUS OnPostPreExecuteRequestHandler(IHttpContext* ctx, IHttpEventProvider*) override {
+        return Again(ctx, false);
+    }
+
 private:
     std::shared_ptr<csb::BodyRead> read_;  // set once, before the first read; null: no body to read
+    // The request as the client sent it, for the second look (Again), which must not read the body or judge the policy,
+    // the client's address or the host again: a rule may have rewritten what they come from.
+    struct First {
+        // An enforcing site let the request go on after the last look. Not after a log_only hit: that site would have
+        // ended it there, so log_only stays an exact preview and logs it once.
+        bool open = false;
+        csb::Policy pol;
+        std::string ip, host, id, uri;
+        void* body = nullptr;  // what is inspected of it, in request memory
+        DWORD bodyLen = 0;
+        bool hasBody = false;
+        bool capped = false;       // more body than AppSec is shown (all of it with max_body_bytes 0)
+        bool bodyCut = true;       // only a prefix (maybe none) of the body was read: a multipart close may be missing
+        bool uninspected = false;  // counted in g_count
+        std::string bodyNote;
+    } first_;
+    csb::Look seen_;  // what the last look asked AppSec about
 
     // The request from its start (info null) or from the end of an asynchronous read. After a PENDING result another
     // thread may already have ended the request and deleted this object: nothing of either may be used then.
     REQUEST_NOTIFICATION_STATUS Run(IHttpContext* ctx, IHttpCompletionInfo* info) {
         bool bodyHeld = false;  // body bytes read but not yet put back
         size_t sentBytes = 0;   // what AppSec is (or would be) sent so far; SIZE_MAX after a timeout
-        csb::Policy policy = g_cfg;  // until Check has resolved the site's and path's overrides
+        first_.pol = g_cfg;     // until Check has resolved the site's and path's overrides
         std::shared_ptr<csb::BodyRead> read;  // declared before any guard on its lock: the lock outlives its release
         try {
             if (info) {
                 read = read_;
                 if (!read || !Completed(*read, info))
-                    return ApplyFailure(ctx, policy, "unexpected completion in the bouncer", std::string());
+                    return ApplyFailure(ctx, first_.pol, "unexpected completion in the bouncer", std::string());
             } else {
                 read = read_ = StartRead(ctx);
             }
@@ -729,11 +771,44 @@ private:
                 if (Pump(ctx, read.get())) return RQ_NOTIFICATION_PENDING;
                 bodyHeld = read->len != 0;
             }
-            return Check(ctx, read.get(), &policy, &bodyHeld, &sentBytes);
+            return Check(ctx, read.get(), nullptr, &bodyHeld, &sentBytes);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
             // A request whose body was consumed must not go on without it, whatever the failure action.
             if (bodyHeld) return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
-            return ApplyFailure(ctx, policy, "unexpected error in the bouncer", std::string(), sentBytes);
+            return ApplyFailure(ctx, first_.pol, "unexpected error in the bouncer", std::string(), sentBytes);
+        }
+    }
+
+    // The second look: asks AppSec again when the application gets another URL, script or (early) headers than those the
+    // last look was about.
+    REQUEST_NOTIFICATION_STATUS Again(IHttpContext* ctx, bool early) {
+        if (!first_.open) return RQ_NOTIFICATION_CONTINUE;
+        bool bodyHeld = false;
+        size_t sentBytes = 0;
+        try {
+            const HTTP_REQUEST* raw = ctx->GetRequest()->GetRawHttpRequest();
+            const std::string cooked = CookedPath(raw);
+            csb::Look now;
+            now.paths.push_back(cooked);
+            now.rawPath = RawPath(raw);
+            now.query = CookedQuery(raw);
+            now.script = csb::ScriptOf(cooked);
+            now.headers = csb::WithoutOriginalUrl(RequestHeaders(raw));
+            const IScriptMapInfo* map = early ? nullptr : ctx->GetScriptMap();
+            const PCWSTR processor = map ? map->GetScriptProcessor() : nullptr;
+            const unsigned handler = processor ? csb::ScriptOfProcessor(processor) : 0;
+            if (handler) {
+                now.script |= handler;
+                // PATH_INFO after an extension PathSpellings does not know ("/x.phtml/a"): the script is a path too.
+                const PCWSTR name = ctx->GetScriptName();
+                const std::string script = name ? Utf8(name, static_cast<int>(wcslen(name))) : std::string();
+                if (!script.empty() && cooked.compare(0, script.size() + 1, script + "/") == 0) now.paths.push_back(script);
+            }
+            if (!csb::NeedsSecondLook(seen_, now, early)) return RQ_NOTIFICATION_CONTINUE;
+            first_.open = false;
+            return Check(ctx, nullptr, &now, &bodyHeld, &sentBytes);
+        } catch (...) {
+            return ApplyFailure(ctx, first_.pol, "unexpected error in the bouncer", std::string(), sentBytes);
         }
     }
 
@@ -803,15 +878,16 @@ private:
     static csb::Policy PolicyOf(IHttpContext* ctx) {
         if (g_cfg.overrides.empty()) return g_cfg;
         const HTTP_REQUEST* raw = ctx->GetRequest()->GetRawHttpRequest();
-        const std::string uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
         const std::string cooked = CookedPath(raw);
         std::vector<std::string> readings;
-        const bool elsewhere = csb::AmbiguousPath(uri.substr(0, uri.find('?')), cooked, &readings);
+        const bool elsewhere = csb::AmbiguousPath(RawPath(raw), cooked, &readings);
         return csb::PolicyFor(g_cfg, SiteName(ctx), cooked, elsewhere, readings);
     }
 
-    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, csb::BodyRead* read, csb::Policy* policy, bool* bodyHeld,
-                                             size_t* sentBytes) {
+    // One look at the request: the first one (again null), or a later one at the URL and headers a rewrite left, with the
+    // body, policy and client of the first.
+    REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, csb::BodyRead* read, const csb::Look* again, bool* bodyHeld,
+                                      size_t* sentBytes) {
         IHttpRequest* req = ctx->GetRequest();
         const HTTP_REQUEST* raw = req->GetRawHttpRequest();
         // For the catch-all (FailureBlocks), counted before anything can throw: URL and header bytes.
@@ -823,40 +899,47 @@ private:
         // any remainder stays queued in http.sys for the application to read. Put them back before anything that can
         // throw or answer, so a request that continues keeps its body.
         // InsertEntityBody keeps the pointer until the request ends, so the bytes move to request memory.
-        void* body = nullptr;
-        DWORD bodyLen = read ? read->len : 0;
+        void* body = first_.body;
+        DWORD bodyLen = read ? read->len : first_.bodyLen;
         *sentBytes = rawBytes + bodyLen;
-        if (bodyLen) {
+        if (read && bodyLen) {
             body = ctx->AllocateRequestMemory(bodyLen);
             if (body) memcpy(body, read->buf.get(), bodyLen);
         }
         if (read) read->buf.reset();
-        const bool bodyLost = bodyLen && (!body || FAILED(req->InsertEntityBody(body, bodyLen)));
+        const bool bodyLost = read && bodyLen && (!body || FAILED(req->InsertEntityBody(body, bodyLen)));
         if (!bodyLost) *bodyHeld = false;
 
         csb::RequestInfo ri;
         const std::string peer = FormatIp(req->GetRemoteAddress());
-        ri.uri = csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
+        ri.uri = again ? again->rawPath + again->query
+                       : csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
         const size_t rawQuery = ri.uri.find('?');
         const std::string rawPath = ri.uri.substr(0, rawQuery), cooked = CookedPath(raw), site = SiteName(ctx);
-        *policy = PolicyOf(ctx);
-        const csb::Policy& pol = *policy;
+        if (!again) first_.pol = PolicyOf(ctx);
+        const csb::Policy& pol = first_.pol;
         if (pol.off) return RQ_NOTIFICATION_CONTINUE;
-        ri.script = csb::ScriptOf(cooked);
-        ri.host = RoutedHost(raw);
+        ri.script = again ? again->script : csb::ScriptOf(cooked);
         const std::string verb = req->GetHttpMethod();  // as sent, for the events
         ri.verb = csb::StandardVerb(verb);
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
         ri.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
 
-        const csb::Headers headers = RequestHeaders(raw);
-        ri.ip = csb::ClientIp(peer, g_cfg, headers);
-        const std::string id = NewRequestId();
+        const csb::Headers headers = again ? again->headers : RequestHeaders(raw);
+        if (!again) {
+            first_.ip = csb::ClientIp(peer, g_cfg, headers);
+            first_.host = RoutedHost(raw);
+            first_.id = NewRequestId();
+            first_.uri = ri.uri;
+        }
+        ri.ip = first_.ip;
+        ri.host = first_.host;
+        const std::string& id = first_.id;
         // Trusted fields first; every client-controlled value is quoted (LogValue), so none can forge a field.
         auto where = [&]() {
             return " ip=" + ri.ip + (ri.ip == peer ? std::string() : " peer=" + peer) + " request_id=" + id +
                    " site=" + csb::LogValue(site) + " verb=" + csb::LogValue(verb) + " host=" + csb::LogValue(ri.host) +
-                   " uri=" + csb::LogValue(csb::LogUri(ri.uri, g_cfg.log_query));
+                   " uri=" + csb::LogValue(csb::LogUri(first_.uri, g_cfg.log_query));
         };
 
         if (bodyLost) {
@@ -873,12 +956,13 @@ private:
         using Stop = csb::BodyRead::Stop;
         const BodyInfo info(raw);
         const unsigned long contentLength = info.contentLength;
-        const bool hasBody = read || info.present;
-        bool capped = hasBody;  // more body than AppSec is shown (all of it with max_body_bytes 0)
-        bool bodyCut = true;    // only a prefix (maybe none) of the body was read: a multipart close may be missing
+        if (!again) first_.hasBody = first_.capped = read || info.present;
+        const bool hasBody = first_.hasBody;
+        bool& capped = first_.capped;
+        bool& bodyCut = first_.bodyCut;
         const Stop readStop = read ? read->stopped : Stop::None;  // the client was too slow, or the read was evicted
         const char* readFailure = read ? read->failure : nullptr;
-        std::string bodyNote;
+        std::string& bodyNote = first_.bodyNote;
         if (read) {
             capped = bodyLen > pol.max_body_bytes || (read->known && contentLength > pol.max_body_bytes && bodyLen == read->cap);
             bodyLen = (std::min)(bodyLen, static_cast<DWORD>(pol.max_body_bytes));  // from here: what is inspected
@@ -892,6 +976,8 @@ private:
             if (readFailure)
                 bodyNote = " body=read-stopped-at-" + std::to_string(bodyLen) + "-bytes" +
                            (read->hr ? " hr=" + std::to_string(read->hr) : std::string());
+            first_.body = body;
+            first_.bodyLen = bodyLen;
         }
         // Held through the AppSec calls of a request that sends enough body to make them slow (they queue up in AppSec
         // too). Never while a body is read: a client that stalls has none.
@@ -900,7 +986,9 @@ private:
         auto takeSlot = [&]() {
             if (slot) return true;
             slot.emplace(ri.ip);
-            if (slot->taken) return true;
+            // A second look goes on without one: its request had a slot a moment ago, and an ordinary one must not get 503
+            // because others from its address took it.
+            if (slot->taken || again) return true;
             // Never let the request skip inspection: that would be a bypass anyone can trigger.
             LONG dropped = 0;
             bool logIt = ShouldLog(&g_busyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped);
@@ -967,6 +1055,11 @@ private:
         // The paths IIS or ASP.NET may run for this one; AppSec is asked about each.
         std::vector<std::string> paths;
         const bool badPath = !csb::PathSpellings(cooked, &paths);
+        if (again)
+            for (const std::string& p : again->paths)
+                if (std::find(paths.begin(), paths.end(), p) == paths.end()) paths.push_back(p);
+        seen_ = {paths, rawPath, rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery), ri.script,
+                 csb::WithoutOriginalUrl(headers)};
         bool localReject = badCharset || badMultipart || badStructure || badEncoding || badType || badLimit || badPath;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
         // with those translated and repeated names' values joined as Request.Form and Request.Params join
@@ -1027,7 +1120,7 @@ private:
         const bool ask = !localReject || pol.log_only;
         // A multipart copy leaves the query's and cookies' own joins to the URI (MultipartCopy).
         const bool formCopy = urlencoded && !form.empty();
-        std::string cookedUri;
+        std::string cookedUri = again ? ri.uri : std::string();
         std::string appsecHeaders;
         if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy);
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
@@ -1045,7 +1138,7 @@ private:
             // IIS also runs "/upload.aspx/a" as /upload.aspx (PATH_INFO "/a"): then one more call sends the cooked
             // path cut after the handler segment, so rules anchored on "/upload.aspx" (endsWith) see it.
             // Each other reading of the query or body goes with every such path. Deadlines and verdicts: see AskAll.
-            const std::string query = rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery);
+            const std::string& query = seen_.query;
             auto respelled = [&](const std::string& path) { return !path.empty() && csb::NeedsCookedCheck(rawPath, path); };
             std::vector<std::string> uris(1, rawPath);
             for (const std::string& path : paths)
@@ -1056,7 +1149,7 @@ private:
                 const bool retyped = other && !other->type.empty();
                 csb::RequestInfo rc = ri;
                 rc.uri = uris[u] + (other && !other->query.empty() ? "?" + other->query : query);
-                if (u) cookedUri = rc.uri;
+                if (u || again) cookedUri = rc.uri;
                 if (r || u) appsecHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, retyped ? other->type : std::string());
                 const DWORD len = retyped ? static_cast<DWORD>(other->body.size()) : inspectLen;
                 appsecBytes = (std::max)(appsecBytes, appsecHeaders.size() + size_t{len});
@@ -1078,7 +1171,7 @@ private:
         csb::Verdict v = localReject ? csb::Verdict::Block : csb::MapStatus(status);
         if (v == csb::Verdict::Allow && !readFailure) {
             // The rest of a long body reaches the application unseen: say so, or padding a body hides its payload.
-            if (capped) {
+            if (capped && !again) {
                 InterlockedIncrement64(&g_count.bodyPartial);
                 LONG dropped = 0;
                 try {
@@ -1090,6 +1183,7 @@ private:
                 } catch (...) {
                 }
             }
+            first_.open = readStop == Stop::None;
             return Pass(ctx, pol, readStop, where, bodyNote, id);
         }
 
@@ -1103,7 +1197,12 @@ private:
                      " appsec_us=" + std::to_string(us) + bodyNote;
         } catch (...) {
         }
-        if (readFailure && v != csb::Verdict::Block) return ApplyFailure(ctx, pol, readFailure, detail, appsecBytes, timedOut, id);
+        if (readFailure && v != csb::Verdict::Block) {
+            first_.uninspected = true;
+            const auto result = ApplyFailure(ctx, pol, readFailure, detail, appsecBytes, timedOut, id);
+            first_.open = result == RQ_NOTIFICATION_CONTINUE && !pol.log_only;
+            return result;
+        }
         bool block;
         if (v == csb::Verdict::Block) {
             block = !pol.log_only;
@@ -1138,6 +1237,9 @@ private:
             }
         } else {
             block = csb::FailureBlocks(pol, appsecBytes, timedOut);
+            first_.open = !block && !pol.log_only && readStop == Stop::None;
+            if (first_.uninspected) InterlockedDecrement64(&g_count.uninspected);  // LogFailure counts it: once a request
+            first_.uninspected = !block;
             try {  // a throw here would skip Pass() and its 408 for a timed-out body
                 LogFailure(block,
                            waited ? "waited for AppSec, other requests in progress"
@@ -1206,12 +1308,12 @@ HRESULT __stdcall RegisterModule(DWORD, IHttpModuleRegistrationInfo* info, IHttp
     }
     auto* factory = new (std::nothrow) BouncerFactory();
     if (!factory) return E_OUTOFMEMORY;
-    HRESULT hr = info->SetRequestNotifications(factory, RQ_BEGIN_REQUEST, 0);
+    HRESULT hr = info->SetRequestNotifications(factory, RQ_BEGIN_REQUEST, RQ_BEGIN_REQUEST | RQ_PRE_EXECUTE_REQUEST_HANDLER);
     if (FAILED(hr)) {
         delete factory;
         return hr;
     }
     // Run before URL Rewrite site/app rules, auth and ASP.NET, like ModSecurity's IIS module
-    // (URL Rewrite global rules run earlier, in GL_PRE_BEGIN_REQUEST).
+    // (URL Rewrite global rules run earlier, in GL_PRE_BEGIN_REQUEST). What those change is asked about in the post events.
     return info->SetPriorityForRequestNotification(RQ_BEGIN_REQUEST, PRIORITY_ALIAS_FIRST);
 }

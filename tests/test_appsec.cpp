@@ -551,6 +551,56 @@ static void TestAskAll() {
     CHECK(run(2, 2, 0, {{"0.1", 0, true}}) == "0: 0.0 0.1");
 }
 
+static void TestSecondLook() {
+    csb::Look first;
+    first.paths = {"/shop/x.aspx/1", "/shop/x.aspx"};
+    first.rawPath = "/shop/x.aspx/1";
+    first.query = "?q=1";
+    first.headers = {{"Host", "h"}, {"X-Foo", "1"}};
+    csb::Look now = first;
+    now.paths = {"/shop/x.aspx/1"};
+    CHECK(!csb::NeedsSecondLook(first, now, true));  // not rewritten
+    now.paths = {"/shop/x.aspx"};                    // the first look asked about it too
+    CHECK(!csb::NeedsSecondLook(first, now, true));
+    now.paths = {"/product.aspx"};
+    CHECK(csb::NeedsSecondLook(first, now, true));
+    now.paths = {"/shop/x.aspx/1", "/other"};
+    CHECK(csb::NeedsSecondLook(first, now, true));
+    now = first;
+    now.query = "?q=2";
+    CHECK(csb::NeedsSecondLook(first, now, true));
+    now = first;
+    now.rawPath = "/other";  // what ASP.NET Core reads
+    CHECK(csb::NeedsSecondLook(first, now, true));
+    now = first;
+    now.headers[1].second = "2";
+    CHECK(csb::NeedsSecondLook(first, now, true) && !csb::NeedsSecondLook(first, now, false));
+    now = first;
+    now.headers.push_back({"x-original-url", "/shop"});
+    CHECK(csb::WithoutOriginalUrl(now.headers) == first.headers);
+    now = first;
+    now.script = csb::kScriptPhp;
+    CHECK(csb::NeedsSecondLook(first, now, false) && !csb::NeedsSecondLook(now, first, false));
+    // Path data that became the query: joined, path and query are the same text.
+    first = now = csb::Look();
+    first.paths = {"/a?id=1"};
+    first.rawPath = now.rawPath = "/a%3Fid=1";
+    now.paths = {"/a"};
+    now.query = "?id=1";
+    CHECK(csb::NeedsSecondLook(first, now, true));
+    now.paths = first.paths;
+    now.query = "?";
+    CHECK(!csb::NeedsSecondLook(first, now, true));
+
+    CHECK(csb::ScriptOfProcessor(L"C:\\PHP\\php-cgi.exe") == csb::kScriptPhp);
+    CHECK(csb::ScriptOfProcessor(L"C:\\PHP\\PHP-CGI.EXE|-c C:\\conf\\my.ini") == csb::kScriptPhp);
+    CHECK(csb::ScriptOfProcessor(L"\"C:\\Program Files\\PHP\\php-cgi.exe\"") == csb::kScriptPhp);
+    CHECK(csb::ScriptOfProcessor(L"%windir%\\system32\\inetsrv\\Asp.dll") == csb::kScriptAsp);
+    CHECK(csb::ScriptOfProcessor(L"asp.dll") == csb::kScriptAsp);
+    for (const wchar_t* other : {L"", L"C:\\php\\python.exe|C:\\php\\php.py", L"C:\\Windows\\aspnet_isapi.dll", L"C:\\x\\myasp.dll"})
+        CHECK(csb::ScriptOfProcessor(other) == 0);
+}
+
 using GateResult = csb::AppsecGate::Result;
 
 static GateResult Enter(csb::AppsecGate& gate, const std::string& ip, DWORD ms, std::unique_ptr<csb::AppsecPlace>* place) {
@@ -892,6 +942,7 @@ int main() {
     TestBodyRead();
     TestBodyReads();
     TestAskAll();
+    TestSecondLook();
     TestBodyLimitLog();
     TestAppsecGate();
     TestAbandonedCalls();

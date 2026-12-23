@@ -256,6 +256,42 @@ unsigned AskAll(size_t readings, size_t uris, size_t firstUri, ULONGLONG timeout
     return status;
 }
 
+// The URL, script kinds and headers of a request at one moment.
+struct Look {
+    std::vector<std::string> paths;  // decoded: those AppSec was asked about, or those the application may run now
+    std::string rawPath, query;      // query with its '?'
+    unsigned script = 0;             // Script bits
+    Headers headers;                 // WithoutOriginalUrl
+};
+
+// URL Rewrite adds X-Original-URL to every request it rewrites, and a rule on its presence (CVE-2018-14773) would refuse
+// them all. One the client sent is in the first look.
+inline Headers WithoutOriginalUrl(Headers h) {
+    h.erase(std::remove_if(h.begin(), h.end(), [](const auto& x) { return _stricmp(x.first.c_str(), "X-Original-URL") == 0; }), h.end());
+    return h;
+}
+
+// True when the application gets something AppSec was not asked about, as URL Rewrite, ARR or HttpContext.RewritePath
+// changed it. Path and query are compared apart: "/a%3Fid=1" has the decoded path "/a?id=1", and a rule that emits that
+// makes it "/a" with ?id=1. withHeaders: a rule can build a header from the path; only before the application's own
+// modules run, as those add headers to ordinary requests.
+inline bool NeedsSecondLook(const Look& seen, const Look& now, bool withHeaders) {
+    for (const std::string& p : now.paths)
+        if (std::find(seen.paths.begin(), seen.paths.end(), p) == seen.paths.end()) return true;
+    auto bare = [](const std::string& q) { return q == "?" ? std::string() : q; };  // http.sys may drop a lone '?'
+    return now.rawPath != seen.rawPath || bare(now.query) != bare(seen.query) || (now.script & ~seen.script) ||
+           (withHeaders && now.headers != seen.headers);
+}
+
+// The Script bits of a handler mapping's scriptProcessor ("C:\PHP\php-cgi.exe|arguments", "...\inetsrv\asp.dll").
+// shortcut: goes by the file name, rules for a PHP or ASP engine under another name need .php or .asp in the URL.
+inline unsigned ScriptOfProcessor(std::wstring_view p) {
+    p = p.substr(0, p.find(L'|'));
+    while (!p.empty() && p.back() == L'"') p.remove_suffix(1);
+    const std::wstring name(p.substr(p.find_last_of(L"\\/\"") + 1));  // none: npos + 1 is 0
+    return (_wcsnicmp(name.c_str(), L"php", 3) == 0 ? kScriptPhp : 0u) | (_wcsicmp(name.c_str(), L"asp.dll") == 0 ? kScriptAsp : 0u);
+}
+
 // The body slots: `total` at once, at most `cap` for one client (key). Once half of them are taken, at most 2 * cap
 // for an IPv6 /48 (wide; equal to key for IPv4): one host may hold a whole /48, or many customers share it. As slots
 // run out a client's share shrinks with them, so a few clients at their cap cannot hold every slot; one that holds
