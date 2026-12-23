@@ -22,7 +22,8 @@ enum Target {
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
     kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kPathSpellings,
-    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType, kTargets
+    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType,
+    kXmlCopy, kExtraReadings, kNeedsSecondLook, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -43,6 +44,15 @@ Headers ParseHeaders(std::string_view s) {
         s.remove_prefix(nl + 1);
     }
     return h;
+}
+
+// Whatever the client sent, AppSec's parser reads each document written for it, and a query's reading has nothing else.
+void CheckReadings(const std::vector<Reading>& readings, size_t limit) {
+    if (readings.size() > kMaxReadings) abort();
+    for (const Reading& r : readings)
+        if (r.type.empty() ? r.query.empty() || !r.body.empty()
+                           : !r.query.empty() || r.body.empty() || r.body.size() > limit || UnsafeStructuredBody(r.type, r.body, false))
+            abort();
 }
 
 void Run(uint8_t sel, std::string_view d) {
@@ -67,7 +77,9 @@ void Run(uint8_t sel, std::string_view d) {
         }
         auto [key, headers] = Split(rest, "\n");
         r.script = ScriptOf(r.uri);
-        const std::string block = BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key));
+        size_t cookies = 0;
+        const std::string block = BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key), Reading(), &cookies);
+        if (cookies > block.size()) abort();
         for (size_t i = 0; i < block.size(); ++i) {  // whole CRLF lines of printable ASCII and tabs
             const unsigned char c = static_cast<unsigned char>(block[i]);
             if (c == '\r' ? block.compare(i, 2, "\r\n") != 0 : c == '\n' ? i == 0 || block[i - 1] != '\r' : (c < 0x20 && c != '\t') || c >= 0x7F) abort();
@@ -124,7 +136,11 @@ void Run(uint8_t sel, std::string_view d) {
         std::string out;
         // The module's limit for a max_body_bytes of the form's size: an ordinary form fits, a crafted one may not.
         size_t limit = FormCopyLimit(static_cast<unsigned>(form.size()));
-        if (FormCopy(form, query, ParseHeaders(headers), limit, &out, sel & 0x80 ? kScriptAsp | kScriptPhp : 0) && out.size() > limit) abort();
+        std::vector<Reading> more;
+        if (FormCopy(form, query, ParseHeaders(headers), limit, &out, sel & 0x80 ? kScriptAsp | kScriptPhp : 0, &more)) {
+            if (out.size() > limit) abort();
+            CheckReadings(more, limit);
+        }
         break;
     }
     case kMultipartCopy: {  // query NUL headers NUL Content-Type NUL body; bit 0x80: truncated
@@ -132,8 +148,10 @@ void Run(uint8_t sel, std::string_view d) {
         auto [headers, rest2] = Split(rest, std::string_view("\0", 1));
         auto [ct, body] = Split(rest2, std::string_view("\0", 1));
         std::string out;
+        std::vector<Reading> more;
         size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
-        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out, headers.size() % 4);
+        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out, headers.size() % 4, &more);
+        if (ok) CheckReadings(more, limit);
         // A copy is within the limit and is extra parts, then the untouched body.
         if (!ok && !out.empty()) abort();
         if (!out.empty() && (out.size() > limit || std::string_view(out).substr(out.size() - body.size()) != body)) abort();
@@ -180,6 +198,53 @@ void Run(uint8_t sel, std::string_view d) {
         const std::string type = SniffBodyType(std::string(ct), &body);
         // AppSec's parser reads what it is sent as that type.
         if (!type.empty() && UnsafeStructuredBody(type, body, false)) abort();
+        break;
+    }
+    case kXmlCopy: {  // body; bit 0x80: truncated
+        std::string out;
+        std::vector<Reading> rest;
+        const bool cut = (sel & 0x80) != 0, unsafe = UnsafeStructuredBody("text/xml", d, cut);
+        const size_t limit = FormCopyLimit(static_cast<unsigned>(d.size()));
+        if (!XmlCopy("text/xml", d, cut, limit, &out, &rest)) break;
+        if (unsafe && (!out.empty() || !rest.empty())) abort();
+        // AppSec reads the copy, a cut tag completed, and the application's bytes are all in it.
+        if (!out.empty() && (UnsafeStructuredBody("text/xml", out, cut) || out.find(d) == std::string::npos)) abort();
+        if (out.size() > limit + 3) abort();  // 3: the completed tag
+        CheckReadings(rest, limit);
+        break;
+    }
+    case kExtraReadings: {  // Content-Type LF query LF Cookie LF body; bit 0x80: cut
+        auto [ct, rest] = Split(d, "\n");
+        auto [query, rest2] = Split(rest, "\n");
+        auto [cookie, body] = Split(rest2, "\n");
+        RequestInfo r;
+        r.uri = "/a?" + std::string(query);
+        r.script = static_cast<unsigned>(query.size() % 8);
+        std::string copy;
+        std::vector<Reading> out;
+        const size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
+        const Headers h = {{"Content-Type", std::string(ct)}, {"Cookie", std::string(cookie)}};
+        const bool ok = ExtraReadings(r, h, body, (sel & 0x80) != 0, limit, static_cast<unsigned>(cookie.size()), &copy, &out);
+        if (copy.size() > limit + 3) abort();  // 3: a completed XML tag
+        if (!ok && (!copy.empty() || std::any_of(out.begin(), out.end(), [](const Reading& x) { return !x.type.empty(); }))) abort();
+        CheckReadings(out, limit);
+        break;
+    }
+    case kNeedsSecondLook: {  // path LF raw path LF query LF processor LF headers
+        auto [path, rest] = Split(d, "\n");
+        auto [rawPath, rest2] = Split(rest, "\n");
+        auto [query, rest3] = Split(rest2, "\n");
+        auto [processor, headers] = Split(rest3, "\n");
+        Look a;
+        PathSpellings(std::string(path), &a.paths);
+        a.raw_path = std::string(rawPath);
+        a.query = std::string(query);
+        a.script = ScriptOf(std::string(path), std::string(processor));
+        a.headers = ParseHeaders(headers);
+        if (NeedsSecondLook(a, a, true)) abort();
+        Look b = a;
+        b.query += "x";
+        if (!NeedsSecondLook(a, b, false)) abort();
         break;
     }
     case kLogText: {

@@ -20,21 +20,6 @@
 #include "module_logic.h"
 #include "version.h"
 
-// Stub of the logic lane's interface: delete it once src/logic.h declares Reading and ExtraReadings.
-namespace csb {
-struct Reading {
-    std::string query;  // replaces the request's query, without '?'; empty: the original one
-    std::string body;   // with type, replace the body and Content-Type; an empty type keeps those of the first call
-    std::string type;
-};
-static bool ExtraReadings(const RequestInfo&, const Headers&, std::string_view, bool, size_t, std::vector<Reading>*) { return true; }
-// Stub too: 0 until the logic lane's Config has appsec_routines; then use g_cfg.appsec_routines instead.
-template <class C>
-auto AppsecRoutines(const C& c, int) -> decltype(c.appsec_routines) { return c.appsec_routines; }
-template <class C>
-unsigned AppsecRoutines(const C&, long) { return 0; }
-}  // namespace csb
-
 namespace {
 
 using csb::SrwExclusive;
@@ -85,7 +70,6 @@ PTP_TIMER g_readTimer = nullptr;  // runs while g_reads is not empty: ends reads
 bool g_readTimerOn = false;
 const DWORD kReadTimerMs = 500;
 
-const size_t kMaxReadings = 8;  // more other readings of one request than this are a detection
 
 // 64-bit globals: a plain read can tear on x86.
 LONG64 Load64(volatile LONG64* p) { return InterlockedCompareExchange64(p, 0, 0); }
@@ -405,7 +389,7 @@ void Init() {
         Log(EVENTLOG_WARNING_TYPE, kEvConfig,
             "appsec_url is plain http to another machine: the API key and every request's cookies, credentials and "
             "body cross the network in clear text; use https");
-    const unsigned routines = csb::AppsecRoutines(g_cfg, 0);
+    const unsigned routines = g_cfg.appsec_routines;
     if (routines)
         g_gate = new csb::AppsecGate(routines, csb::AppsecGate::Cap(routines, local ? GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) : 0));
     else
@@ -570,10 +554,17 @@ std::string CookedPath(const HTTP_REQUEST* raw) {
     return path.empty() ? path : csb::ToOriginForm(path);  // an ARR rule's target is "http://farm/path"
 }
 
-// The query string the application gets, with its '?': http.sys leaves it as sent, a rewrite replaces it.
+// The query string the application gets, without its '?': http.sys leaves it as sent, a rewrite replaces it.
 std::string CookedQuery(const HTTP_REQUEST* raw) {
     const HTTP_COOKED_URL& cu = raw->CookedUrl;
-    return cu.pQueryString ? Utf8(cu.pQueryString, cu.QueryStringLength / sizeof(wchar_t)) : std::string();
+    const std::string query = cu.pQueryString ? Utf8(cu.pQueryString, cu.QueryStringLength / sizeof(wchar_t)) : std::string();
+    return query.substr(!query.empty() && query[0] == '?' ? 1 : 0);
+}
+
+// The Script bits of the path, and System.Web's when the worker has it loaded: MVC and Web API URLs have no extension.
+unsigned Script(const std::string& cooked) {
+    const bool net = GetModuleHandleW(L"webengine4.dll") || GetModuleHandleW(L"webengine.dll");  // CLR 4, CLR 2
+    return csb::ScriptOf(cooked) | (net ? csb::kScriptNet : 0u);
 }
 
 // The path of the raw URL, as the client sent it (or as a rewrite left it).
@@ -810,13 +801,13 @@ private:
             const std::string cooked = CookedPath(raw);
             csb::Look now;
             now.paths.push_back(cooked);
-            now.rawPath = RawPath(raw);
+            now.raw_path = RawPath(raw);
             now.query = CookedQuery(raw);
-            now.script = csb::ScriptOf(cooked);
+            now.script = Script(cooked);
             now.headers = csb::WithoutOriginalUrl(RequestHeaders(raw));
             const IScriptMapInfo* map = early ? nullptr : ctx->GetScriptMap();
             const PCWSTR processor = map ? map->GetScriptProcessor() : nullptr;
-            const unsigned handler = processor ? csb::ScriptOfProcessor(processor) : 0;
+            const unsigned handler = processor ? csb::ScriptOf(std::string(), Utf8(processor, static_cast<int>(wcslen(processor)))) : 0;
             if (handler) {
                 now.script |= handler;
                 // PATH_INFO after an extension PathSpellings does not know ("/x.phtml/a"): the script is a path too.
@@ -932,14 +923,14 @@ private:
 
         csb::RequestInfo ri;
         const std::string peer = FormatIp(req->GetRemoteAddress());
-        ri.uri = again ? again->rawPath + again->query
+        ri.uri = again ? again->raw_path + (again->query.empty() ? "" : "?") + again->query
                        : csb::ToOriginForm(std::string(raw->pRawUrl ? raw->pRawUrl : "", raw->RawUrlLength));
         const size_t rawQuery = ri.uri.find('?');
         const std::string rawPath = ri.uri.substr(0, rawQuery), cooked = CookedPath(raw), site = SiteName(ctx);
         if (!again) first_.pol = PolicyOf(ctx);
         const csb::Policy& pol = first_.pol;
         if (pol.off) return RQ_NOTIFICATION_CONTINUE;
-        ri.script = again ? again->script : csb::ScriptOf(cooked);
+        ri.script = again ? again->script : Script(cooked);
         const std::string verb = req->GetHttpMethod();  // as sent, for the events
         ri.verb = csb::StandardVerb(verb);
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
@@ -1078,7 +1069,7 @@ private:
         if (again)
             for (const std::string& p : again->paths)
                 if (std::find(paths.begin(), paths.end(), p) == paths.end()) paths.push_back(p);
-        seen_ = {paths, rawPath, rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery), ri.script,
+        seen_ = {paths, rawPath, rawQuery == std::string::npos ? std::string() : ri.uri.substr(rawQuery + 1), ri.script,
                  csb::WithoutOriginalUrl(headers)};
         bool localReject = badCharset || badMultipart || badStructure || badEncoding || badType || badLimit || badPath;
         // ASP.NET's Request.Form decodes %uXXXX in a form body as it does in the URL: AppSec gets a copy
@@ -1090,36 +1081,16 @@ private:
         // 32-bit pool out of memory: a copy over FormCopyLimit, or one that cannot be built, is a detection.
         const void* inspect = body;
         DWORD inspectLen = static_cast<DWORD>(seen.size());
-        std::string form, typedCopy;
+        std::string form;
         bool badCopy = false;
-        const bool urlencoded = csb::IsFormUrlencoded(ct);
-        // JSON or XML under a type AppSec does not parse is one more reading, with the matching type.
-        std::string_view typed = text;
-        const std::string bodyType = text.empty() || bodyCut ? std::string() : csb::SniffBodyType(ct, &typed);
-        std::vector<csb::Reading> readings;
-        auto addTyped = [&](std::string_view b) {
-            if (!bodyType.empty()) readings.push_back({std::string(), std::string(b), bodyType});
-        };
+        std::vector<csb::Reading> readings;  // what else the application may read in the query and body: a call each
         if (!localReject || pol.log_only) {  // the same requests as ask below
-            std::string_view query = rawQuery == std::string::npos ? std::string_view() : std::string_view(ri.uri).substr(rawQuery + 1);
-            const size_t limit = csb::FormCopyLimit(pol.max_body_bytes);
             try {
-                // A multipart body gets the same joined values, as extra parts in front of it.
-                if (!text.empty())
-                    badCopy = urlencoded ? !csb::FormCopy(text, query, headers, limit, &form, ri.script)
-                                         : !csb::MultipartCopy(ct, text, bodyCut, query, headers, limit, &form, ri.script) ||
-                                               !csb::JsonCopy(ct, text, bodyCut, limit, &form) ||
-                                               !csb::JsonCopy(bodyType, typed, false, limit, &typedCopy);
-                addTyped(typedCopy.empty() ? typed : typedCopy);
-                badCopy = badCopy || !csb::ExtraReadings(ri, headers, text, bodyCut, limit, &readings) ||
-                          readings.size() > kMaxReadings;
+                badCopy = !csb::ExtraReadings(ri, headers, text, bodyCut, csb::FormCopyLimit(pol.max_body_bytes), pol.allow, &form, &readings);
             } catch (const std::bad_alloc&) {
                 badCopy = true;
-            }
-            if (badCopy) {
                 form.clear();
                 readings.clear();
-                addTyped(typed);
             }
             if (allowed(csb::kCheckFormCopy)) badCopy = false;  // AppSec gets the body as sent
             localReject |= badCopy;
@@ -1138,13 +1109,12 @@ private:
         if (allLen > csb::kFailClosedBytes && !takeSlot()) return noSlot();
         // In log_only a locally refused request goes on, so AppSec still sees it, as sent: its rules may match too.
         const bool ask = !localReject || pol.log_only;
-        // A multipart copy leaves the query's and cookies' own joins to the URI (MultipartCopy).
-        const bool formCopy = urlencoded && !form.empty();
         std::string cookedUri = again ? ri.uri : std::string();
+        size_t cookieBytes = 0;  // cookies repeated in the URI
         std::string appsecHeaders;
-        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy);
+        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, csb::Reading(), &cookieBytes);
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
-        size_t appsecBytes = appsecHeaders.size() + sentLen;
+        size_t appsecBytes = appsecHeaders.size() - cookieBytes + sentLen;
         *sentBytes = (std::max)(*sentBytes, appsecBytes);
         bool timedOut = false;  // AppSec was reachable but too slow: something in this request may have made it so
         bool waited = false;    // the deadline passed before this request's turn in AppSec
@@ -1168,11 +1138,12 @@ private:
                 const csb::Reading* other = r ? &readings[r - 1] : nullptr;
                 const bool retyped = other && !other->type.empty();
                 csb::RequestInfo rc = ri;
-                rc.uri = uris[u] + (other && !other->query.empty() ? "?" + other->query : query);
-                if (u || again) cookedUri = rc.uri;
-                if (r || u) appsecHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, retyped ? other->type : std::string());
+                rc.uri = uris[u] + (query.empty() ? "" : "?") + query;
+                if (u) cookedUri = rc.uri;
+                if (r || u)
+                    appsecHeaders = csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, other ? *other : csb::Reading(), &cookieBytes);
                 const DWORD len = retyped ? static_cast<DWORD>(other->body.size()) : inspectLen;
-                appsecBytes = (std::max)(appsecBytes, appsecHeaders.size() + size_t{len});
+                appsecBytes = (std::max)(appsecBytes, appsecHeaders.size() - cookieBytes + size_t{len});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
                 const unsigned got = CallAndTrack(ri.ip, appsecHeaders, retyped ? other->body.data() : inspect, len, deadline, reached,
                                                   &badRequest, &timedOut, &waited, &appsecErr);
@@ -1236,7 +1207,7 @@ private:
                     {badEncoding, "encoding", ": Content-Encoding AppSec cannot read"},
                     {badType, "body_type", ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core"},
                     {badStructure, "structured", ": JSON or XML body AppSec cannot parse"},
-                    {badCopy, "form_copy", ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB)"},
+                    {badCopy, "form_copy", ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB; 8 more readings), or a DOCTYPE with a parameter entity"},
                     {badLimit, "body_limit", ": body longer than max_body_bytes (body_limit_action: block)"},
                     {badPath, "path", ": more handler segments in the path than AppSec is asked about"},
                     {badHeader, "header", ": client sent an X-Crowdsec-Appsec-* header"},
