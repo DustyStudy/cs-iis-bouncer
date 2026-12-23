@@ -1407,7 +1407,7 @@ int main() {
         CHECK(joins("<r><q><a><b><c>sam</c><d>l2</d></b></a></q></r>", "<t>saml2</t>"));  // once for a chain of wrappers
         // What two pieces make together must not break the copy: "]]>", a reference.
         CHECK(joins("<q>]]<x/>>saml2</q>", "<t>]]&gt;saml2</t>") && joins("<q>&<x/>#0;</q>", "<t>&amp;#0;</t>"));
-        CHECK(joins("<q>&lt;a &amp;<x/>&#x3c;&quot;&apos;&#39;&eacute;&#xe9;\xC3\xA9</q>", "<t>&lt;a &amp;&lt;&quot;''&amp;eacute;&#233;\xC3\xA9</t>"));
+        CHECK(joins("<q>&lt;a &amp;<x/>&#x3c;&quot;&apos;&#39;&eacute;&#xe9;\xC3\xA9</q>", "<t>&lt;a &amp;&lt;\"''&amp;eacute;&#233;\xC3\xA9</t>"));
         CHECK(joins("<?xml version=\"1.0\"?><q a='>'>sam<x b=\"/>\"/>l2</q>", "<t>saml2</t>"));
         // One piece of text: nothing to add. Another type, or a body AppSec cannot parse: no copy.
         CHECK(xcopy("<a><b x='1'>text</b>\n</a>").empty() && xcopy("<a/>").empty() && xcopy("<a>x<!--c--></a>\n").empty());
@@ -1516,13 +1516,18 @@ int main() {
         const std::string two = extra(p, "<!DOCTYPE r [<!ENTITY a 'un'><!ENTITY b 'ion'>]><r>&a; &b;<x/> <x/>s</r>");
         CHECK(Has(two, "<t>unions</t>") && Has(two, "<t>un ion s</t>") && Has(two, "<t>un ions</t>"));
         // The document type itself: the URL of an external one, the default of an attribute.
-        CHECK(Has(extra(p, "<!DOCTYPE cXML SYSTEM \"http://h/c.dtd\"><cXML/>"), "<t>&lt;!DOCTYPE cXML SYSTEM &quot;http://h/c.dtd&quot;&gt;</t>"));
+        CHECK(extra(p, "<!DOCTYPE cXML PUBLIC '-//x//&#60;' \"http://h/c.dtd\"><cXML/>") == "<t>-//x//&amp;#60;</t><t>http://h/c.dtd</t>");
+        // Never as markup: "<!DOCTYPE" in a value is an attack to the CRS (941100), and every HTML page starts with it.
+        CHECK(extra(p, "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") == "<t>O'Brien</t>");
+        // What nothing in the document refers to: values of entities, parameter entities, external ids, notations.
+        CHECK(extra(p, "<!DOCTYPE r [<!ENTITY a 'pay&#60;1'><!ENTITY % b \"pay2\"><!ENTITY c SYSTEM 'pay3'><!NOTATION d PUBLIC 'pay4'><!ATTLIST r x CDATA 'pay5'>]><r/>") ==
+              "<t>pay&lt;1</t><t>pay2</t><t>pay3</t><t>pay4</t><t v=\"pay5\"/>");
         CHECK(Has(extra(p, "<!DOCTYPE r [<!-- ]> ' --><!ENTITY a 'l2'><!ATTLIST r x CDATA 'sam&a;'>]><r/>"), "<t v=\"saml2\"/>"));
         CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST y xml:space (default|preserve) 'preserve'>]><r>uni<x/> <x/>on<y> </y>select</r>"), "<t>union select</t>"));
         // Adobe Illustrator's SVG, and declarations of external entities, pass.
         CHECK(Has(extra("application/octet-stream", "<?xml version=\"1.0\"?><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/svg11.dtd\" [\r\n"
                         "<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">\r\n<!ENTITY % x \"y\"><!ENTITY e SYSTEM 'f'>]>\r\n<svg xmlns=\"&ns_svg;\"><g/>&e;</svg>"),
-                  "<t v=\"http://www.w3.org/2000/svg\"/>"));
+                  "<t>-//W3C//DTD SVG 1.1//EN</t><t>http://www.w3.org/svg11.dtd</t><t>http://www.w3.org/2000/svg</t><t>y</t><t>f</t><t v=\"http://www.w3.org/2000/svg\"/>"));
         // Not XML, or a type whose bodies AppSec parses or UnsafeStructuredBody judges: no call.
         for (const char* other : {"", " ", "hello <b>x</b>", "a=1&b=<x>", "<3 you", "< a", "12"}) CHECK(extra(p, other).empty());
         for (const char* ct : {"text/xml", "text/html", "application/json", "multipart/form-data; boundary=b"}) CHECK(extra(ct, "<a>x<!--c-->y</a>").empty());
@@ -1555,7 +1560,33 @@ int main() {
             }
         std::vector<Reading> out;
         std::string primary;
-        CHECK(!ExtraReadings(RequestInfo(), {}, "<a>" + std::string(3000, 'x') + "</b>", false, 2048, 0, &primary, &out) && out.empty());  // one value over the limit
+        // One value over the limit goes in pieces that overlap, cut between characters and references.
+        for (const char* form : {"<r><q>%</q></b>", "<r q=\"%\"></b>"}) {
+            const std::string mark = "MARK", unit = "\xC3\xA9&lt;";
+            for (size_t lead = 1; lead < 500; lead += 23) {
+                std::string text, body = form, all;
+                while (text.size() < 3000) text += unit;
+                text.insert(lead * unit.size(), mark);
+                body.replace(body.find('%'), 1, text);
+                CHECK(ExtraReadings(RequestInfo(), {}, body, false, 2048, 0, &primary, &out) && out.size() >= 2 && out.size() <= 4);
+                for (const Reading& x : out) {
+                    CHECK(x.body.size() <= 2048 && !UnsafeStructuredBody(x.type, x.body, false) && x.body.find("\xEF\xBF\xBD") == std::string::npos);
+                    all += x.body;
+                }
+                CHECK(Has(all, "\xC3\xA9&lt;MARK\xC3\xA9&lt;"));
+            }
+        }
+        // An ordinary SOAP call with JSON, or with markup, in a CDATA section, up to 64 KB: never refused for its joined text.
+        for (const char* row : {"{\"id\":\"17\",\"sku\":\"AB-1\",\"qty\":\"3\"},", "<b/><i/>", "a && b\n"}) {
+            std::string soap = "<s:Envelope xmlns:s=\"u\"><s:Body><user>bob</user><xml><![CDATA[";
+            while (soap.size() < 65000) soap += row;
+            soap += "MARK]]></xml></s:Body></s:Envelope>";
+            CHECK(!UnsafeStructuredBody("text/xml", soap, false));
+            CHECK(ExtraReadings(RequestInfo(), {{"Content-Type", "text/xml; charset=utf-8"}}, soap, false, 131072, 0, &primary, &out) && out.size() <= 3);
+            std::string all = primary;
+            for (const Reading& x : out) all += x.body;
+            CHECK(Has(all, "<t>bob") && Has(all, "MARK</t>"));
+        }
         // Linear time on what a scan could read again and again.
         for (const char* unit : {"<", "<a>", "<a b=", "<!--", "<![CDATA[", "<!DOCTYPE [", "<!DOCTYPE r [<!ENTITY a '", "&", "<a>&a", "&#1", "</a>", "<a>x"}) {
             std::string many = "<a>";
@@ -1616,18 +1647,70 @@ int main() {
             for (const char* f : {"ts", "x", "y", "dx", "dy", "w", "h", "sx", "sy"}) beacon += "\"" + std::string(f) + "\":" + std::to_string(1000 + k) + (f == std::string("sy") ? "}" : ",");
         }
         CHECK(flat(p, beacon + "]", false, 131072).size() < 60000 && ok);
-        // Too many strings, too long paths or too deep: refused, in bounded time.
-        std::string strings = "['a'", deepNames, brackets(1 << 20, '[');
-        for (int k = 0; k < 8000; ++k) strings += ",'a'";
-        CHECK(flat(p, strings + "]").empty() && !ok);
-        CHECK(!flat(p, strings.substr(0, 4 * 7999)).empty() && ok);
+        // 64 KB of any one thing a page sends with fetch() or sendBeacon(): every value is there, under its name.
+        auto fill = [](const std::string& head, size_t n, const std::string& tail, auto item) {
+            std::string b = head;
+            for (int k = 0; b.size() < n; ++k) b += (k ? "," : "") + item(k);
+            return b + tail;
+        };
+        for (size_t n : {1000u, 2000u, 8000u, 16000u, 49000u, 65000u}) {
+            const std::string beaconType = "text/plain;charset=UTF-8";
+            const std::string longPath = "{\"applicationState\":{\"dashboardConfiguration\":{\"measurementCollections\":{\"availableRegionIdentifiers\":[";
+            CHECK(Has(flat(beaconType, fill("{\"series\":[", n, "]}", [](int) { return std::string("3"); }), false, 131072), "3,3,3,3") && ok);
+            CHECK(!flat(beaconType, fill("{\"heatmap\":{\"rows\":[", n, "]}}", [](int) { return std::string("[0,1,0]"); }), false, 131072).empty() && ok);
+            const std::string table = flat(beaconType, fill("{\"rows\":[", n, ",[\"last\"]]}", [](int k) { return "[\"1\",\"A\",\"n" + std::to_string(k) + "\",\"\"]"; }), false, 131072);
+            CHECK(ok && Has(table, "last") && Has(table, "n7"));
+            for (const char* cell : {"(5)", "1 kg", "10%", "$1", "\xE6\x98\xAF", "N/A", "a@b"})
+                CHECK(Has(flat(beaconType, fill("{\"rows\":[", n, "]}", [cell](int) { return "\"" + std::string(cell) + "\""; }), false, 131072), cell) && ok);
+            for (int kind = 0; kind < 5; ++kind) {  // all different
+                auto value = [kind](int k) {
+                    const std::string d = std::to_string(k);
+                    return kind == 0 ? d : kind == 1 ? "1," + d : kind == 2 ? "us-east-" + d : kind == 3 ? d + " kg" : "Main St. " + d;
+                };
+                for (const std::string& head : {std::string("{\"rows\":["), longPath}) {
+                    const std::string all = flat(beaconType, fill(head, n, head == longPath ? "]}}}}" : "]}", [&](int k) { return "\"" + value(k) + "\""; }), false, 131072);
+                    CHECK(ok && Has(all, value(7)) && Has(all, value(40)) && Has(all, value(static_cast<int>(n / 20))));
+                }
+            }
+            const std::string map = flat(beaconType, fill("{", n, "}", [](int k) { return "\"" + std::to_string(k) + "\":\"v" + std::to_string(k) + "\""; }), false, 131072);
+            CHECK(ok && Has(map, "\"" + std::to_string(n / 30) + "\":\"v" + std::to_string(n / 30) + "\""));
+            CHECK(!flat(beaconType, fill("{", n, "}", [](int k) { return "\"" + std::to_string(k) + "\":0"; }), false, 131072).empty() && ok);
+        }
+        // Over 1000 values, only plain words share a member: what can be an attack stays a value of its own, a field too.
+        std::string strings = "{\"r\":[";
+        for (int k = 0; k < 5000; ++k) strings += "\"a\",\"b c\",";
+        const std::string words = flat(p, strings + "\"1 or 1\",\"x--\",\"admin\"],\"role\":\"admin\"}", false, 131072);
+        CHECK(ok && Has(words, ":\"1 or 1\"") && Has(words, ":\"x--\"") && Has(words, ",a,admin\"") && Has(words, "\"role\":\"admin\""));
+        // Too many of those, too long paths or too deep: refused, in bounded time.
+        std::string deepNames, brackets(1 << 20, '['), quotes = "[";
+        for (int k = 0; k < 9000; ++k) quotes += "\"'" + std::to_string(k) + "\",";
+        CHECK(flat(p, quotes + "1]").empty() && !ok);
         for (int k = 0; k < 900; ++k) deepNames += "{'aaaaaaaaaa':{},'b':";
-        CHECK(flat(p, deepNames).empty() && !ok);
+        CHECK(flat(p, deepNames, false, 131072).empty() && !ok);
+        CHECK(flat(p, "{\"" + std::string(30000, 'n') + "\":" + quotes + "1]}", false, 131072).empty() && !ok);
         CHECK(Seconds([&] { flat(p, brackets); CHECK(!ok); }) < 5);
         for (const char* unit : {"/*", "//\n", "{a:", "[1,", "'a',", "1,", "{},", "{'a':1},", "\\", "\xC2\xA0", "new a(", "{\"a\":'"}) {
             std::string body = "[";
             while (body.size() < (1 << 20)) body += unit;
             CHECK(Seconds([&] { flat(p, body, false, 2 << 20); }) < 5);
+        }
+        // DataContractJsonSerializer takes UTF-16 without a mark: one of the first two bytes is NUL.
+        for (bool be : {false, true}) {
+            auto wide = [be](const std::string& ascii) {
+                std::string out;
+                for (char c : ascii) out += be ? std::string(1, '\0') + c : std::string(1, c) + '\0';
+                return out;
+            };
+            for (const char* ct : {"", "text/plain", "application/octet-stream", "application/x-www-form-urlencoded", "text/xml"}) {
+                CHECK(Has(flat(ct, wide("{\"t\":\"saml2\"}")), "{\"t\":\"saml2\"}") && Has(flat(ct, wide(" {'t':'saml2',}")), want));
+                CHECK(Has(flat(ct, wide("{\"t\":\"saml2\",\"u"), true), want));
+            }
+            CHECK(flat(p, wide("hello") + "{").empty() && flat(p, wide("a=1&b=2")).empty());
+            // allow=form_copy: recognised in that encoding too.
+            std::vector<Reading> out;
+            std::string primary;
+            CHECK(!ExtraReadings(RequestInfo(), {{"Content-Type", "application/x-www-form-urlencoded"}}, wide("{\"t\":\"" + std::string(100, '%') + "\"}"), false, 300, 0, &primary, &out) &&
+                  out.size() == 1 && out[0].type == "application/json" && out[0].body.find("{\"t\":\"%") == 0);
         }
     }
 
@@ -1676,8 +1759,28 @@ int main() {
         CHECK(uri("cmd=whoami") == "/p.ashx?id=1" && n == 0);  // ASP.NET Core
         ri.script = kScriptNet;
         CHECK(uri("cmd=whoami") == "/p.ashx?id=1&cmd=whoami" && n == 11);
-        CHECK(uri("a=1&b=%41 +; c") == "/p.ashx?id=1&a=1%26b%3D%2541%20%2B");  // decodes to the bytes System.Web returns
-        CHECK(uri("ID=2; x=3") == "/p.ashx?id=1&id=1,2&x=3" && n == 4 && uri("x=1; x=2") == "/p.ashx?id=1&x=1,2");
+        CHECK(uri("a=1&b=%41 +; c") == "/p.ashx?id=1&a=1%26b%3D%2541%20%2B&a=1&a=%2541%20%2B");  // decodes to the bytes System.Web returns
+        // Cookies["x"].Value, and Request["x"] when only cookies have it: the first of them, never the join.
+        CHECK(uri("ID=2; x=3") == "/p.ashx?id=1&id=1,2&ID=2&x=3" && n == 9 && uri("x=1; x=2") == "/p.ashx?id=1&x=1,2&x=1&x=2");
+        CHECK(uri("id=1") == "/p.ashx?id=1&id=1,1" && uri("x=1; x=1") == "/p.ashx?id=1&x=1,1&x=1");
+        // Cookies["p"]["b"]: undecoded, repeated keys joined (each run with System.Web 4.8).
+        CHECK(uri("p=a=x&b=pay%27&c") == "/p.ashx?id=1&p=a%3Dx%26b%3Dpay%2527%26c&p=x&p=pay%2527&p=c");
+        CHECK(uri("p=a=un&A=ion") == "/p.ashx?id=1&p=a%3Dun%26A%3Dion&p=un&p=ion&p=un,ion" && uri("p=YWJj&d") == "/p.ashx?id=1&p=YWJj%26d");
+        // PHP: values %XX-decoded ('+' kept), names not since 7.4.11, "." and " " and an open "[" as "_".
+        ri.script = kScriptPhp;
+        CHECK(uri("my.param=pay%27+1%zz") == "/p.ashx?id=1&my.param=pay%2527%2B1%25zz&my_param=pay%27%2B1%25zz" && n == 52);
+        CHECK(uri("my[param=1; a b=2; c[d.e]=3") == "/p.ashx?id=1&my%5Bparam=1&my_param=1&a%20b=2&a_b=2&c%5Bd.e%5D=3");
+        CHECK(uri("m%79+x=%41") == "/p.ashx?id=1&m%2579%2Bx=%2541&m%2579%2Bx=%41&my_x=%41");  // before that
+        CHECK(uri("p=a=x&b=y") == "/p.ashx?id=1&p=a%3Dx%26b%3Dy" && uri("theme=dark; lang=en-US") == "/p.ashx?id=1&theme=dark&lang=en-US");
+        // The value a rule sees alone, though the query has that name too ($_REQUEST with request_order GPC).
+        ri.uri = "/p.php?q=1,1,(";
+        CHECK(uri("q=1 union select 1") == "/p.php?q=1,1,(&q=1,1,(,1%20union%20select%201&q=1%20union%20select%201");
+        ri.uri = "/p.ashx?id=1";
+        // Classic ASP: both decoded as in a query, '+' too (KB Q234016), each key of a dictionary after the split.
+        ri.script = kScriptAsp;
+        CHECK(uri("c%6Dd=un%69on+s%elect%u0041") == "/p.ashx?id=1&c%256Dd=un%2569on%2Bs%25elect%25u0041&c%6Dd=un%69on%20select%41");
+        CHECK(uri("p=a=x%26y&b=1+2") == "/p.ashx?id=1&p=a%3Dx%2526y%26b%3D1%2B2&p=a%3Dx%26y%26b%3D1%202&p=x%26y&p=1%202");
+        ri.script = kScriptNet;
         // Session and tracking cookies stay cookies (CRS 943120 blocks an argument named JSESSIONID); joined ones as before.
         for (const char* known : {"ASP.NET_SessionId", ".ASPXAUTH", ".AspNet.Cookies", "ASPSESSIONIDAB", "FedAuth1", "__RequestVerificationToken", "JSESSIONID", "phpsessid", "CFID",
                                   "_ga", "_ga_X1", "_gid", "__utma", "_pk_ref.1", "pbjs-x", "connect.sid", "sessionid"})
@@ -1700,6 +1803,28 @@ int main() {
         ri.uri = "/p.ashx";
         CHECK(ExtraReadings(ri, {{"Cookie", jar}}, "", false, 1, 0, &copy, &out) && out.size() == 2 && uri(jar) == "/p.ashx");
         CHECK(out[0].query.find("c0=1&") == 0 && out[1].query.find("c1000=1&") == 0 && Has(out[1].query, "&c1499=1"));
+        // A line of over 64 KB is a request WinHTTP refuses: long cookies, or a long value under names read in many ways, take more calls.
+        auto lines = [&](const Headers& h) {
+            CHECK(ExtraReadings(ri, h, "", false, 131072, 0, &copy, &out));
+            std::string all;
+            std::vector<Reading> each = out;
+            each.push_back(Reading());
+            for (const Reading& r : each) {
+                const std::string b = BuildAppsecHeaders(ri, h, "KEY", r);
+                for (size_t at = 0, end; at < b.size(); at = end + 2) CHECK((end = b.find("\r\n", at)) - at < 65000);
+                all += b;
+            }
+            return all;
+        };
+        ri.script = kScriptPhp | kScriptAsp | kScriptNet;
+        const std::string wide = lines({{"Cookie", "a=" + std::string(4000, '"') + "; b=" + std::string(4000, '<') + "; my.c=" + std::string(4000, '\'') + "END"}});
+        CHECK(out.size() == 2 && Has(wide, "%27END") && Has(wide, "my_c=%27"));
+        ri.uri = "/x.php?f.b[0][c]=" + std::string(12000, 'v');
+        ri.script = kScriptPhp;
+        const std::string names = lines({});
+        for (const char* name : {"f.b[0][c]", "f.b%5B0%5D.c", "f.b.c", "f_b%5B0%5D%5Bc%5D", "f_b%5B0%5D.c", "f_b.c"}) CHECK(Has(names, std::string(name) + "=vvv"));
+        ri.uri = "/p.ashx";
+        ri.script = kScriptNet;
         // A form keeps them out of its copy, so an ordinary one with many cookies stays within the limit.
         CHECK(ExtraReadings(ri, {{"Cookie", "jar=" + std::string(2000, '%')}, {"Content-Type", "application/x-www-form-urlencoded"}}, "a=1", false, 100, 0, &copy, &out) &&
               out.empty() && copy == "a=1");

@@ -113,8 +113,9 @@ constexpr size_t kMaxReadings = 8;  // per request
 // The block is 7-bit ASCII: control bytes are sent as a space and bytes >= 0x80 as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
 // The query gets what applications read in it besides its pairs: joined values (see RepeatedArgs, ParamsArgs), other names
-// and, with any bit in r.script, the cookies as arguments (but known session and tracking ones); when that takes it over
-// AppSec's limit of 1000 arguments, ExtraReadings has the rest.
+// and, with any bit in r.script, the cookies as arguments, each as System.Web and those scripts read it (but known session
+// and tracking ones); when that takes it over AppSec's limit of 1000 arguments, or over what fits in WinHTTP's 64 KB header
+// line, ExtraReadings has the rest.
 // reading: one of ExtraReadings; its query goes as it is, its type instead of the client's Content-Type.
 // cookieBytes: how much of the block are cookies repeated in the query, which do not count for kFailClosedBytes: a small
 // request must not fail closed for the module's own copy of its Cookie header.
@@ -184,10 +185,11 @@ bool XmlCopy(const std::string& contentType, std::string_view body, bool truncat
 // - what did not fit into the primary call's query and copy;
 // - a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy;
 // - any other body that starts as JSON under a type AppSec does not parse, a cut one and a form too: its values, as flat
-//   JSON documents of at most 1000 (lenient JSON, or over 1000 values);
-// - one that starts as XML: a document of all its values, with internal entities expanded and text joined as .NET's readers do.
-// False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body), or a DOCTYPE uses
-// a parameter entity. Then copy is empty and out has the query's readings and the recognised body, to send when the detection is allowed.
+//   JSON documents of at most 1000 (lenient JSON, or over 1000 values), read as UTF-16 too when it starts as that;
+// - one that starts as XML: a document of all its values, with internal entities expanded and text joined as .NET's readers do,
+//   and of its DOCTYPE the quoted values.
+// False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body, 16x for JSON), or a
+// DOCTYPE uses a parameter entity. Then copy is empty and out has the query's readings and the recognised body, to send when the detection is allowed.
 bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
                    unsigned allow, std::string* copy, std::vector<Reading>* out);
 
