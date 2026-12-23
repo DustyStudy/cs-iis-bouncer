@@ -83,7 +83,20 @@ cover them:
   visitors' requests late; eight still made all of them late. CrowdSec with the CRS was not measured, nor were the
   suggested number of routines and what it costs CrowdSec;
 - the other readings of query and body under real rules, their false positives and the time they take;
-- the registry copy of the config, the lock on CrowdSec's folder and the port guard.
+- the registry copy of the config, and the lock on CrowdSec's folder;
+- the port guard with a real CrowdSec. Its filters were tested alone, see below.
+
+### Port guard probe on Windows Server 2022 and 2025
+
+A test program ran the guard's own code against real Windows filters, as a user, an administrator and SYSTEM:
+
+- Without the guard, all 9 ways to listen on the port worked for a user and for an administrator. With it, all 9 were
+  refused for both, and for another program that runs as SYSTEM.
+- The permitted program, as SYSTEM, listened on `127.0.0.1`, `0.0.0.0` and `::1`, and a user got its answer. UDP and the
+  next port were not affected.
+- A user could not remove the guard. After its removal everything was as before.
+- A socket bound to the port before the guard could still listen. On Server 2022 it got no connection, and while it was
+  open the permitted program could not take the port. Neither was measured on 2025.
 
 ### v0.4.0 on Windows Server 2022 and 2025 runners (2026-12-17)
 

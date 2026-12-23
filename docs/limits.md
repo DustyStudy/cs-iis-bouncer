@@ -225,7 +225,8 @@ about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; low
 - **Over plain http nothing proves who answers on AppSec's port.** Whoever listens there gets every site's requests and
   the API key, and can allow them all. For an AppSec on this server that the `crowdsec` service runs as SYSTEM,
   install.ps1 adds a [port guard](how-it-works.md#port-guard): Windows then lets only that program use the port, also
-  while CrowdSec is stopped. What stays open:
+  while CrowdSec is stopped. [Tested](testing.md#port-guard-probe-on-windows-server-2022-and-2025) on Windows Server 2022 and
+  2025. What stays open:
   - An administrator can remove the guard. Nothing on the server can stop one.
   - At boot there is a short time before Windows' filtering service (Base Filtering Engine) starts and loads the filters.
   - There is no guard with `-AllowOtherAppsecProcess` (Docker, WSL, a service wrapper), or when the service runs under
@@ -233,12 +234,17 @@ about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; low
     certificate says who answers. install.ps1 and the daily task check who listens, but cannot prevent it.
   - After you change AppSec's port, move `crowdsec.exe` or change the account of the service, run install.ps1 again.
     Otherwise AppSec cannot start, or its new port has no guard.
-  - A program that took the port before the guard was added gets no connections, but can keep AppSec off the port until
-    it ends. End it and start CrowdSec again.
+  - A program that took the port before the guard was added can still listen on it. It gets no connections, but while it
+    runs CrowdSec cannot take the port (measured on Windows Server 2022). End it and start CrowdSec again.
 - **CrowdSec's folder:** install.ps1 locks `C:\ProgramData\CrowdSec`, because CrowdSec's installer lets every local user
   add files there, which `cscli` and the CrowdSec service then read as SYSTEM. What the lock does not cover:
-  - A program that opened a planted file before the lock keeps its access until it closes the file. Restart the server
-    after you repair such a file.
+  - A program that opened a file or folder there before the lock keeps its access until it closes it, or ends. It can
+    still change that file, or turn an empty folder into a link, without a change of owner or rights to see. Restart the
+    server after the first lock, and after you repair a file. What it left behind (a file, a link) the next run of
+    install.ps1 or the daily task finds, but not changed content of a file that administrators own.
+  - A CrowdSec service under an account of its own must be able to write its database, so the scripts do not lock the
+    folder for it: install.ps1 stops and prints the commands that do, and that leave the account its `data` and `log`
+    folders. That account is then trusted in `data`, and only there.
   - Folders moved elsewhere with `config_paths` are neither locked nor checked, because the scripts do not know who else
     needs them. install.ps1 names them; make sure that only SYSTEM and Administrators can change them.
   - With `-KeepCrowdsecAcl` any local user can stop the rule updates with one added file, and can add one between a check

@@ -150,7 +150,8 @@ tag (after a local build, set `$out = '.\out'` first):
 The script:
 
 - locks `C:\ProgramData\CrowdSec`: SYSTEM and Administrators can change it, Users only read it. CrowdSec's own installer
-  lets every local user add files there;
+  lets every local user add files there. Restart the server after the first install: until then a program that opened
+  something there before can still change it;
 - adds a [port guard](docs/how-it-works.md#port-guard) for an AppSec on this server over plain `http`: only the CrowdSec
   service can then use AppSec's port;
 - creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`);
@@ -180,8 +181,10 @@ An existing config is kept: `-Enforce` only sets `log_only: false` in it, and wa
 `body_limit_action: block`. A config without `appsec_routines` gets it, read from CrowdSec's `acquis.yaml`. If
 `-ApiKeyFile` or an explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops. It also
 stops when accounts other than administrators own or can change files in CrowdSec's `config`, `hub`, `data` or `plugins`
-folder, and names each file with the command that fixes it ([why](docs/limits.md#deployment-and-trust)), and when a
-process other than the running CrowdSec service listens on AppSec's port.
+folder, or a link there leads out of these folders, and names each one with the command that fixes it
+([why](docs/limits.md#deployment-and-trust)), and when a process other than the running CrowdSec service listens on
+AppSec's port. When the CrowdSec service runs under an account of its own, it stops before it locks the folder and prints
+the commands that lock it and leave that account its data.
 
 Run `install.ps1` again after:
 
@@ -207,8 +210,9 @@ WebSocket are not inspected.
 Add `-NoHubTask` if you installed with it. v0.4.0 ignores the settings it does not know, overrides
 included.
 
-**AppSec on another server:** pass `-AppsecUrl`, `-ApiKeyFile` and `-NoHubTask`; CrowdSec is then not
-needed on the IIS server. Later upgrades need only `-NoHubTask`. IIS Shared Configuration is not supported (the install stops).
+**AppSec on another server, or in Docker or WSL on this one:** pass `-AppsecUrl`, `-ApiKeyFile` and `-NoHubTask`;
+CrowdSec for Windows is then not needed on the IIS server. Later upgrades need only `-NoHubTask`. For Docker or WSL over
+plain `http` also pass `-AllowOtherAppsecProcess`, every time. IIS Shared Configuration is not supported (the install stops).
 
 ### 4. Switch to blocking
 
@@ -302,7 +306,7 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 | 1002 | A failure: AppSec or the module failed, no place in AppSec or no inspection slot was free, or a body read ended early (at most once a minute per kind). |
 | 1003 | Config problem: an invalid line, the file cannot be used (the copy is, if there is one), or the module is disabled. Also warns at start about a host name or plain http to another machine in `appsec_url`, and when `appsec_routines` is off. **Alert on it.** |
 | 1004 | Module started, with its version, the active settings, whether they came from the file or the copy, and whether AppSec answered. |
-| 1005 | From the daily hub task, not the module: rules updated, or a step failed, others can change CrowdSec's files, or another process has AppSec's port. **Alert on errors.** |
+| 1005 | From the daily hub task, not the module: rules updated, or a step failed, others can change CrowdSec's files, a link there leads elsewhere, or another process has AppSec's port. A warning when it had to lock CrowdSec's folder again. **Alert on errors and warnings.** |
 | 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). Rate-limited, see [docs/how-it-works.md](docs/how-it-works.md#event-log). |
 | 1007 | Totals of a worker process (requests, blocked, detected, passed uninspected or partly inspected), every 15 minutes under traffic and when it stops. |
 | 1008 | Protection lost (AppSec does not answer, gives no verdicts, or refuses the API key) or restored. **Alert on it.** |
@@ -363,7 +367,8 @@ treats as Important here.
 1. If you block already, set `log_only: true` first. AppSec now also gets rewritten URLs, more spellings of names, and
    JSON or XML under other types, so its rules can match more.
 2. Run the new `install.ps1`. It stops when others can change CrowdSec's files, when a line in the config is invalid, or
-   when something other than the CrowdSec service has AppSec's port, and says what to do.
+   when something other than the CrowdSec service has AppSec's port, and says what to do. Restart the server when it says
+   that it locked CrowdSec's folder.
 3. A kept config keeps its values, and v0.4.0 wrote `appsec_failure_action: passthrough`. Set it to `ban`, and
    `body_limit_action` to `block`. Give AppSec more `routines` and set `appsec_routines` to match.
 4. Watch the events, then [switch to blocking](#4-switch-to-blocking).

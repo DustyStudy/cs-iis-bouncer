@@ -164,7 +164,7 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 | 1002 | A failure, at most once a minute for each kind: AppSec failed or timed out; no place in AppSec was free in time (`waited for AppSec, other requests in progress`); the module failed (no memory, internal error, init failed); no inspection slot was left (503); a body read timed out or was ended because too many were open (408; `body=read-timeout-at-N-bytes`, `body=read-evicted-at-N-bytes`); the body could not be put back (500, also with `log_only`). |
 | 1003 | Config problem. Errors: a line that was ignored or a key set twice; the config file cannot be used (with the Windows error code, and whether the [copy](#config-file-and-its-copy) is used); the module is disabled or init failed. Warnings at each start: `appsec_url` uses a host name, or plain http to another machine; `appsec_routines` is not set. |
 | 1004 | Module started, see below. |
-| 1005 | From the daily hub task, not the module. Information: CrowdSec runs the upgraded rules. Error: the update failed; CrowdSec's folder could not be locked, or others own or can change files in it (nothing is run then); `crowdsec -t` rejects the config (CrowdSec is not restarted); CrowdSec did not start again; or 60 s after a restart AppSec does not listen, or another process has its port. |
+| 1005 | From the daily hub task, not the module. Information: CrowdSec runs the upgraded rules. Warning: any user could change CrowdSec's folder until now, and it was locked (a reinstalled CrowdSec, say); restart the server. Error: the update failed; CrowdSec's folder could not be locked, others own or can change files in it, or a link leads out of it (nothing is run then); `crowdsec -t` rejects the config (CrowdSec is not restarted); CrowdSec did not start again; or 60 s after a restart AppSec does not listen, or another process has its port. |
 | 1006 | A body longer than `max_body_bytes` was allowed after only its start was inspected (`body_limit_action: log`). At most 10 a minute, then the first of each client and path, up to 100. |
 | 1007 | Totals of a worker process, every 15 minutes under traffic and when it stops: `requests`, `blocked`, `detected`, `passed_uninspected`, `passed_body_partly_inspected`. |
 | 1008 | Protection lost (AppSec cannot be reached, refuses the API key, or gave no verdict during a minute of failing requests) or restored. **Alert on it.** |
@@ -547,6 +547,16 @@ install.ps1, `uninstall.ps1 -RemoveConfig` and the daily task lock `C:\ProgramDa
 call. When anyone but Administrators, SYSTEM or TrustedInstaller owns or can change something there, they do not run it
 and name each file with a command that fixes it. Delete a file you do not know. A file you copied there from a program
 that was not elevated belongs to your own account and counts too.
+
+A link (junction or symbolic link) in these folders counts when it leads out of them, whoever owns it: a user who could
+write to an empty folder can turn it into a junction, and it still belongs to an administrator. The links `cscli` makes
+from `config` into `hub` do not count. To keep a folder elsewhere, name it under `config_paths` in CrowdSec's
+`config.yaml`. Paths over 260 characters are checked too, whatever Windows' `LongPathsEnabled` says. What cannot be checked
+counts as a finding.
+
+When the CrowdSec service runs under an account of its own, that account may own and change files in `data`, and nowhere
+else. The commands that the scripts print leave it that right. A link into `data` from the other folders then counts
+too: the account would choose what `cscli` reads through it.
 
 ## Port guard
 

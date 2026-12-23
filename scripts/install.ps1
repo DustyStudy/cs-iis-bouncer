@@ -32,6 +32,7 @@
 .PARAMETER AllowOtherAppsecProcess
   Accept that a process other than the CrowdSec service listens on a plain http:// AppSec URL of this server (Docker, WSL, a service
   wrapper). Without it the install stops then: that process gets the API key and every request, and can allow them all.
+  CrowdSec need not be installed on Windows then, with -ApiKeyFile (or an existing config) and -NoHubTask.
   With it there is no port guard, and one from an earlier run is removed: any account can take the port while your AppSec is down.
 .PARAMETER NoHubTask
   Do not create the daily hub task, and remove the one an earlier run created (for fleets that roll out hub rules
@@ -237,16 +238,16 @@ $insecureText = "-AppsecUrl '$AppsecUrl' $clearText. Use https://, or pass -Allo
 if ($insecureUrl -and -not (Test-Path -LiteralPath $ConfigPath)) { throw $insecureText }
 
 if (-not (Test-Path $AppCmd)) { throw "IIS is not installed ($AppCmd not found)." }
-# Nothing here runs the local CrowdSec when AppSec is another server's, the key is known and there is no hub task. A kept
-# config (an upgrade, going back) holds the URL and key; it is checked further down, before anything changes.
+# Nothing here runs the local CrowdSec when AppSec is another server's, or one in Docker or WSL (https, or -AllowOtherAppsecProcess), the key is
+# known and there is no hub task. A kept config (an upgrade, going back) holds the URL and key; it is checked further down, before anything changes.
 $url = $AppsecUrl
 $haveConfig = Test-Path -LiteralPath $ConfigPath -PathType Leaf
 if ($haveConfig) {
     $urls = @(@(Get-ConfigValue (Get-KeptConfigText ([IO.File]::ReadAllBytes($ConfigPath))) 'appsec_url') -match '^https?://')
     if ($urls) { $url = $urls[-1] }
 }
-$needCrowdsec = -not (($ApiKeyFile -or $haveConfig) -and $NoHubTask -and -not (Test-LoopbackUrl $url))
-if ($needCrowdsec -and -not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found). To use another server's AppSec, pass -AppsecUrl, -ApiKeyFile and -NoHubTask." }
+$needCrowdsec = -not (($ApiKeyFile -or $haveConfig) -and $NoHubTask -and ($AllowOtherAppsecProcess -or $url -match '^https:' -or -not (Test-LoopbackUrl $url)))
+if ($needCrowdsec -and -not (Test-Path $Cscli))  { throw "CrowdSec is not installed ($Cscli not found). To use another server's AppSec, pass -AppsecUrl, -ApiKeyFile and -NoHubTask; for one on this server in Docker or WSL also -AllowOtherAppsecProcess, unless its URL is https." }
 if ($needCrowdsec -and (-not (Test-Path $Crowdsec) -or -not (Test-Path $CrowdsecConfig))) { throw "CrowdSec is not installed as expected ($Crowdsec or $CrowdsecConfig not found); the hub task tests its config before restarting it." }
 # CrowdSec leaves its folder with ProgramData's default ACL: any user can add files, which cscli and the CrowdSec service (SYSTEM) read.
 # Locked, SYSTEM and Administrators change it and Users read it; what is below inherits that, except entries with an ACL of their own.
@@ -263,7 +264,12 @@ function Lock-CrowdsecFolder([string]$Root) {
     # Add file and folder, write attributes, delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE.
     if (-not @($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in $broad -and ([int64]$_.FileSystemRights -band 0x500D0156L) })) { return }
     $svc = Get-CimInstance Win32_Service -Filter "Name='crowdsec'"
-    if ($svc -and $svc.StartName -notin 'LocalSystem', 'NT AUTHORITY\SYSTEM') { throw "The CrowdSec service runs as $($svc.StartName), which could no longer write to $Root once it is locked. Lock it yourself (no write rights for Users) and rerun, or pass -KeepCrowdsecAcl to leave it open to every local user." }
+    if ($svc -and $svc.StartName -notin 'LocalSystem', 'NT AUTHORITY\SYSTEM') {
+        $a = $svc.StartName -replace '^\.\\', "$([Environment]::MachineName)\"
+        throw "The CrowdSec service runs as $($svc.StartName), which could no longer write to $Root once it is locked. Lock it yourself, so that this account keeps its data and log folders (and any other it writes to), in an elevated PowerShell: " +
+            "icacls '$Root\data' /grant '${a}:(OI)(CI)M'; icacls '$Root\log' /grant '${a}:(OI)(CI)M'; icacls '$Root' /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-1-0' '*S-1-5-11' '*S-1-5-4' '*S-1-3-0' /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'. " +
+            "Then restart the server and rerun. Or pass -KeepCrowdsecAcl to leave the folder open to every local user."
+    }
     $new = New-Object Security.AccessControl.DirectorySecurity
     $new.SetAccessRuleProtection($true, $false)
     # An administrator's own entries stay; CREATOR OWNER goes with the write rights it completed.
@@ -273,42 +279,95 @@ function Lock-CrowdsecFolder([string]$Root) {
     }
     # Not Set-Acl: it would write the audit entries too.
     if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$Root, $new) } else { [IO.Directory]::SetAccessControl($Root, $new) }
-    Write-Host "Locked ${Root}: only SYSTEM and Administrators can change it now. That stays after a rollback or uninstall; to undo it: icacls `"$Root`" /reset"
+    # Our ACL does not reach a handle that is open already, not even one on an empty folder, which can still make it a junction.
+    Write-Warning "Locked ${Root}: only SYSTEM and Administrators can change it now. Restart the server soon: a program that opened a file or folder there before can still change it until then. Each run of install.ps1 and the daily hub task look for what it left. The lock stays after a rollback or uninstall; to undo it: icacls `"$Root`" /reset"
 }
 # What someone other than Administrators, SYSTEM or TrustedInstaller owns or can change of CrowdSec's folder itself and in the folders below
 # that cscli and crowdsec take settings, rules, lists and programs from (config.yaml.local can move the hub and data folders, say). Not in
 # bouncers and log, where other products may keep files of their own. The hub script gets this function too.
 # Each comes with the command that fixes it, for PowerShell.
 # $Locked: also who may add files. Without the lock every user may, by default: then only the owner of an added file tells.
-# shortcut: an admin's own links are not followed, and folders moved with config_paths only get a warning; read config_paths here if installs move them.
+# shortcut: folders moved with config_paths only get a warning; read config_paths here if installs move them.
 function Get-UntrustedItem([string]$Root, [bool]$Locked) {
     $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    if (-not (Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue)) { return }
+    # In a shell at IIS:\ or HKLM:\ the cmdlets below would look for \\?\ paths there; naming the provider does not help Get-Acl in 5.1.
+    if ((Get-Location).Provider.Name -ne 'FileSystem') { Push-Location -LiteralPath $Root.Substring(0, 3); try { return Get-UntrustedItem $Root $Locked } finally { Pop-Location } }
+    # A CrowdSec service with an account of its own has to write its database: trusted in data only, since cscli runs as SYSTEM with the rest.
+    $svcSid = $null
+    try {
+        $svc = (Get-CimInstance Win32_Service -Filter "Name='crowdsec'" -ErrorAction Stop).StartName
+        if ($svc -and $svc -notin 'LocalSystem', 'NT AUTHORITY\SYSTEM') { $svcSid = ([Security.Principal.NTAccount]($svc -replace '^\.\\', "$([Environment]::MachineName)\")).Translate([Security.Principal.SecurityIdentifier]).Value }
+    } catch { "$Root (cannot be checked: the account of the CrowdSec service '$svc' cannot be looked up: $($_.Exception.Message))"; return }
+    # \\?\: such paths work over 260 characters whatever LongPathsEnabled says, and Windows takes their names as they are ('x.yaml.' is not 'x.yaml').
+    $base = "\\?\$Root"
+    $dirs = @(foreach ($d in 'config', 'hub', 'data', 'plugins') { "$Root\$d" })
+    $hidden = '[\p{C}\p{Zl}\p{Zp}]'  # line separators, control characters and the like, which would change how a name looks in the list
     $todo = New-Object Collections.Stack
-    foreach ($r in $Root, "$Root\config", "$Root\hub", "$Root\data", "$Root\plugins") { $i = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue; if ($i) { $todo.Push($i) } }
+    $listed = New-Object 'Collections.Generic.Dictionary[string,object]'  # not @{}, which ignores case and, in 5.1, characters a user can put into a name
+    foreach ($r in @($Root) + $dirs) { if (Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue) { $todo.Push((Get-Item -LiteralPath "\\?\$r" -Force -ErrorAction Stop)) } }
     while ($todo.Count) {
         $i = $todo.Pop()
-        $q = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($i.FullName))'"  # a user may have chosen the name
+        $p = $i.FullName
+        $n = $p.Substring(4)
+        if ($n.Length -ge 248 -or $n -match '[.\s](\\|$)|\\(con|prn|aux|nul|com.|lpt.)(\.|\\|$)') { $n = $p }  # only \\?\ reaches these
+        $q = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($n))'"  # a user may have chosen the name
+        if ($n -match $hidden) { $q = "($([regex]::Replace($q, $hidden, { "'+[char]$([int]$args[0].Value[0])+'" })))"; $n = $n -replace $hidden, '?' }
         $link = $i.Attributes -band [IO.FileAttributes]::ReparsePoint
+        $delete = "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)"
         # Never a new owner for a link: it would then be followed to where its creator pointed it.
-        $fix = if ($link) { "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)" } else { "icacls $q /setowner *S-1-5-32-544" }
+        $fix = if ($link) { $delete } else { "icacls $q /setowner *S-1-5-32-544" }
+        # The service keeps its right to write its data (and log), whatever else the command takes away.
+        $inherit = if ($i.PSIsContainer) { '(OI)(CI)' }
+        $inData = "$p\".StartsWith("$base\data\", [StringComparison]::OrdinalIgnoreCase)
+        $ok = $trusted
+        if ($svcSid -and $inData) { $ok += $svcSid; if (-not $link) { $fix += "; icacls $q /grant '*${svcSid}:${inherit}M'" } }
+        elseif ($svcSid -and $p -eq $base) { foreach ($d in 'data', 'log') { $fix += "; icacls $($q.TrimEnd("'"))\$d' /grant '*${svcSid}:(OI)(CI)M'" } }
         try {
+            # Whoever owns it: a user who may write to an empty folder can make it a junction, and its owner stays. CrowdSec's own links lead into these folders.
+            if ($link) {
+                # Compared as Windows takes it, name by name: [IO.Path] would make the folder 'config.' the folder 'config'.
+                $to = [string]@($i.Target)[0] -replace '^\\\\\?\\', ''
+                if ($i.LinkType -eq 'SymbolicLink' -and $to -notmatch '^([A-Za-z]:|\\|UNC\\|Volume\{|GLOBALROOT\\)') { $to = "$($p.Substring(4, $p.LastIndexOf('\') - 4))\$to" }
+                $to = $to -replace '\\\.(?=\\|$)', ''
+                for ($dots = [regex]'\\[^\\]+\\\.\.(?=\\|$)'; $dots.IsMatch($to)) { $to = $dots.Replace($to, '', 1) }
+                # Into data only from data when the service's account can write there: cscli would read as SYSTEM what that account chose.
+                $in = @($dirs | Where-Object { ($_ -ne "$Root\data" -or $inData -or -not $svcSid) -and "$to\".StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) })
+                # A target may hold any text, line breaks and quotes too, and an administrator runs what this message says.
+                if (-not $in) { "$n (a link that leads to '$($to -replace '[^\w\\:. ~(){}$-]', '?' -replace '^(.{200}).+', '$1...')', out of the folders trusted here; to keep a folder elsewhere, name it under config_paths in CrowdSec's config.yaml)`n    $fix"; continue }
+            }
             # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, once locked also add file and folder. Files: also write and append.
             $mask = if (-not $i.PSIsContainer) { 0x500D0006L } elseif ($Locked) { 0x500D0046L } else { 0x500D0040L }
-            $acl = Get-Acl -LiteralPath $i.FullName  # of a link: the link's own
+            $acl = Get-Acl -LiteralPath $p  # of a link: the link's own
             $who = @(@($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) + @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
                 if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne 'S-1-3-0' -and ([int64]$r.FileSystemRights -band $mask)) { $r.IdentityReference.Value }
-            }) | Where-Object { $_ -notin $trusted } | Select-Object -Unique)
+            }) | Where-Object { $_ -notin $ok } | Select-Object -Unique)
             # Inherited entries first become the item's own: /remove leaves inherited ones.
-            if ($who) { "$($i.FullName) ($($who -join ', '))`n    $fix$(if (-not $link) { "; icacls $q /inheritance:d; icacls $q /remove:g *$($who -join ' *')" })" }
-            elseif ($i.PSIsContainer -and -not $link -and $i.FullName -ne $Root) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
-        } catch { if (Test-Path -LiteralPath $i.FullName) { "$($i.FullName) (cannot be checked: $($_.Exception.Message))`n    $fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" } }  # else CrowdSec's own temporary file, gone again
+            if ($who) { "$n ($($who -join ', '))`n    $fix$(if (-not $link) { "; icacls $q /inheritance:d; icacls $q /remove:g *$($who -join ' *')$(if ($svcSid -in $who) { "; icacls $q /grant '*${svcSid}:${inherit}RX'" })" })" }
+            elseif ($i.PSIsContainer -and -not $link -and $p -ne $base) { foreach ($c in Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop) { $todo.Push($c) } }
+        } catch {
+            $why = $_
+            # CrowdSec's own temporary file, gone again, only when its folder (or the one above, if that went too) no longer lists it. Test-Path also
+            # says no for a path or name it cannot take, which a user may have chosen for that.
+            $gone = $false
+            for ($at = $p; $at.Length -gt $base.Length; $at = $up) {
+                $up = $at.Substring(0, $at.LastIndexOf('\'))
+                try {
+                    # Once for each folder: a user may have put thousands of files there that cannot be opened.
+                    if (-not $listed.ContainsKey($up)) { $listed[$up] = New-Object 'Collections.Generic.HashSet[string]' (, [string[]]@(Get-ChildItem -LiteralPath $up -Force -ErrorAction Stop | ForEach-Object { $_.Name })) }
+                    $gone = -not $listed[$up].Contains($at.Substring($up.Length + 1)); break
+                } catch { $null = $_ }
+            }
+            # One that Windows PowerShell cannot even open (named 'con', say) can only go.
+            if (-not $gone) { "$n (cannot be checked: $($why.Exception.Message -replace $hidden, '?'))`n    $(if ($why.CategoryInfo.Category -eq 'ObjectNotFound') { $delete } else { "$fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" })" }
+        }
     }
 }
 $UntrustedHelp = 'Delete each one you do not know. One that belongs there: delete it too and put a trusted copy back from an elevated PowerShell. Or run the command under it in an elevated PowerShell, then check its content, and restart the server before you rely on it: a program that already has it open can still change it.'
 $locked = -not $KeepCrowdsecAcl
 function Assert-CrowdsecFile {
     $bad = @(Get-UntrustedItem $CrowdsecRoot $locked)
-    if ($bad) { throw "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, and this script and its daily task run cscli with them:`n  $($bad -join "`n  ")`n$UntrustedHelp Then rerun. -NoHubTask, with -ApiKeyFile or an existing config, installs without cscli." }
+    if ($bad) { throw "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, or a link there leads elsewhere, and this script and its daily task run cscli with them:`n  $($bad -join "`n  ")`n$UntrustedHelp Then rerun. -NoHubTask, with -ApiKeyFile or an existing config, installs without cscli." }
 }
 # Lock, then look: what a user added before stays his and is found, and nothing can be added after. Whatever $haveConfig says, which a planted config sets.
 if ($locked) { Lock-CrowdsecFolder $CrowdsecRoot }
@@ -1021,8 +1080,8 @@ function Get-LocalAddress {${function:Get-LocalAddress}}
 function Get-AppsecListener {${function:Get-AppsecListener}}
 `$locked = `$$("$locked".ToLower())
 function Assert-CrowdsecFile {
-    `$bad = @(Get-UntrustedItem '$CrowdsecRoot' `$locked)
-    if (`$bad) { Stop-WithEvent "skipped, because others than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from (`$(`$bad.Count) in all):``n  `$(`$bad[0..4] -join "``n  ")``nThe AppSec rules are not updated until this is fixed. $UntrustedHelp" }
+    `$bad = @(try { Get-UntrustedItem '$CrowdsecRoot' `$locked } catch { "`$_" })
+    if (`$bad) { Stop-WithEvent "skipped, because others than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, or a link there leads elsewhere (`$(`$bad.Count) in all):``n  `$(`$bad[0..4] -join "``n  ")``nThe AppSec rules are not updated until this is fixed. $UntrustedHelp" }
 }
 # A server without egress would otherwise keep its old rules silently.
 `$failed = 0
@@ -1032,7 +1091,7 @@ function Test-Hub([string]`$What) {
     Write-HubEvent "cscli hub `$What failed (exit code `$LASTEXITCODE): the AppSec rules may be out of date. Run it by hand to see why (no internet access?)." Error
 }
 # Every night: a reinstalled CrowdSec may have made its folder anew.
-if (`$locked) { try { Lock-CrowdsecFolder '$CrowdsecRoot' } catch { Stop-WithEvent "skipped, CrowdSec's folder could not be locked: `$_" } }
+if (`$locked) { try { `$said = Lock-CrowdsecFolder '$CrowdsecRoot' 3>&1; if (`$said) { Write-HubEvent "any user could change CrowdSec's folder until now. `$said" Warning } } catch { Stop-WithEvent "skipped, CrowdSec's folder could not be locked: `$_" } }
 Assert-CrowdsecFile
 & '$Cscli' hub update
 Test-Hub update
@@ -1234,6 +1293,7 @@ $set = @(Get-ConfigValue $after 'appsec_routines')[-1]
 $want = [Math]::Max(8, [Math]::Min(4 * [Environment]::ProcessorCount, 32))
 $raise = "add or raise 'routines: $want' in the 'source: appsec' part of CrowdSec's acquis.yaml, restart CrowdSec, set appsec_routines to the same number in $ConfigPath and rerun this script. More routines cost CrowdSec memory and start time"
 if (-not $routines -and -not [int]$set) { Write-Warning "appsec_routines is off, so one client that sends slow requests can delay AppSec for everyone: the number of AppSec's routines could not be read from CrowdSec's files on this server. Set appsec_routines in $ConfigPath to the 'routines' of your AppSec source (1 if it has none) and rerun this script." }
+elseif ($routines -and -not [int]$set) { Write-Warning "appsec_routines is off (0) in $ConfigPath, so one client that sends slow requests can delay AppSec for everyone. AppSec has $routines routine(s) now. Set it to $routines$(if ($routines -lt $want) { ", or better $raise" } else { ' and rerun this script' })." }
 elseif ($routines -and [int]$set -and [int]$set -gt $routines) { Write-Warning "appsec_routines is $set in $ConfigPath, but AppSec has only $routines routine(s): requests of one client can still queue up in AppSec. Set it to $routines at most, or $raise." }
 elseif ($routines -and [int]$set -and [int]$set -lt $routines) { Write-Host "appsec_routines is $set in $ConfigPath and AppSec has $routines routines: right when about $([Math]::Ceiling($routines / [int]$set)) app pools share it, else requests wait for no reason (set it to $routines and rerun this script)." }
 elseif ($routines -and [int]$set -and $routines -lt $want) { Write-Warning "AppSec takes only $routines request(s) at once, so a few slow requests can still delay everyone. To change that, $raise." }
