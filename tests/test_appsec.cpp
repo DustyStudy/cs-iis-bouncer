@@ -10,6 +10,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <memory>
@@ -44,6 +45,8 @@ enum class Mode {
     SlowResponse,  // reads the request, answers after 10 s
     DripResponse,  // reads the request, sends a 200 status line and headers, then 1 body byte per 100 ms
     DripForbidden, // the same with 403
+    Delay,         // reads the request, answers after X-Cost ms and keeps the connection, as AppSec does
+    Engine,        // CrowdSec's AppSec, see Evaluate
 };
 
 struct Server {
@@ -55,6 +58,7 @@ struct Server {
     std::vector<std::thread> conns;  // only the acceptor adds, joined after it ends
     bool keepHead = false;  // for a server with one connection: head gets its request line and headers
     std::string head;       // read after Stop
+    HANDLE runners = nullptr, cpus = nullptr, stopped = nullptr;  // Mode::Engine: semaphores, and an event
 };
 
 // recv that gives up when the server stops; 0 on close, -1 on error or stop.
@@ -77,19 +81,41 @@ static bool Pause(Server* sv, SOCKET s, int ms) {  // false when the client clos
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(s, &fds);
-        timeval tv = {0, 50000};
+        timeval tv = {0, ((std::min)(ms - waited, 50)) * 1000};
         if (select(0, &fds, nullptr, nullptr, &tv) != 0) return false;  // readable here means closed or reset
     }
     return true;
 }
 
-static void Serve(Server* sv, SOCKET s) {
+static bool Get(Server* sv, HANDLE semaphore) {  // one wait, so that requests are served in turn
+    const HANDLE h[] = {sv->stopped, semaphore};
+    return WaitForMultipleObjects(2, h, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+}
+
+// What CrowdSec does with a request it has read: it waits for one of the runners, whether or not the client is still
+// there, then takes its time (X-Cost slices of about 16 ms), in which the running requests share the CPUs. X-Cost 0:
+// ProcessInBandRules failed, the runner is free again but no answer ever comes.
+static bool Evaluate(Server* sv, int cost) {
+    if (!cost) {
+        WaitForSingleObject(sv->stopped, INFINITE);
+        return false;
+    }
+    if (!Get(sv, sv->runners)) return false;
+    for (int i = 0; i < cost && Get(sv, sv->cpus); ++i) {
+        Sleep(15);
+        ReleaseSemaphore(sv->cpus, 1, nullptr);
+    }
+    ReleaseSemaphore(sv->runners, 1, nullptr);
+    return !sv->stop;
+}
+
+static bool ServeOne(Server* sv, SOCKET s) {  // false: close the connection
     std::string req;
     std::vector<char> buf(64 * 1024);
     size_t end;
     while ((end = req.find("\r\n\r\n")) == std::string::npos) {
         int n = Recv(sv, s, buf.data(), static_cast<int>(buf.size()));
-        if (n <= 0) return (void)closesocket(s);
+        if (n <= 0) return false;
         req.append(buf.data(), n);
     }
     if (sv->keepHead) sv->head = req.substr(0, end + 2);
@@ -99,18 +125,33 @@ static void Serve(Server* sv, SOCKET s) {
     while (have < want) {
         if (sv->mode == Mode::SlowRead) Sleep(50);
         int n = Recv(sv, s, buf.data(), sv->mode == Mode::SlowRead ? 1024 : static_cast<int>(buf.size()));
-        if (n <= 0) return (void)closesocket(s);
+        if (n <= 0) return false;
         have += n;
     }
-    const char ok[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    const char ok[] = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
     if (sv->mode == Mode::DripResponse || sv->mode == Mode::DripForbidden) {
         const char* head = sv->mode == Mode::DripResponse ? "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
                                                           : "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n";
         send(s, head, static_cast<int>(strlen(head)), 0);
         for (int i = 0; i < 100 && Pause(sv, s, 100); ++i) send(s, "x", 1, 0);
+    } else if (sv->mode == Mode::Delay || sv->mode == Mode::Engine) {
+        const size_t at = req.find("X-Cost: ");
+        const int cost = at < end ? atoi(req.c_str() + at + 8) : 1;
+        if (sv->mode == Mode::Engine) {
+            if (Evaluate(sv, cost)) send(s, ok, sizeof(ok) - 1, 0);
+        } else if (Pause(sv, s, cost)) {
+            const char keep[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+            send(s, keep, sizeof(keep) - 1, 0);
+            return true;
+        }
     } else if (sv->mode != Mode::SlowResponse || Pause(sv, s, 10000)) {
         send(s, ok, sizeof(ok) - 1, 0);
     }
+    return false;
+}
+
+static void Serve(Server* sv, SOCKET s) {
+    while (ServeOne(sv, s)) {}
     closesocket(s);
 }
 
@@ -510,6 +551,301 @@ static void TestAskAll() {
     CHECK(run(2, 2, 0, {{"0.1", 0, true}}) == "0: 0.0 0.1");
 }
 
+using GateResult = csb::AppsecGate::Result;
+
+static GateResult Enter(csb::AppsecGate& gate, const std::string& ip, DWORD ms, std::unique_ptr<csb::AppsecPlace>* place) {
+    return gate.Enter(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6), GetTickCount64() + ms, place);
+}
+
+static bool Drained(csb::AppsecGate& gate, DWORD ms) {
+    for (const ULONGLONG end = GetTickCount64() + ms; gate.Size() && GetTickCount64() < end;) Sleep(5);
+    return gate.Size() == 0;
+}
+
+static void TestAppsecGate() {
+    CHECK(csb::AppsecGate::Cap(1, 8) == 1 && csb::AppsecGate::Cap(4, 8) == 2 && csb::AppsecGate::Cap(8, 2) == 2);
+    CHECK(csb::AppsecGate::Cap(32, 8) == 8 && csb::AppsecGate::Cap(32, 24) == 16 && csb::AppsecGate::Cap(32, 0) == 8);
+    using Places = std::vector<std::unique_ptr<csb::AppsecPlace>>;
+    auto takeAll = [](csb::AppsecGate& gate, const std::string& ip, Places* held) {
+        unsigned n = 0;
+        std::unique_ptr<csb::AppsecPlace> p;
+        while (Enter(gate, ip, 20, &p) == GateResult::Entered) {
+            p->reached = 1;
+            held->push_back(std::move(p));
+            ++n;
+        }
+        return n;
+    };
+    {
+        // One, two and three clients that take all they can leave a place to the next.
+        csb::AppsecGate gate(8, 2);
+        Places held;
+        CHECK(takeAll(gate, "192.0.2.1", &held) == 2);
+        CHECK(takeAll(gate, "192.0.2.2", &held) == 2);
+        CHECK(takeAll(gate, "192.0.2.3", &held) <= 2 && held.size() < 8);
+        CHECK(takeAll(gate, "198.51.100.1", &held) >= 1);
+        // Never more than there are, whoever asks.
+        for (int i = 0; i < 20; ++i) takeAll(gate, "203.0.113." + std::to_string(i), &held);
+        CHECK(held.size() == 8 && gate.Size() == 8);
+        std::unique_ptr<csb::AppsecPlace> p;
+        CHECK(Enter(gate, "203.0.113.99", 20, &p) == GateResult::Late && !p);
+        held.clear();
+        CHECK(gate.Size() == 0);
+    }
+    {
+        // One IPv6 host with a /48 is not many clients.
+        csb::AppsecGate gate(32, 8);
+        Places held;
+        for (int i = 0; i < 40; ++i) takeAll(gate, "2001:db8:1:" + std::to_string(i) + "::1", &held);
+        CHECK(held.size() == 16);
+        CHECK(takeAll(gate, "192.0.2.1", &held) >= 1);
+    }
+    {
+        // A free place goes to the client that holds the fewest, then to the one that waited longest.
+        csb::AppsecGate gate(2, 2);
+        Places held;
+        CHECK(takeAll(gate, "192.0.2.1", &held) == 2);
+        std::string order;
+        std::vector<std::thread> waiters;
+        std::vector<HANDLE> in, out;
+        for (const char* ip : {"192.0.2.1", "198.51.100.1", "198.51.100.2"}) {
+            in.push_back(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            out.push_back(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            waiters.emplace_back([&gate, ip, i = in.back(), o = out.back()] {
+                std::unique_ptr<csb::AppsecPlace> p;
+                CHECK(Enter(gate, ip, 20000, &p) == GateResult::Entered);
+                SetEvent(i);
+                WaitForSingleObject(o, INFINITE);
+            });
+            for (const size_t n = 2 + waiters.size(); gate.Size() != n;) Sleep(1);
+        }
+        for (int left : {1, 0}) {  // the places the first client still holds
+            held.pop_back();
+            const DWORD who = WaitForMultipleObjects(3, in.data(), FALSE, 10000);
+            order += std::to_string(who - WAIT_OBJECT_0);
+            CHECK(static_cast<int>(held.size()) == left);
+        }
+        CHECK(order == "10");
+        SetEvent(out[1]);
+        CHECK(WaitForSingleObject(in[2], 10000) == WAIT_OBJECT_0);
+        SetEvent(out[0]);
+        SetEvent(out[2]);
+        for (auto& t : waiters) t.join();
+        for (HANDLE h : in) CloseHandle(h);
+        for (HANDLE h : out) CloseHandle(h);
+        CHECK(gate.Size() == 0);
+    }
+    {
+        // A stopped engine is no slow one: only when no call reached it during the whole wait.
+        csb::AppsecGate gate(1, 1);
+        std::unique_ptr<csb::AppsecPlace> first, p;
+        CHECK(Enter(gate, "192.0.2.1", 1000, &first) == GateResult::Entered);
+        CHECK(Enter(gate, "192.0.2.2", 30, &p) == GateResult::Unreachable && gate.Size() == 1);
+        first->reached = 1;
+        CHECK(Enter(gate, "192.0.2.2", 30, &p) == GateResult::Late && gate.Size() == 1);
+        // A call that had reached it left, and the next one is still connecting when the wait ends.
+        std::unique_ptr<csb::AppsecPlace> second;
+        std::thread next([&] { CHECK(Enter(gate, "192.0.2.3", 20000, &second) == GateResult::Entered); });
+        while (gate.Size() != 2) Sleep(1);
+        std::thread last([&] {
+            std::unique_ptr<csb::AppsecPlace> q;
+            CHECK(Enter(gate, "192.0.2.4", 200, &q) == GateResult::Late);
+        });
+        while (gate.Size() != 3) Sleep(1);
+        first.reset();
+        next.join();
+        last.join();
+        second.reset();
+        // The circuit breaker opened: nobody waits on.
+        CHECK(Enter(gate, "192.0.2.1", 1000, &first) == GateResult::Entered);
+        first->reached = 1;
+        std::thread waits([&] {
+            std::unique_ptr<csb::AppsecPlace> q;
+            const ULONGLONG t0 = GetTickCount64();
+            CHECK(Enter(gate, "192.0.2.2", 20000, &q) == GateResult::Unreachable && GetTickCount64() - t0 < 10000);
+        });
+        while (gate.Size() != 2) Sleep(1);
+        gate.Abandon();
+        waits.join();
+        CHECK(gate.Size() == 1);
+    }
+}
+
+#ifndef CSB_RACES
+#define CSB_RACES 2000  // answers around the deadline, in TestAbandonedCalls
+#endif
+
+// One session for many calls, as in the module.
+struct Client {
+    HINTERNET session = WinHttpOpen(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                                    CSB_SESSION_FLAGS);
+    HINTERNET connect;
+    explicit Client(int port) : connect(WinHttpConnect(session, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0)) {}
+    ~Client() {
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+    }
+    // As CallAndTrack in module.cpp: false when the call got no 200 by its deadline.
+    bool Ask(csb::AppsecGate* gate, const std::string& ip, int cost, DWORD ms, DWORD* err, DWORD bodyLen = 0) const {
+        const ULONGLONG deadline = GetTickCount64() + ms;
+        std::unique_ptr<csb::AppsecPlace> place;
+        const GateResult r = gate ? gate->Enter(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6), deadline, &place) : GateResult::Entered;
+        *err = r == GateResult::Late ? ERROR_WINHTTP_TIMEOUT : ERROR_WINHTTP_CANNOT_CONNECT;
+        const std::string body(bodyLen, 'a');
+        return r == GateResult::Entered && csb::CallAppsec(connect, L"/", false, L"X-Cost: " + std::to_wstring(cost) + L"\r\n",
+                                                           body.data(), bodyLen, deadline, err, std::move(place)) == 200;
+    }
+};
+
+// A call past its deadline keeps its place until AppSec is done with it, and gives it back once.
+static void TestAbandonedCalls() {
+    csb::AppsecGate gate(64, 64);
+    DWORD err = 0;
+    {
+        Server sv;
+        Start(&sv, Mode::Delay);
+        Client c(sv.port);
+        CHECK(c.Ask(&gate, "192.0.2.1", 0, 10000, &err) && Drained(gate, 1000));
+        for (DWORD bodyLen : {0ul, 100000ul}) {
+            const ULONGLONG t0 = GetTickCount64();
+            CHECK(!c.Ask(&gate, "192.0.2.1", 1500, 200, &err, bodyLen) && err == ERROR_WINHTTP_TIMEOUT);
+            CHECK(GetTickCount64() - t0 <= 200 + kSlackMs && gate.Size() == 1);
+            CHECK(!Drained(gate, 500));
+            CHECK(Drained(gate, 5000));
+        }
+        {
+            // On a pooled connection, which WinHTTP does not report as connected: AppSec is there, only slow.
+            csb::AppsecGate one(1, 1);
+            std::unique_ptr<csb::AppsecPlace> p;
+            CHECK(c.Ask(&one, "192.0.2.1", 0, 10000, &err) && Drained(one, 1000));
+            CHECK(!c.Ask(&one, "192.0.2.1", 1000, 200, &err) && err == ERROR_WINHTTP_TIMEOUT);
+            CHECK(Enter(one, "192.0.2.2", 30, &p) == GateResult::Late);
+            CHECK(Enter(one, "192.0.2.2", 5000, &p) == GateResult::Entered && !p->unseen);
+        }
+        {
+            // The module's Shutdown while such a call is open.
+            Client gone(sv.port);
+            CHECK(!gone.Ask(&gate, "192.0.2.1", 1000, 100, &err) && gate.Size() == 1);
+        }
+        CHECK(Drained(gate, 5000));
+        // Answers right around the deadline: whoever is second closes the handle, never both and never nobody.
+        std::atomic<int> made{0}, answered{0}, late{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 32; ++t)
+            ts.emplace_back([&, t] {
+                for (int i = 0; made++ < CSB_RACES; ++i) {
+                    DWORD e = 0;
+                    if (c.Ask(&gate, "192.0.2.1", 20 + (i * 7 + t) % 60, 60, &e, i % 2 ? 100 : 0)) ++answered;
+                    else if (e == ERROR_WINHTTP_TIMEOUT) ++late;
+                }
+            });
+        for (auto& t : ts) t.join();
+        CHECK(Drained(gate, 5000));
+        std::printf("answers around the deadline: %d in time, %d late, of %d\n", answered.load(), late.load(), CSB_RACES);
+        CHECK(answered > 0 && late > 0);
+        Stop(&sv);
+    }
+    {
+        // AppSec stops: the connection ends, and with it the call.
+        Server sv;
+        Start(&sv, Mode::SlowResponse);
+        Client c(sv.port);
+        CHECK(!c.Ask(&gate, "192.0.2.1", 0, 100, &err) && gate.Size() == 1);
+        Stop(&sv);
+        CHECK(Drained(gate, 5000));
+    }
+    {
+        // A request AppSec never got whole is not evaluated: its place is free at once.
+        Server sv;
+        Start(&sv, Mode::SlowRead);
+        Client c(sv.port);
+        CHECK(!c.Ask(&gate, "192.0.2.1", 0, 200, &err, 4 << 20) && err == ERROR_WINHTTP_TIMEOUT && Drained(gate, 1000));
+        Stop(&sv);
+    }
+    {
+        // A stopped engine and more requests than places: "cannot connect" for all, or passthrough would refuse them.
+        csb::AppsecGate two(2, 1);
+        Client c(ClosedPort());
+        std::vector<std::thread> ts;
+        for (int i = 0; i < 20; ++i)
+            ts.emplace_back([&, i] {
+                DWORD e = 0;
+                CHECK(!c.Ask(&two, "192.0.2." + std::to_string(i % 5), 1, 200, &e) && e == ERROR_WINHTTP_CANNOT_CONNECT);
+            });
+        for (auto& t : ts) t.join();
+        CHECK(Drained(two, 1000));
+    }
+}
+
+struct Load {
+    int asked = 0, late = 0;
+    double Late() const { return asked ? 100.0 * late / asked : 100; }
+};
+
+// An engine with 8 runners on 2 CPUs. `attackers` addresses keep 16 requests of `cost` slices open each, for 3 s;
+// meanwhile `visitors` threads, of one address or of one each, send a small request every `pause` ms. The deadline is
+// 1 s. Returns the visitors' requests.
+static Load Attack(const char* name, bool gated, int attackers, int cost, int visitors, bool oneAddress, DWORD pause) {
+    Server sv;
+    sv.runners = CreateSemaphoreW(nullptr, 8, 8, nullptr);
+    sv.cpus = CreateSemaphoreW(nullptr, 2, 2, nullptr);
+    sv.stopped = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Start(&sv, Mode::Engine);
+    csb::AppsecGate gate(8, csb::AppsecGate::Cap(8, 2));
+    std::atomic<bool> stop{false};
+    std::atomic<int> asked{0}, late{0};
+    std::vector<std::thread> ts;
+    {
+        Client c(sv.port);
+        for (int i = 0; i < attackers * 16; ++i)
+            ts.emplace_back([&, i] {
+                DWORD e = 0;
+                while (!stop) c.Ask(gated ? &gate : nullptr, "192.0.2." + std::to_string(i % attackers), cost, 1000, &e);
+            });
+        if (attackers) Sleep(500);
+        for (int i = 0; i < visitors; ++i)
+            ts.emplace_back([&, i] {
+                DWORD e = 0;
+                Sleep(pause * i / visitors);
+                while (!stop) {
+                    const bool ok = c.Ask(gated ? &gate : nullptr, "198.51.100." + std::to_string(oneAddress ? 0 : i), 1 + i % 2, 1000, &e);
+                    ++asked;
+                    if (!ok) ++late;
+                    Sleep(pause);
+                }
+            });
+        Sleep(3000);
+        stop = true;
+        for (auto& t : ts) t.join();
+        SetEvent(sv.stopped);
+        Stop(&sv);  // ends the abandoned calls
+        CHECK(Drained(gate, 5000));
+    }
+    CloseHandle(sv.runners);
+    CloseHandle(sv.cpus);
+    CloseHandle(sv.stopped);
+    Load l;
+    l.asked = asked;
+    l.late = late;
+    std::printf("%-46s %s: %4d visitor requests, %5.1f%% late\n", name, gated ? "gate   " : "no gate", l.asked, l.Late());
+    return l;
+}
+
+static void TestAttacks() {
+    // What the gate is for: without it one address is enough (the control: it must fail, or the test shows nothing).
+    CHECK(Attack("1 address, slow requests", false, 1, 60, 4, false, 100).Late() > 50);
+    CHECK(Attack("1 address, slow requests", true, 1, 60, 4, false, 100).Late() <= 5);
+    CHECK(Attack("2 addresses, slow requests", true, 2, 60, 4, false, 100).Late() <= 5);
+    CHECK(Attack("3 addresses, slow requests", true, 3, 60, 4, false, 100).Late() <= 5);
+    CHECK(Attack("1 address, many cheap requests", true, 1, 4, 4, false, 100).Late() <= 5);
+    // Its calls are never answered: it holds its own share only.
+    CHECK(Attack("1 address, calls never answered", true, 1, 0, 4, false, 100).Late() <= 5);
+    Attack("8 addresses, slow requests (stays open)", true, 8, 60, 4, false, 100);
+    // Ordinary traffic: 64 visitors behind one address (NAT) are refused no more often than without the gate.
+    const double before = Attack("64 visitors behind 1 address", false, 0, 0, 64, true, 1500).Late();
+    CHECK(Attack("64 visitors behind 1 address", true, 0, 0, 64, true, 1500).Late() <= before + 2);
+}
+
 static void TestBodyLimitLog() {
     const int64_t t0 = 1000000;
     long dropped = 0;
@@ -557,6 +893,9 @@ int main() {
     TestBodyReads();
     TestAskAll();
     TestBodyLimitLog();
+    TestAppsecGate();
+    TestAbandonedCalls();
+    TestAttacks();
     {
         Server sv;
         Start(&sv, Mode::Fast);

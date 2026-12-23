@@ -1,5 +1,5 @@
 // The parts of module.cpp that need no IIS, so tests/test_appsec.cpp can drive them with its own clock.
-// The classes do no locking: module.cpp holds a lock around every call.
+// The classes do no locking, AppsecGate aside: module.cpp holds a lock around every call.
 #pragma once
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -18,11 +18,20 @@
 #include <unordered_set>
 #include <vector>
 
+#include "appsec_client.h"
 #include "logic.h"
 
 class IHttpContext;
 
 namespace csb {
+
+struct SrwExclusive {
+    SRWLOCK* lock;
+    explicit SrwExclusive(SRWLOCK* l) : lock(l) { AcquireSRWLockExclusive(lock); }
+    ~SrwExclusive() { ReleaseSRWLockExclusive(lock); }
+    SrwExclusive(const SrwExclusive&) = delete;
+    SrwExclusive& operator=(const SrwExclusive&) = delete;
+};
 
 // The method in upper case when it is a standard one in another letter case: ASP.NET Core and MVC route "post" as
 // POST, while AppSec's METHOD rules compare exactly. Any other method unchanged.
@@ -256,19 +265,26 @@ public:
     enum class Result { Taken, ClientFull, Full };
 
     Result Take(const std::string& key, const std::string& wide, unsigned cap, unsigned total) {
+        const Result r = Try(key, wide, cap, total);
+        if (r != Result::Taken) return r;
         unsigned& own = counts_[key];  // may throw; nothing is counted then
-        unsigned* group = wide == key ? nullptr : &counts_[wide];
+        if (wide != key) ++counts_[wide];
+        ++own;
+        ++used_;
+        return r;
+    }
+
+    // What Take would return.
+    Result Try(const std::string& key, const std::string& wide, unsigned cap, unsigned total) const {
         const bool scarce = (int64_t{total} - used_) * 2 <= total;
-        const bool share = Fits(own, cap, total) && (!group || !scarce || Fits(*group, 2 * int64_t{cap}, total));
-        if (share && used_ < total) {
-            ++own;
-            if (group) ++*group;
-            ++used_;
-            return Result::Taken;
-        }
-        if (group && !*group) counts_.erase(wide);
-        if (!own) counts_.erase(key);
-        return share ? Result::Full : Result::ClientFull;
+        if (!Fits(Held(key), cap, total) || (wide != key && scarce && !Fits(Held(wide), 2 * int64_t{cap}, total)))
+            return Result::ClientFull;
+        return used_ < total ? Result::Taken : Result::Full;
+    }
+
+    unsigned Held(const std::string& key) const {
+        auto it = counts_.find(key);
+        return it == counts_.end() ? 0 : it->second;
     }
 
     void Release(const std::string& key, const std::string& wide) {
@@ -293,6 +309,124 @@ private:
 
     std::unordered_map<std::string, unsigned> counts_;
     unsigned used_ = 0;
+};
+
+// At most appsec_routines calls in AppSec at once, shared among the clients as the body slots are. AppSec evaluates
+// that many requests at a time and queues the rest unseen, also those nobody waits for any more, so without this one
+// client's slow requests make every other client's wait there past its deadline.
+// The others wait here, inside their own deadline. A free place goes to the client that holds the fewest, then to the
+// one that waited longest.
+// shortcut: about routines/2 clients sending slow requests at once can still fill it, and every worker process has its
+// own, limit those in front of IIS if it happens.
+class AppsecGate {
+public:
+    enum class Result { Entered, Late, Unreachable };
+
+    AppsecGate(unsigned routines, unsigned cap) : routines_(routines), cap_(cap) {}
+
+    // The most places of one client: a quarter, or with AppSec on this machine as many as it has CPUs (cpus, 0 for
+    // another machine), so that one address many visitors share can use them all, within half of the places.
+    static unsigned Cap(unsigned routines, unsigned cpus) {
+        return (std::max)({1u, routines / 4, (std::min)(cpus, routines / 2)});
+    }
+
+    // Late: no place by the deadline. Unreachable: neither, but no call reached AppSec meanwhile, or Abandon was called.
+    Result Enter(const std::string& key, const std::string& wide, ULONGLONG deadline, std::unique_ptr<AppsecPlace>* place) {
+        auto p = std::make_unique<Place>();  // outlives the guard: its destructor takes the lock
+        p->key = key;
+        p->wide = wide;
+        std::list<Place*> node(1, p.get());
+        p->self = node.begin();
+        SrwExclusive guard(&lock_);
+        bool waited = false;
+        // Whoever waits does not fit now (see Admit), so this passes nobody that could go.
+        if (slots_.Take(key, wide, cap_, routines_) == BodySlots::Result::Taken) {  // may throw; in no list yet
+            inside_.splice(inside_.end(), node);
+            p->gate = this;
+        } else {
+            waiting_.splice(waiting_.end(), node);
+            waited = true;
+        }
+        const uint64_t left = reachedLeft_, abandoned = abandoned_;
+        ULONGLONG now = GetTickCount64();
+        for (; !p->gate && abandoned == abandoned_ && now < deadline; now = GetTickCount64())
+            SleepConditionVariableSRW(&p->go, &lock_, static_cast<DWORD>((std::min)(deadline - now, ULONGLONG{INFINITE - 1})), 0);
+        bool reached = left != reachedLeft_;
+        for (const Place* i : inside_) reached |= i->reached != 0;
+        if (p->gate && now < deadline) {
+            p->unseen = waited && !reached;
+            *place = std::move(p);
+            return Result::Entered;
+        }
+        if (!p->gate) waiting_.erase(p->self);  // else the place came too late: it goes to the next one
+        return reached && abandoned == abandoned_ ? Result::Late : Result::Unreachable;
+    }
+
+    // Ends every wait: the engine is not there.
+    void Abandon() {
+        SrwExclusive guard(&lock_);
+        ++abandoned_;
+        for (Place* p : waiting_) WakeConditionVariable(&p->go);
+    }
+
+    // Calls in AppSec and waiting.
+    size_t Size() {
+        SrwExclusive guard(&lock_);
+        return inside_.size() + waiting_.size();
+    }
+
+private:
+    struct Place : AppsecPlace {
+        AppsecGate* gate = nullptr;  // set while it is taken
+        std::string key, wide;
+        CONDITION_VARIABLE go = CONDITION_VARIABLE_INIT;
+        std::list<Place*>::iterator self;
+        ~Place() override {
+            if (gate) gate->Leave(*this);
+        }
+    };
+
+    // Runs in WinHTTP's callbacks too: never throws.
+    void Leave(Place& p) {
+        SrwExclusive guard(&lock_);
+        if (p.reached) ++reachedLeft_;
+        inside_.erase(p.self);
+        slots_.Release(p.key, p.wide);
+        Admit();
+    }
+
+    // Gives the free places away, until nobody who waits fits.
+    void Admit() {
+        while (inside_.size() < routines_) {
+            auto best = waiting_.end();
+            unsigned fewest = 0;
+            for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+                const unsigned held = slots_.Held((*it)->key);
+                if ((best != waiting_.end() && held >= fewest) ||
+                    slots_.Try((*it)->key, (*it)->wide, cap_, routines_) != BodySlots::Result::Taken)
+                    continue;
+                best = it;
+                fewest = held;
+            }
+            if (best == waiting_.end()) return;
+            Place* p = *best;
+            try {
+                slots_.Take(p->key, p->wide, cap_, routines_);
+            } catch (const std::bad_alloc&) {  // the next place that frees tries again
+                return;
+            }
+            inside_.splice(inside_.end(), waiting_, best);
+            p->gate = this;
+            WakeConditionVariable(&p->go);
+        }
+    }
+
+    const unsigned routines_, cap_;
+    SRWLOCK lock_ = SRWLOCK_INIT;  // guards everything below, and Place::gate
+    BodySlots slots_;
+    std::list<Place*> inside_, waiting_;  // waiting_: oldest first
+    uint64_t reachedLeft_ = 0;            // places given back by calls that had reached AppSec
+    uint64_t abandoned_ = 0;
 };
 
 // Event 1006: the first kAny of a minute, then only the first of each client and path (host and path), up to kAny

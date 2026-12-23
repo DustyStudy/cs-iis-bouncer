@@ -28,9 +28,16 @@ struct Reading {
     std::string type;
 };
 static bool ExtraReadings(const RequestInfo&, const Headers&, std::string_view, bool, size_t, std::vector<Reading>*) { return true; }
+// Stub too: 0 until the logic lane's Config has appsec_routines; then use g_cfg.appsec_routines instead.
+template <class C>
+auto AppsecRoutines(const C& c, int) -> decltype(c.appsec_routines) { return c.appsec_routines; }
+template <class C>
+unsigned AppsecRoutines(const C&, long) { return 0; }
 }  // namespace csb
 
 namespace {
+
+using csb::SrwExclusive;
 
 const wchar_t kConfigRelPath[] = L"\\CrowdSec\\bouncers\\crowdsec-iis-bouncer.yaml";
 const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v" CSB_VERSION;
@@ -68,6 +75,8 @@ const LONG64 kFailureGapMs = 30000;     // failures further apart than this are 
 // capped process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
 SRWLOCK g_slotLock = SRWLOCK_INIT;
 csb::BodySlots g_slots;  // guarded by g_slotLock
+// Null without appsec_routines. Never deleted: WinHTTP's callbacks give places back after Shutdown too.
+csb::AppsecGate* g_gate = nullptr;
 // Bodies being read. g_readsLock and a BodyRead's own lock are never held together: CancelIo under the second one may
 // take a while, and every request with a body needs the first.
 SRWLOCK g_readsLock = SRWLOCK_INIT;
@@ -119,14 +128,6 @@ struct Counters {
 Counters g_count;
 volatile LONG64 g_lastCounters = 0;
 const LONG64 kCountersMs = 15 * 60 * 1000;
-
-struct SrwExclusive {
-    SRWLOCK* lock;
-    explicit SrwExclusive(SRWLOCK* l) : lock(l) { AcquireSRWLockExclusive(lock); }
-    ~SrwExclusive() { ReleaseSRWLockExclusive(lock); }
-    SrwExclusive(const SrwExclusive&) = delete;
-    SrwExclusive& operator=(const SrwExclusive&) = delete;
-};
 
 // Holds a body slot (see csb::BodySlots) while it lives; taken is false when none is left for this client
 // (ipFull) or for anyone.
@@ -383,10 +384,18 @@ void Init() {
             "appsec_timeout_ms, AppSec is never reached; use the IP address of AppSec's listen_addr");
     char narrow[1024] = {};
     WideCharToMultiByte(CP_UTF8, 0, host, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
-    if (!g_secure && !csb::IsLoopbackHost(narrow))
+    const bool local = csb::IsLoopbackHost(narrow);
+    if (!g_secure && !local)
         Log(EVENTLOG_WARNING_TYPE, kEvConfig,
             "appsec_url is plain http to another machine: the API key and every request's cookies, credentials and "
             "body cross the network in clear text; use https");
+    const unsigned routines = csb::AppsecRoutines(g_cfg, 0);
+    if (routines)
+        g_gate = new csb::AppsecGate(routines, csb::AppsecGate::Cap(routines, local ? GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) : 0));
+    else
+        Log(EVENTLOG_WARNING_TYPE, kEvConfig,
+            "appsec_routines is not set: one client's slow requests can make AppSec too slow for every other client; set "
+            "it to the 'routines' of AppSec's acquisition (1 if that has none)");
     // Ask AppSec once, so "started" says whether requests will be inspected. A stopped engine costs a start up to 2 s.
     csb::RequestInfo probe;
     probe.ip = "127.0.0.1";
@@ -404,6 +413,7 @@ void Init() {
             " max_body_bytes=" + std::to_string(g_cfg.max_body_bytes) +
             " body_limit_action=" + (g_cfg.body_limit == csb::BodyLimit::Block ? "block" : g_cfg.body_limit == csb::BodyLimit::Log ? "log" : "pass") +
             " overrides=" + std::to_string(g_cfg.overrides.size()) +
+            " appsec_routines=" + std::to_string(routines) +
             " trusted_proxies=" + std::to_string(g_cfg.trusted_proxies.size()) +
             " config_errors=" + std::to_string(errors.size()) +
             " appsec_check=" + (Protecting(probeStatus) ? "ok" : "failed"));
@@ -557,8 +567,10 @@ bool EngineUnreachable(DWORD err) {
 // deadline is a slow call (fails closed), not a stopped engine. So is a connect that fails while calls time out: a
 // client can swamp the engine with slow bodies, and its small request must not pass because the connect was missed.
 // (An engine that really stops within kTimeoutQuietMs of a timeout blocks small requests until that has passed.)
-unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLen, ULONGLONG deadline,
-                      bool engineReached, bool* localReject, bool* timedOut, DWORD* lastErr) {
+// ip: the client, whose calls wait here while others are in AppSec (see csb::AppsecGate). *waited is set when that took
+// until the deadline: a timeout too, but no sign of a slow engine by itself, so not in g_lastTimeout.
+unsigned CallAndTrack(const std::string& ip, const std::string& headers, const void* body, DWORD bodyLen, ULONGLONG deadline,
+                      bool engineReached, bool* localReject, bool* timedOut, bool* waited, DWORD* lastErr) {
     DWORD err = 0;
     const std::wstring wide = Widen(headers);
     if (GetTickCount64() >= deadline) {  // used up by this request's earlier calls: never started, so not in g_lastTimeout
@@ -566,22 +578,31 @@ unsigned CallAndTrack(const std::string& headers, const void* body, DWORD bodyLe
         *timedOut = true;
         return 0;
     }
-    unsigned status = csb::CallAppsec(g_connect, g_path, g_secure, wide, body, bodyLen, deadline, &err);
+    using Gate = csb::AppsecGate::Result;
+    std::unique_ptr<csb::AppsecPlace> place;
+    const Gate gate = g_gate ? g_gate->Enter(csb::SlotKey(ip, 8), csb::SlotKey(ip, 6), deadline, &place) : Gate::Entered;
+    unsigned status = 0;
+    if (gate == Gate::Entered)
+        status = csb::CallAppsec(g_connect, g_path, g_secure, wide, body, bodyLen, deadline, &err, std::move(place));
+    else
+        err = gate == Gate::Late ? ERROR_WINHTTP_TIMEOUT : ERROR_WINHTTP_CANNOT_CONNECT;
+    if (gate == Gate::Late) *waited = true;
     if (status == 0) *lastErr = err;
     if (status == 0 && engineReached && EngineUnreachable(err)) err = ERROR_WINHTTP_TIMEOUT;
     if (status == 0 && err == ERROR_INVALID_PARAMETER) *localReject = true;
     LONG64 now = static_cast<LONG64>(GetTickCount64());
     if (status == 0 && err == ERROR_WINHTTP_TIMEOUT) {
         *timedOut = true;
-        InterlockedExchange64(&g_lastTimeout, now);
+        if (gate == Gate::Entered) InterlockedExchange64(&g_lastTimeout, now);
     } else if (status == 0 && EngineUnreachable(err)) {
         LONG64 lastTimeout = Load64(&g_lastTimeout);
         bool recentTimeout = lastTimeout != 0 && now - lastTimeout < kTimeoutQuietMs;
         if (recentTimeout) {
             *timedOut = true;
-        } else if (InterlockedIncrement(&g_consecutiveFailures) >= 5) {
+        } else if (gate == Gate::Entered && InterlockedIncrement(&g_consecutiveFailures) >= 5) {
             InterlockedExchange(&g_consecutiveFailures, 0);
             InterlockedExchange64(&g_skipUntil, now + 10000);
+            if (g_gate) g_gate->Abandon();
             TrackProtection(status, err);
         }
     } else if (status != 0) {  // the engine answered, so it is reachable
@@ -1013,6 +1034,7 @@ private:
         size_t appsecBytes = appsecHeaders.size() + sentLen;
         *sentBytes = (std::max)(*sentBytes, appsecBytes);
         bool timedOut = false;  // AppSec was reachable but too slow: something in this request may have made it so
+        bool waited = false;    // the deadline passed before this request's turn in AppSec
         DWORD appsecErr = 0;
         bool badRequest = false;  // WinHTTP refused the client's headers
         // Requests skipped by the circuit breaker (see CallAndTrack) get the failure action.
@@ -1039,8 +1061,8 @@ private:
                 const DWORD len = retyped ? static_cast<DWORD>(other->body.size()) : inspectLen;
                 appsecBytes = (std::max)(appsecBytes, appsecHeaders.size() + size_t{len});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);
-                const unsigned got = CallAndTrack(appsecHeaders, retyped ? other->body.data() : inspect, len, deadline, reached,
-                                                  &badRequest, &timedOut, &appsecErr);
+                const unsigned got = CallAndTrack(ri.ip, appsecHeaders, retyped ? other->body.data() : inspect, len, deadline, reached,
+                                                  &badRequest, &timedOut, &waited, &appsecErr);
                 if (timedOut) *sentBytes = SIZE_MAX;  // a timeout fails closed, also if a later step throws
                 // A stopped engine: another call only wastes time.
                 return csb::Answer{got, badRequest || (!got && !reached && csb::NeverConnected(appsecErr))};
@@ -1118,7 +1140,8 @@ private:
             block = csb::FailureBlocks(pol, appsecBytes, timedOut);
             try {  // a throw here would skip Pass() and its 408 for a timed-out body
                 LogFailure(block,
-                           !block ? "appsec failure"
+                           waited ? "waited for AppSec, other requests in progress"
+                           : !block ? "appsec failure"
                            : timedOut ? "appsec timeout (fails closed)"
                            : pol.failure_blocks ? "appsec failure"
                                                 : "appsec failure on a request over 16 KiB (fails closed)",
