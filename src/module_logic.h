@@ -248,8 +248,10 @@ public:
 
     // Over a limit: the read to end, no longer counted (its memory goes when the cancelled read completes). Else null.
     // Too many reads: the oldest of the client with the most. Too many bytes: the same, but a stalled read goes before one
-    // that makes progress, or a few clients that stall with a little less each could end an honest upload. Two exceptions:
+    // that makes progress, or a few clients that stall with a little less each could end an honest upload. Three exceptions:
     // - A read with less than its part of the budget: kMaxReads of them fit, so a visitor's short pause is not the cause.
+    // - A client with at most an eighth of the budget: a few others, each under half, could end its uploads whenever they
+    //   pause. By share those others go first; to have less each, an attacker needs seven addresses or more.
     // - A client with over half of all bytes comes first: it could open new reads faster than they count as stalled.
     std::shared_ptr<BodyRead> Evict(ULONGLONG now) {
         const bool many = reads_ > kMaxReads;
@@ -260,7 +262,8 @@ public:
             if (!r->holder || (!many && !r->held)) continue;
             const bool stalled = r->Stalled(now);
             const auto rank = many ? std::make_tuple(false, false, r->holder->reads, stalled)
-                                   : std::make_tuple(r->holder->bytes > budget_ / 2, stalled && r->held > budget_ / kMaxReads,
+                                   : std::make_tuple(r->holder->bytes > budget_ / 2,
+                                                     stalled && r->held > budget_ / kMaxReads && r->holder->bytes > budget_ / 8,
                                                      r->holder->bytes, stalled);
             if (victim && rank <= most) continue;
             victim = r;

@@ -572,6 +572,21 @@ static void TestBodyReads() {
         for (int i = 0; i < 13; ++i) add(&reads, "192.0.2.1", 4 * mb, 5000);
         CHECK(paused->Stalled(5000) && reads.Evict(5000) == all[1] && !reads.Evict(5000));
         clear(&reads);
+        // Nor can three clients under half of all bytes end the uploads of a visitor that pauses: with parked reads too
+        // small to go first, or with large ones that keep moving. Also where memory limits the budget (512 MB).
+        const struct { size_t budget; int uploads; size_t bytes; int parked, moving; size_t movingBytes; } floods[] = {
+            {64 * mb, 1, mb, 960, 9, mb}, {64 * mb, 1, mb, 0, 66, mb}, {64 * mb, 4, mb * 3 / 2, 0, 66, mb}, {512 * mb, 1, 16 * mb + 1, 0, 33, 16 * mb}};
+        for (const auto& f : floods) {
+            reads.SetBudget(f.budget);
+            for (int i = 0; i < f.uploads; ++i) add(&reads, "198.51.100.1", f.bytes);
+            for (int i = 0; i < f.parked; ++i) add(&reads, "192.0.2." + std::to_string(i % 3), 65536);
+            for (int i = 0; i < f.moving; ++i) add(&reads, "192.0.2." + std::to_string(i % 3), f.movingBytes, 5000);
+            CHECK(all[0]->Stalled(5000) && reads.Evict(5000));
+            while (reads.Evict(5000)) {}
+            for (int i = 0; i < f.uploads; ++i) CHECK(all[i]->holder);
+            clear(&reads);
+        }
+        reads.SetBudget(Reads::kMinBudget);
     }
     {
         std::vector<std::shared_ptr<csb::BodyRead>> due;
