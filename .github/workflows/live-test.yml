@@ -160,6 +160,7 @@ jobs:
           $hub = Join-Path $install 'hub-upgrade.ps1'
           $cfgDir = "$env:ProgramData\CrowdSec\bouncers"
           $cfg = Join-Path $cfgDir 'crowdsec-iis-bouncer.yaml'
+          . ./proof/aws-windows/live-checks.ps1
 
           # Scheduled task: SYSTEM, System32 powershell.exe by full path, random 4 h window.
           $t = Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -TaskPath '\'
@@ -213,8 +214,13 @@ jobs:
             New-Item -ItemType Directory -Force "C:\cs-proof\next\$a" | Out-Null
             [IO.File]::WriteAllBytes("C:\cs-proof\next\$a\crowdsec-iis-bouncer.dll", [IO.File]::ReadAllBytes("C:\cs-proof\out\$a\crowdsec-iis-bouncer.dll") + [byte]0)
           }
-          & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\next -Enforce -NoHubTask
-          Test-That ($LASTEXITCODE -eq 0 -and (Get-FileHash $dll).Hash -ne $old) "upgrade with -NoHubTask exits 0 ($LASTEXITCODE)"
+          # CrowdSec listens on 127.0.0.1 only: ::1 is free but for the port guard, which -AllowOtherAppsecProcess removes.
+          $listen = @(& $TryListen)
+          Test-That ($listen -contains '::1/7422 10013' -and $listen -contains '::1/7423 ok') "the port guard keeps an administrator off the AppSec port ($($listen -join ', '))"
+          & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\next -Enforce -NoHubTask -AllowOtherAppsecProcess
+          Test-That ($LASTEXITCODE -eq 0 -and (Get-FileHash $dll).Hash -ne $old) "upgrade with -NoHubTask -AllowOtherAppsecProcess exits 0 ($LASTEXITCODE)"
+          $listen = @(& $TryListen)
+          Test-That ($listen -contains '::1/7422 ok') "-AllowOtherAppsecProcess removed the port guard ($($listen -join ', '))"
           Test-That (-not (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) -and -not (Test-Path $hub)) '-NoHubTask removed the hub task and its script'
           $prev = Join-Path $install 'previous'
           $prob = @(foreach ($p in $prev, "$prev\x64\crowdsec-iis-bouncer.dll", "$prev\x86\crowdsec-iis-bouncer.dll") { Get-AclProblem $p })
@@ -253,6 +259,40 @@ jobs:
           Test-That ($fix -and -not $prob) "the command in the event fixes it ($fix) $($prob -join '; ')"
           Remove-Item -LiteralPath $plant
 
+          # An ordinary user: no file of theirs in CrowdSec's folders (cscli reads config.yaml.local as SYSTEM), no change to one,
+          # and no look at the API key, in the config or in its copy.
+          $copy = (Get-ItemProperty 'HKLM:\SOFTWARE\CrowdSec IIS Bouncer').Config
+          Test-That ($copy -and [BitConverter]::ToString($copy) -eq [BitConverter]::ToString([IO.File]::ReadAllBytes($cfg))) 'the registry holds a copy of the installed config'
+          $seen = @(Invoke-AsUser {
+            $root = "$env:ProgramData\CrowdSec"
+            foreach ($f in "$env:ProgramData\live-user.txt", "$root\live-user.txt", "$root\config\config.yaml.local", "$root\config\config.yaml", "$root\hub\live-user.txt", "$root\data\live-user.txt") {
+              try { [IO.File]::OpenWrite($f).Close(); "write $f ok" } catch { "write $f $($_.Exception.InnerException.GetType().Name)" }
+            }
+            try { [IO.File]::OpenRead("$root\bouncers\crowdsec-iis-bouncer.yaml").Close(); 'config ok' } catch { "config $($_.Exception.InnerException.GetType().Name)" }
+            try { $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\CrowdSec IIS Bouncer'); "copy opened $([bool]$k)" } catch { "copy $($_.Exception.InnerException.GetType().Name)" }
+          })
+          $seen
+          Test-That ($seen[0] -like 'write *ProgramData\live-user.txt ok') 'control: the user can write a file in ProgramData'
+          Test-That (@($seen -like 'write *\CrowdSec\* UnauthorizedAccessException').Count -eq 5) "a user cannot add or change files in CrowdSec's folders"
+          Test-That ($seen -contains 'config UnauthorizedAccessException' -and $seen -contains 'copy SecurityException') 'a user can read neither the config nor its copy'
+          Remove-Item "$env:ProgramData\live-user.txt" -ErrorAction SilentlyContinue
+
+          & "$env:ProgramFiles\CrowdSec\cscli.exe" hub update
+          Test-That ($LASTEXITCODE -eq 0) "cscli hub update works in the locked folders ($LASTEXITCODE)"
+
+          # The port guard while CrowdSec is stopped: nobody else gets the port. Then CrowdSec gets it, and inspects.
+          Stop-CrowdSec
+          $user = @(Invoke-AsUser $TryListen) -join ', '
+          $admin = @(& $TryListen) -join ', '
+          $guarded = '127.0.0.1/7422 10013, 127.0.0.1/7423 ok, 0.0.0.0/7422 10013, 0.0.0.0/7423 ok, ::1/7422 10013, ::1/7423 ok'
+          Test-That ($user -eq $guarded) "CrowdSec stopped: a user cannot listen on the AppSec port ($user)"
+          Test-That ($admin -eq $guarded) "CrowdSec stopped: nor can an administrator ($admin)"
+          Start-Service crowdsec
+          function Get-Code([string]$Path) { & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 "http://localhost$Path" }
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          do { Start-Sleep 2; $codes = "$(Get-Code '/x.aspx') $(Get-Code '/x.aspx?q=%3Cscript%3Ealert(1)%3C/script%3E')" } while ($codes -ne '200 403' -and $sw.Elapsed.TotalSeconds -lt 180)
+          Test-That ($codes -eq '200 403') "CrowdSec gets its port back and requests are inspected ($codes after $([int]$sw.Elapsed.TotalSeconds) s)"
+
           if ($bad) { throw "$($bad.Count) hardening check(s) failed" }
 
       - name: run-tests.ps1 (fail on any FAIL)
@@ -266,7 +306,7 @@ jobs:
           if (-not $sum -or $sum -notmatch 'PASS=') { throw "run-tests.ps1: $sum" }
           $nFail = if ($sum -match 'FAIL=(\d+)') { [int]$Matches[1] } else { 0 }
           # Test id (first column) of every FAIL row in the table (the table arrives as one multi-line string).
-          $failIds = @($out -split '\r?\n' | Where-Object { $_ -match '^\s*(\S+)\s.*\sFAIL\s' } | ForEach-Object { ($_.Trim() -split '\s+')[0] })
+          $failIds = @($out -split '\r?\n' | Where-Object { $_ -match '^\s*(\S+)\s.*\sFAIL(\s|$)' } | ForEach-Object { ($_.Trim() -split '\s+')[0] })
           # shortcut: tests 27/CSK fail when the CrowdSec service hangs in StopPending (CrowdSec-side, no bouncer sockets
           # held; seen on AWS Dec 15-16), so they only warn here. This hides that hang: make them fail again once CrowdSec fixes it upstream.
           $known = @($failIds | Where-Object { $_ -in '27', 'CSK' })
@@ -292,23 +332,29 @@ jobs:
           }
           function Get-Mark { $e = Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 1; $e.RecordId }
           function Get-Text([long]$Mark) { (Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 50 | Where-Object { $_.RecordId -gt $Mark } | ForEach-Object { "$($_.Id) $($_.Message)" }) -join ' | ' }
-          function Invoke-Recycle { & $appcmd recycle apppool /apppool.name:DefaultAppPool | Out-Null; Start-Sleep 2 }
+          function Invoke-Recycle { foreach ($p in 'DefaultAppPool', 'CsX86') { & $appcmd recycle apppool "/apppool.name:$p" | Out-Null }; Start-Sleep 2 }
 
           Test-That ((Get-Code "/x.aspx$xss") -eq '403') 'baseline: XSS query blocked'
 
-          # Config trust: a config non-admins can write, or a link, is refused (event 1003, init failure).
+          # A config that cannot be read, that non-admins can write, or that is a link is not used (event 1003). The copy that
+          # install.ps1 made in the registry applies: requests are still inspected, also in a 32-bit worker.
           $acl = Get-Acl -LiteralPath $cfg
+          $lock = $null
           $cases = [ordered]@{
             'writable by Users' = { $a = Get-Acl -LiteralPath $cfg; $a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'Write', 'Allow'))); Set-Acl -LiteralPath $cfg -AclObject $a }
             # The link itself gets IIS_IUSRS read (icacls /L): without it w3wp gets access denied before the trust check runs.
             'a symbolic link' = { Move-Item -LiteralPath $cfg "$cfg.real"; New-Item -ItemType SymbolicLink -Path $cfg -Target "$cfg.real" | Out-Null; & icacls.exe $cfg /grant '*S-1-5-32-568:(RX)' /L | Out-Null }
+            'locked by a program' = { $script:lock = [IO.File]::Open($cfg, 'Open', 'ReadWrite', 'None') }
           }
           foreach ($c in $cases.Keys) {
             & $cases[$c]
             $m = Get-Mark; Invoke-Recycle
-            [void](Get-Code '/x.aspx'); Start-Sleep 1
+            $codes = "$(Get-Code '/x.aspx') $(Get-Code "/x.aspx$xss") $(Get-Code "/x86/x.aspx$xss")"; Start-Sleep 1
             $ev = Get-Text $m
-            Test-That ($ev -like '*1003 cannot read config file*a link, or owned or writable*') "config $c is refused with event 1003 ($ev)"
+            $why = if ($c -eq 'locked by a program') { '(error 32)' } else { 'a link, or owned or writable' }
+            Test-That ($ev -like "*1003 cannot read config file*$why*using the copy install.ps1 made*") "config $c is refused with event 1003 ($ev)"
+            Test-That ($codes -eq '200 403 403' -and $ev -like '*1004 * config=copy *') "config ${c}: the copy applies ($codes)"
+            if ($lock) { $lock.Dispose(); $lock = $null }
             if (Test-Path -LiteralPath "$cfg.real") { Remove-Item -LiteralPath $cfg; Move-Item -LiteralPath "$cfg.real" $cfg }
             Set-Acl -LiteralPath $cfg -AclObject $acl
             Invoke-Recycle
@@ -359,10 +405,16 @@ jobs:
           $cfg = "$env:ProgramData\CrowdSec\bouncers\crowdsec-iis-bouncer.yaml"
           $install = "$env:ProgramFiles\CrowdSec IIS Bouncer"
           $xss = '/x.aspx?q=%3Cscript%3Ealert(1)%3C/script%3E'
+          $copyKey = 'HKLM:\SOFTWARE\CrowdSec IIS Bouncer'
+          . ./proof/aws-windows/live-checks.ps1
+          $listen = @(& $TryListen)
+          Test-That ((Test-Path $copyKey) -and $listen -contains '::1/7422 10013') "control: the config's copy and the port guard are there ($($listen -join ', '))"
 
           $global:LASTEXITCODE = 0
           & ./scripts/uninstall.ps1
           Test-That ($LASTEXITCODE -eq 0) "uninstall.ps1 exits 0 ($LASTEXITCODE)"
+          $listen = @(& $TryListen)
+          Test-That (-not (Test-Path $copyKey) -and $listen -contains '::1/7422 ok') "uninstall.ps1 removed the config's copy, with the API key, and the port guard ($($listen -join ', '))"
           # Kept config: SYSTEM + Administrators only (IIS_IUSRS read removed), owner Administrators or SYSTEM.
           $acl = Get-Acl -LiteralPath $cfg
           $others = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -notin 'S-1-5-18', 'S-1-5-32-544' } | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights)" })
@@ -384,7 +436,7 @@ jobs:
           $left = @(
             "$env:windir\System32\inetsrv\crowdsec-iis-bouncer.dll", "$env:windir\SysWOW64\inetsrv\crowdsec-iis-bouncer.dll",
             "$env:windir\System32\inetsrv\crowdsec-iis-bouncer.dll.bak", "$env:windir\SysWOW64\inetsrv\crowdsec-iis-bouncer.dll.bak",
-            $install, $cfg, 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\CrowdSec IIS Bouncer'
+            "$env:windir\System32\inetsrv\crowdsec-iis-bouncer.dll.guard", $copyKey, $install, $cfg, 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\CrowdSec IIS Bouncer'
           ) | Where-Object { Test-Path -LiteralPath $_ }
           $left += @(Get-ChildItem "$env:windir\System32\inetsrv\backup" -Directory -Filter 'crowdsec-iis-bouncer-*' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
           if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += 'scheduled task' }
@@ -396,6 +448,9 @@ jobs:
           $plain = & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 http://localhost/x.aspx
           $x = & curl.exe -s -o NUL -w '%{http_code}' --max-time 60 "http://localhost$xss"
           Test-That ($plain -eq '200' -and $x -eq '200') "IIS still serves, without the module (plain $plain, XSS $x)"
+          Stop-CrowdSec
+          $user = @(Invoke-AsUser $TryListen) -join ', '
+          Test-That ($user -eq '127.0.0.1/7422 ok, 127.0.0.1/7423 ok, 0.0.0.0/7422 ok, 0.0.0.0/7423 ok, ::1/7422 ok, ::1/7423 ok') "CrowdSec stopped: a user can listen on its port again ($user)"
 
           if ($bad) { throw "$($bad.Count) uninstall check(s) failed" }
 
