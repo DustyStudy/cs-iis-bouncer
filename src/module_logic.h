@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <list>
@@ -14,6 +15,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -47,6 +49,40 @@ inline bool SystemWebHasBody(bool hasLength, std::string_view length, bool hasTr
     return (hasLength && length != "0") || hasTransferEncoding;
 }
 
+inline std::string Utf8(const wchar_t* w, int chars) {
+    if (chars <= 0) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, chars, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out(static_cast<size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, w, chars, &out[0], n, nullptr, nullptr) != n) return std::string();
+    return out;
+}
+
+// The bytes of a cooked query string. http.sys widens each raw byte of the client's query (sent) to one character, and a
+// rewrite may keep all of it or a part: characters 80 to FF that are in `sent` as bytes become those again. The rest is
+// UTF-8.
+inline std::string QueryBytes(std::wstring_view cooked, std::string_view sent) {
+    auto high = [](wchar_t c) { return c >= 0x80 && c <= 0xFF; };
+    std::string out;
+    size_t at = 0;  // in sent, after the last part found: a kept query is in order, so the search stays linear
+    for (size_t i = 0, end = 0; i < cooked.size(); i = end) {
+        while (end < cooked.size() && high(cooked[end]) == high(cooked[i])) ++end;
+        if (high(cooked[i])) {
+            std::string bytes;
+            for (size_t k = i; k < end; ++k) bytes += static_cast<char>(cooked[k]);
+            size_t hit = sent.find(bytes, at);
+            if (hit == std::string_view::npos) hit = sent.find(bytes);
+            if (hit != std::string_view::npos) {
+                out += bytes;
+                at = hit + bytes.size();
+                continue;
+            }
+        }
+        out += Utf8(cooked.data() + i, static_cast<int>(end - i));
+    }
+    return out;
+}
+
 // Per-client key: the IPv4 address, or the first `bytes` bytes of an IPv6 one (one host usually holds a whole
 // /64 and could otherwise count as many clients).
 inline std::string SlotKey(const std::string& ip, unsigned bytes) {
@@ -63,8 +99,9 @@ inline std::string SlotKey(const std::string& ip, unsigned bytes) {
 // max_body_bytes from a longer one. Shared by the request, BodyReads and the timer, so it outlives a request that
 // ends while another thread still releases `lock`.
 struct BodyRead {
-    static constexpr DWORD kStart = 16 * 1024;   // first buffer
+    static constexpr DWORD kStart = 16 * 1024;   // the smallest first buffer of a longer body
     static constexpr ULONGLONG kMaxMs = 10000;   // wall-clock budget for reading one body
+    static constexpr ULONGLONG kStallMs = 1000;  // no progress for this long: stalled
     static constexpr ULONGLONG kResetMs = 2000;  // a cancelled read still pending after this: reset the connection
     enum class Stop { None, Deadline, Evicted };
     enum class Cancel { Nothing, Io, Connection };
@@ -80,6 +117,8 @@ struct BodyRead {
     Stop stopped = Stop::None;      // cut short by the deadline or an eviction: inspect what arrived, then 408
     const char* failure = nullptr;  // cannot be read in full: inspect what arrived, then the failure action
     unsigned long hr = 0;
+    DWORD counted = 0;               // len at movedAt
+    std::atomic<ULONGLONG> movedAt;  // the last progress; BodyReads reads it from any thread
 
     // Guarded by lock. Another thread may use ctx only under it and while pending is true: the notification cannot
     // end before its completion got the lock.
@@ -102,15 +141,18 @@ struct BodyRead {
 
     BodyRead(unsigned long length, bool isChunked, unsigned maxBody, ULONGLONG now)
         : contentLength(length), chunked(isChunked), known(length > 0 && !isChunked),
-          cap(known ? (std::min)(static_cast<unsigned long>(maxBody), length) : maxBody + 1), deadline(now + kMaxMs) {}
+          cap(known ? (std::min)(static_cast<unsigned long>(maxBody), length) : maxBody + 1), movedAt(now),
+          deadline(now + kMaxMs) {}
 
     bool Done() const { return ended || failure || stopped != Stop::None || len >= cap; }
 
     // The buffer starts small and doubles as bytes arrive, so a request that claims (Content-Length) or may send a
     // large body but sends nothing does not cost max_body_bytes. It never moves while a read is pending.
+    // The sizes are cap halved again and again, so while it grows both buffers take at most 1.5 * cap (see Budget).
     DWORD NextSize() const {
-        if (!size) return cap < kStart ? cap : kStart;
-        return size > cap / 2 ? cap : size * 2;
+        DWORD n = cap;
+        while (n / 2 > size && n / 2 >= kStart) n /= 2;
+        return n;
     }
     void Grow(DWORD bigger) {
         std::unique_ptr<BYTE[]> grown(new (std::nothrow) BYTE[bigger]);
@@ -122,6 +164,15 @@ struct BodyRead {
         buf = std::move(grown);
         size = bigger;
     }
+
+    // Called after every read. Less than a sixteenth of the buffer in kStallMs is no progress: a full-size body would miss
+    // its deadline at that pace, and a byte now and then must not protect a large buffer from Evict.
+    void Progress(ULONGLONG now) {
+        if (len - counted <= size / 16) return;
+        counted = len;
+        movedAt = now;
+    }
+    bool Stalled(ULONGLONG now) const { return now > movedAt + kStallMs; }
 
     // The result of one read, finished at once or later. Under lock.
     void Took(HRESULT result, DWORD got) {
@@ -155,13 +206,22 @@ struct BodyRead {
 };
 
 // Every body being read. A stalled one holds no thread and no slot, but memory and one of the application's concurrent
-// requests (appConcurrentRequestLimit, 5000 by default), so both are limited, by ending the oldest read of the client
-// that holds the most: a newcomer is never refused.
+// requests (appConcurrentRequestLimit, 5000 by default), so both are limited, by ending other reads (Evict): a newcomer is
+// never refused.
 // shortcut: over kMaxReads clients stalling at once can end an honest slow upload, limit them in front of IIS if it happens.
 class BodyReads {
 public:
     static constexpr size_t kMaxReads = 1000;
-    static constexpr size_t kMaxBytes = 64 * 1024 * 1024;  // of buffers; one body of 16 MiB, the largest, needs 24
+    static constexpr size_t kMinBudget = 64 * 1024 * 1024;  // one body of 16 MiB, the largest, needs 24
+    static constexpr unsigned kMinBodies = 32;              // the default of max_concurrent_bodies
+
+    // The bytes of all buffers: enough for `bodies` clients that upload `largest` bytes (the largest max_body_bytes) at
+    // once, all growing, but at most a quarter of the memory this process can have (bytes).
+    static size_t Budget(unsigned largest, unsigned bodies, uint64_t memory) {
+        const uint64_t one = (uint64_t{largest} + 1) * 3 / 2 + 1;
+        return static_cast<size_t>((std::max)(uint64_t{kMinBudget}, (std::min)(one * (std::max)(bodies, kMinBodies), memory / 4)));
+    }
+    void SetBudget(size_t bytes) { budget_ = bytes; }
 
     void Add(const std::shared_ptr<BodyRead>& r) {
         std::list<std::shared_ptr<BodyRead>> node(1, r);  // this and the next line may throw; nothing is counted then
@@ -187,18 +247,30 @@ public:
     }
 
     // Over a limit: the read to end, no longer counted (its memory goes when the cancelled read completes). Else null.
-    std::shared_ptr<BodyRead> Evict() {
+    // Too many reads: the oldest of the client with the most. Too many bytes: the same, but a stalled read goes before one
+    // that makes progress, or a few clients that stall with a little less each could end an honest upload. Three exceptions:
+    // - A read with less than its part of the budget: kMaxReads of them fit, so a visitor's short pause is not the cause.
+    // - A client with at most an eighth of the budget: a few others, each under half, could end its uploads whenever they
+    //   pause. By share those others go first; to have less each, an attacker needs seven addresses or more.
+    // - A client with over half of all bytes comes first: it could open new reads faster than they count as stalled.
+    std::shared_ptr<BodyRead> Evict(ULONGLONG now) {
         const bool many = reads_ > kMaxReads;
-        if (!many && bytes_ <= kMaxBytes) return nullptr;
-        auto share = [many](const BodyRead::Holder& h) { return many ? h.reads : h.bytes; };
-        size_t most = 0;
-        for (const auto& h : holders_) most = (std::max)(most, share(h.second));
+        if (!many && bytes_ <= budget_) return nullptr;
+        std::shared_ptr<BodyRead> victim;
+        std::tuple<bool, bool, size_t, bool> most;
         for (const auto& r : list_) {
-            if (!r->holder || share(*r->holder) != most || (!many && !r->held)) continue;
-            Uncount(*r);
-            return r;
+            if (!r->holder || (!many && !r->held)) continue;
+            const bool stalled = r->Stalled(now);
+            const auto rank = many ? std::make_tuple(false, false, r->holder->reads, stalled)
+                                   : std::make_tuple(r->holder->bytes > budget_ / 2,
+                                                     stalled && r->held > budget_ / kMaxReads && r->holder->bytes > budget_ / 8,
+                                                     r->holder->bytes, stalled);
+            if (victim && rank <= most) continue;
+            victim = r;
+            most = rank;
         }
-        return nullptr;
+        if (victim) Uncount(*victim);
+        return victim;
     }
 
     // The reads the timer must end: past their deadline, or evicted.
@@ -222,7 +294,7 @@ private:
 
     std::list<std::shared_ptr<BodyRead>> list_;  // oldest first
     std::unordered_map<std::string, BodyRead::Holder> holders_;
-    size_t reads_ = 0, bytes_ = 0;
+    size_t reads_ = 0, bytes_ = 0, budget_ = kMinBudget;
 };
 
 // One AppSec call: its status (0 = no answer), and whether further calls are pointless (request refused, no engine).

@@ -369,6 +369,16 @@ static void TestBodyRead() {
         for (DWORD i = 0; i < r.len; ++i) same &= r.buf[i] == static_cast<BYTE>(i * 7);
         CHECK(sizes == "16 32 64 " && r.len == kMax && same && !r.failure && r.stopped == Stop::None);
     }
+    for (unsigned max : {1u, 20000u, 65535u, 65536u, 65537u, 10000000u, 16777216u}) {
+        csb::BodyRead r(0, true, max, 0);
+        size_t peak = 0;
+        for (DWORD next = 0; r.size < r.cap; r.size = next) {
+            next = r.NextSize();
+            CHECK(next > r.size && next <= r.cap && (r.size || next < 2 * csb::BodyRead::kStart));
+            peak = std::max<size_t>(peak, size_t{r.size} + next);
+        }
+        CHECK(peak <= size_t{r.cap} + r.cap / 2);  // what BodyReads::Budget counts for one upload
+    }
     {
         csb::BodyRead r(5, false, kMax, 0);  // a small body: no more than its length is allocated
         CHECK(r.NextSize() == 5);
@@ -446,17 +456,17 @@ static void TestBodyReads() {
     auto clear = [&all](Reads* reads) {
         for (auto& r : all) reads->Remove(*r);
         all.clear();
-        CHECK(reads->Empty() && reads->Clients() == 0 && !reads->Evict());
+        CHECK(reads->Empty() && reads->Clients() == 0 && !reads->Evict(0));
     };
     Reads reads;
     {
         // One client opening stalled posts without end: only its own oldest are ended, others are always admitted.
         auto honest = add(&reads, "198.51.100.1", 16384);
         for (size_t i = 0; i < Reads::kMaxReads - 1; ++i) add(&reads, "192.0.2.1", 1);
-        CHECK(!reads.Evict());  // at the limit, not over it
+        CHECK(!reads.Evict(0));  // at the limit, not over it
         for (int i = 0; i < 100; ++i) {
             add(&reads, i % 2 ? "192.0.2.1" : "198.51.100." + std::to_string(i + 2), 1);
-            CHECK(reads.Evict() == all[1 + i] && !reads.Evict());
+            CHECK(reads.Evict(0) == all[1 + i] && !reads.Evict(0));
         }
         CHECK(honest->holder);
         std::vector<std::shared_ptr<csb::BodyRead>> due;
@@ -468,13 +478,13 @@ static void TestBodyReads() {
         // The /64s of one IPv6 /48 count together.
         add(&reads, "192.0.2.1", 1);
         for (size_t i = 0; i < Reads::kMaxReads; ++i) add(&reads, "2001:db8:1:" + std::to_string(i % 9999) + "::1", 1);
-        CHECK(reads.Clients() == 2 && reads.Evict() == all[1]);
+        CHECK(reads.Clients() == 2 && reads.Evict(0) == all[1]);
         clear(&reads);
     }
     {
         // Every client stalls once: the oldest goes.
         for (size_t i = 0; i <= Reads::kMaxReads; ++i) add(&reads, "10.0." + std::to_string(i / 256) + "." + std::to_string(i % 256), 1);
-        CHECK(reads.Evict() == all[0] && !reads.Evict());
+        CHECK(reads.Evict(0) == all[0] && !reads.Evict(0));
         clear(&reads);
     }
     {
@@ -482,20 +492,101 @@ static void TestBodyReads() {
         const size_t mb = 1024 * 1024;
         for (int i = 0; i < 100; ++i) add(&reads, "198.51.100.1", 16384);
         for (int i = 0; i < 4; ++i) add(&reads, "192.0.2.1", 15 * mb);
-        CHECK(!reads.Evict());
+        CHECK(!reads.Evict(0));
         auto newcomer = add(&reads, "203.0.113.1", 0);
         reads.Hold(*newcomer, 6 * mb);
-        CHECK(reads.Evict() == all[100] && !reads.Evict());
+        CHECK(reads.Evict(0) == all[100] && !reads.Evict(0));
         reads.Hold(*all[100], 0);  // an evicted read's memory is counted once only
         reads.Hold(*newcomer, 24 * mb);
-        CHECK(reads.Evict() == all[101] && !reads.Evict());
+        CHECK(reads.Evict(0) == all[101] && !reads.Evict(0));
         clear(&reads);
         // One request over the whole limit ends itself; the largest legal body, while its buffer grows, does not.
-        add(&reads, "192.0.2.1", Reads::kMaxBytes + 1);
-        CHECK(reads.Evict() == all[0] && !reads.Evict());
+        add(&reads, "192.0.2.1", Reads::kMinBudget + 1);
+        CHECK(reads.Evict(0) == all[0] && !reads.Evict(0));
         clear(&reads);
         csb::BodyRead largest(0, true, 16 * 1024 * 1024, 0);
-        CHECK(largest.cap + size_t{largest.cap} / 2 <= Reads::kMaxBytes);
+        CHECK(largest.cap + size_t{largest.cap} / 2 <= Reads::kMinBudget);
+    }
+    {
+        // As many clients as 0.4.0 had slots (32, or a higher max_concurrent_bodies) upload the largest body at once, each
+        // while its buffer grows for the last time: nobody is ended.
+        const unsigned mb = 1024 * 1024;
+        const uint64_t gb = 1024 * mb;
+        const struct { unsigned largest, bodies, clients; } sites[] = {
+            {16 * mb, 32, 32}, {16 * mb, 1, 32}, {10 * mb, 32, 32}, {4 * mb, 100, 100}, {8 * mb + 1, 32, 32}, {64 * 1024, 1000, 1000}};
+        for (const auto& site : sites) {
+            reads.SetBudget(Reads::Budget(site.largest, site.bodies, 16 * gb));
+            for (unsigned i = 0; i < site.clients; ++i) {
+                auto r = add(&reads, "10.1." + std::to_string(i / 256) + "." + std::to_string(i % 256), 0);
+                csb::BodyRead sizes(0, true, site.largest, 0);
+                size_t peak = 0;
+                while (sizes.size < sizes.cap) {
+                    peak = std::max<size_t>(peak, size_t{sizes.size} + sizes.NextSize());
+                    sizes.size = sizes.NextSize();
+                }
+                reads.Hold(*r, peak);
+            }
+            CHECK(!reads.Evict(0));
+            clear(&reads);
+        }
+        // Never less than before, and never over a quarter of the memory: a 32-bit process has 2 or 4 GB.
+        CHECK(Reads::Budget(64 * 1024, 32, 16 * gb) == Reads::kMinBudget && Reads::Budget(16 * mb, 1000, 0) == Reads::kMinBudget);
+        CHECK(Reads::Budget(16 * mb, 1000, 2 * gb) == 512 * mb && Reads::Budget(16 * mb, 1000, 4 * gb) == gb);
+        reads.SetBudget(Reads::kMinBudget);
+    }
+    {
+        // Two clients stall with a little less than an honest upload holds: their reads end, not the upload. Both began
+        // after it, and one still sends a byte now and then.
+        const DWORD mb = 1024 * 1024;
+        auto feed = [](csb::BodyRead& r, DWORD bytes, ULONGLONG now) {  // what Pump does, without the buffer
+            r.len += bytes;
+            r.Progress(now);
+        };
+        auto honest = add(&reads, "198.51.100.1", 24 * mb);
+        honest->size = 16 * mb;
+        for (const char* ip : {"192.0.2.1", "192.0.2.1", "192.0.2.2", "192.0.2.2"}) {
+            auto r = add(&reads, ip, 11 * mb);
+            r->size = 11 * mb;
+            feed(*r, 6 * mb, 0);
+        }
+        for (ULONGLONG t = 100; t <= 1500; t += 100) {
+            feed(*honest, mb / 4, t);
+            feed(*all[1], 1, t);
+        }
+        CHECK(!honest->Stalled(1500) && all[1]->Stalled(1500) && all[4]->Stalled(1500));
+        auto newcomer = add(&reads, "203.0.113.1", 0, 1500);
+        CHECK(reads.Evict(1500) == all[1] && !reads.Evict(1500));
+        reads.Hold(*newcomer, 24 * mb);
+        CHECK(reads.Evict(1500) == all[3] && reads.Evict(1500) == all[2] && !reads.Evict(1500));
+        reads.Hold(*newcomer, 30 * mb);
+        CHECK(reads.Evict(1500) == all[4] && !reads.Evict(1500));
+        clear(&reads);
+        // Stalled reads too small to be the cause stay: clients that keep sending cannot end the short pauses of visitors.
+        for (int i = 0; i < 20; ++i) add(&reads, "198.51.100." + std::to_string(i), 65537);
+        for (int i = 0; i < 9; ++i) add(&reads, "192.0.2." + std::to_string(i % 3), 7 * mb, 5000);
+        CHECK(all[0]->Stalled(5000) && !all[20]->Stalled(5000));
+        CHECK(reads.Evict(5000) == all[20] && !reads.Evict(5000));
+        clear(&reads);
+        // One client that opens reads faster than they stall ends its own, not a larger one that pauses.
+        auto paused = add(&reads, "198.51.100.1", 16 * mb);
+        for (int i = 0; i < 13; ++i) add(&reads, "192.0.2.1", 4 * mb, 5000);
+        CHECK(paused->Stalled(5000) && reads.Evict(5000) == all[1] && !reads.Evict(5000));
+        clear(&reads);
+        // Nor can three clients under half of all bytes end the uploads of a visitor that pauses: with parked reads too
+        // small to go first, or with large ones that keep moving. Also where memory limits the budget (512 MB).
+        const struct { size_t budget; int uploads; size_t bytes; int parked, moving; size_t movingBytes; } floods[] = {
+            {64 * mb, 1, mb, 960, 9, mb}, {64 * mb, 1, mb, 0, 66, mb}, {64 * mb, 4, mb * 3 / 2, 0, 66, mb}, {512 * mb, 1, 16 * mb + 1, 0, 33, 16 * mb}};
+        for (const auto& f : floods) {
+            reads.SetBudget(f.budget);
+            for (int i = 0; i < f.uploads; ++i) add(&reads, "198.51.100.1", f.bytes);
+            for (int i = 0; i < f.parked; ++i) add(&reads, "192.0.2." + std::to_string(i % 3), 65536);
+            for (int i = 0; i < f.moving; ++i) add(&reads, "192.0.2." + std::to_string(i % 3), f.movingBytes, 5000);
+            CHECK(all[0]->Stalled(5000) && reads.Evict(5000));
+            while (reads.Evict(5000)) {}
+            for (int i = 0; i < f.uploads; ++i) CHECK(all[i]->holder);
+            clear(&reads);
+        }
+        reads.SetBudget(Reads::kMinBudget);
     }
     {
         std::vector<std::shared_ptr<csb::BodyRead>> due;
@@ -588,6 +679,26 @@ static void TestSecondLook() {
     now.paths = {"/a"};
     now.query = "id=1";
     CHECK(csb::NeedsSecondLook(first, now, true));
+}
+
+static void TestQueryBytes() {
+    // As http.sys cooks a query: one character for each byte.
+    auto widen = [](const std::string& s) {
+        std::wstring w;
+        for (unsigned char c : s) w += static_cast<wchar_t>(c);
+        return w;
+    };
+    std::string every;
+    for (int c = 1; c < 256; ++c) every += static_cast<char>(c);
+    for (const std::string& sent : {std::string("q=\xC3\xA9"), std::string("q=\xE9&r=\xF0\x9F\x98\x80&s=\xE9"), std::string("a=%C3%A9"), std::string(), every})
+        CHECK(csb::QueryBytes(widen(sent), sent) == sent);  // nobody rewrote it: not another query
+    // A rule that keeps the client's query, or parts of it in another order, next to its own text.
+    const std::string sent = "q=\xC3\xA9&r=\xEF\xBC\x9Cscript";
+    CHECK(csb::QueryBytes(L"id=42&" + widen(sent), sent) == "id=42&" + sent);
+    CHECK(csb::QueryBytes(L"x=" + widen("\xEF\xBC\x9Cscript") + L"&y=" + widen("\xC3\xA9"), sent) == "x=\xEF\xBC\x9Cscript&y=\xC3\xA9");
+    // Text the client did not send as bytes, a decoded path for example, is UTF-8.
+    CHECK(csb::QueryBytes(L"name=caf\x00E9&t=\x20AC\xD83D\xDE00", "q=1") == "name=caf\xC3\xA9&t=\xE2\x82\xAC\xF0\x9F\x98\x80");
+    CHECK(csb::QueryBytes(L"name=\x00E9&" + widen(sent), sent) == "name=\xC3\xA9&" + sent);
 }
 
 static void TestConfigCopy() {
@@ -961,6 +1072,7 @@ int main() {
     TestBodyReads();
     TestAskAll();
     TestSecondLook();
+    TestQueryBytes();
     TestConfigCopy();
     TestBodyLimitLog();
     TestAppsecGate();
