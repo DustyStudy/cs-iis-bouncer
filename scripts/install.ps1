@@ -682,6 +682,16 @@ function Save-PreviousDll($Targets, [string]$Dir) {
 function Get-OtherBouncer([string]$Csv) {
     @(ConvertFrom-Csv $Csv | ForEach-Object { $_.name } | Where-Object { $_ -and $_ -notmatch '^crowdsec-iis-bouncer(@|$)' })
 }
+# Sites where IIS accepts WebSocket connections: the role service is installed and not switched off for them (it is on by default).
+# $ServerManager: a Microsoft.Web.Administration.ServerManager, only read.
+function Get-WebSocketSite($ServerManager) {
+    if (-not @($ServerManager.GetApplicationHostConfiguration().GetSection('system.webServer/globalModules').GetCollection() | Where-Object { $_['name'] -eq 'WebSocketModule' })) { return }
+    foreach ($s in $ServerManager.Sites) {
+        # A web.config IIS cannot read: listed, since nothing shows that it is off.
+        $on = try { $ServerManager.GetWebConfiguration($s.Name).GetSection('system.webServer/webSocket')['enabled'] } catch { $true }
+        if ($on) { $s.Name }
+    }
+}
 # Backups stay in admin-only places (inetsrv\backup, inetsrv, the locked install folder), not in the bouncers folder (a kept one
 # keeps its ACL, which may let users replace a file there for the rollback to reg-import as SYSTEM) and never in TEMP: when
 # run as SYSTEM, TEMP is C:\Windows\Temp, where any user can pre-create a folder and plant a file for the
@@ -1127,6 +1137,13 @@ if (-not $routines -and -not [int]$set) { Write-Warning "appsec_routines is off,
 elseif ($routines -and [int]$set -and [int]$set -gt $routines) { Write-Warning "appsec_routines is $set in $ConfigPath, but AppSec has only $routines routine(s): requests of one client can still queue up in AppSec. Set it to $routines at most, or $raise." }
 elseif ($routines -and [int]$set -and [int]$set -lt $routines) { Write-Host "appsec_routines is $set in $ConfigPath and AppSec has $routines routines: right when about $([Math]::Ceiling($routines / [int]$set)) app pools share it, else requests wait for no reason (set it to $routines and rerun this script)." }
 elseif ($routines -and [int]$set -and $routines -lt $want) { Write-Warning "AppSec takes only $routines request(s) at once, so a few slow requests can still delay everyone. To change that, $raise." }
+
+# Messages on a WebSocket never pass a module, and AppSec judges HTTP requests only. Said, not changed: switching it off breaks sites that use it.
+try {
+    $sm = New-Object Microsoft.Web.Administration.ServerManager
+    try { $ws = @(Get-WebSocketSite $sm) } finally { $sm.Dispose() }
+    if ($ws) { Write-Warning "WebSocket is enabled for: $($ws -join ', '). The request that opens a WebSocket is inspected, the messages after it are not. For each site that does not need it, run: & `"$AppCmd`" set config `"<site>`" /section:system.webServer/webSocket /enabled:False /commit:apphost" }
+} catch { Write-Warning "Could not check which sites have WebSocket enabled (messages on a WebSocket are not inspected). $_" }
 
 # 6. Does AppSec answer, and accept the key? If not, every request gets appsec_failure_action, uninspected: never exit 0.
 # Again who listens, right before the key goes there.

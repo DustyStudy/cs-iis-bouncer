@@ -177,6 +177,7 @@ folder, and names each file with the command that fixes it ([why](docs/limits.md
 process other than the running CrowdSec service listens on AppSec's port.
 
 After every edit of the config, a new API key included, run `install.ps1` again: it renews the copy in the registry.
+It ends with a warning that names the sites with WebSocket enabled, because messages on a WebSocket are not inspected.
 
 | Exit code | Meaning |
 |---|---|

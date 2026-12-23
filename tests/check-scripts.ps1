@@ -24,7 +24,7 @@
 #     -NoHubTask, the kept previous DLLs, the other-bouncers warning; the hub script, run against stand-ins.
 # 10. README's release checks run as written, with a stand-in gh.
 # 11. CrowdSec's folder is locked before it is scanned and before cscli runs, in all three scripts; who listens on the AppSec port is looked at
-#     before anything changes and before the key is sent; the registry copy of the config; appsec_routines.
+#     before anything changes and before the key is sent; the registry copy of the config; appsec_routines; the WebSocket warning.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -81,7 +81,7 @@ else {
 $fns = @{}
 foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
     'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor', 'Get-UntrustedItem',
-    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-AppsecRoutine', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy') {
+    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-AppsecRoutine', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy', 'Get-WebSocketSite') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -1090,6 +1090,18 @@ if ($fns['Set-ConfigCopy'] -and $fns['Get-ConfigCopy'] -and $fns['Get-CopySecuri
     if ($w -gt 1 -and $st[$w - 1] -eq '$copyTouched = $true' -and $st[$w - 2] -eq '$prevCopy = Get-ConfigCopy' -and $w -gt [array]::IndexOf($st, 'Set-LockedAcl $ConfigPath') -and
         $st[$w - 3] -match '^if \(\$bad\) \{ throw ' -and $w -lt [array]::IndexOf($st, 'Invoke-AppCmd add backup $Backup') -and $tx.Finally.Extent.Text -match 'if \(\$copyTouched -and \$configRestored\) \{\s*try \{ Set-ConfigCopy \$prevCopy \}') { 'ok   install.ps1 writes the copy after the config is valid and in place and before IIS changes' }
     else { $fail++; 'FAIL install.ps1 must write the config copy right after the checks of the written file, before the IIS backup, and restore it in the rollback' }
+}
+# WebSocket: one warning that names the sites, only when the role service is installed, and nothing is changed.
+if ($fns['Get-WebSocketSite']) {
+    $got = foreach ($mods in @('StaticFileModule', 'WebSocketModule'), @('StaticFileModule')) {
+        $sm = [pscustomobject]@{ Sites = 'Shop', 'Blog', 'Broken' | ForEach-Object { [pscustomobject]@{ Name = $_ } } }
+        $glob = [pscustomobject]@{}; $glob | Add-Member ScriptMethod GetSection { param($n) $x = [pscustomobject]@{}; $x | Add-Member ScriptMethod GetCollection { foreach ($m in $mods) { @{ name = $m } } }; $x }
+        $sm | Add-Member ScriptMethod GetApplicationHostConfiguration { $glob }
+        $sm | Add-Member ScriptMethod GetWebConfiguration { param($n) if ($n -eq 'Broken') { throw 'x' }; $x = [pscustomobject]@{ n = $n }; $x | Add-Member ScriptMethod GetSection { param($s) @{ enabled = $this.n -ne 'Blog' } }; $x }
+        "[$(@(Get-WebSocketSite $sm) -join ',')]"
+    }
+    if (($got -join '') -eq '[Shop,Broken][]' -and $iText.IndexOf('/section:system.webServer/webSocket /enabled:False /commit:apphost") }') -lt 0 -and $iText -match 'Write-Warning "WebSocket is enabled for: [^\r\n]*/section:system\.webServer/webSocket /enabled:False /commit:apphost"') { 'ok   install.ps1 names the sites that accept WebSocket connections' }
+    else { $fail++; "FAIL Get-WebSocketSite (role service there, not there): $($got -join '')" }
 }
 # install.ps1 refuses them only when cscli would run with them: to create the key, or daily.
 $csFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CrowdsecFile' }, $true)
