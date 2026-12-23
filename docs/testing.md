@@ -13,19 +13,22 @@
 
 Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs:
 
-- `test_logic.exe`: config parsing, overrides, client IP, event text, AppSec header building, the form and
-  multipart copies, every local check, verdict mapping.
+- `test_logic.exe`: config parsing, overrides, client IP, event text, AppSec header building, the copies and other
+  readings of query and body, every local check, verdict mapping.
 - `test_appsec.exe`: the AppSec call against local stand-ins that read slowly, answer late, drip
   the answer, refuse or never answer. Each call must end by its deadline plus 250 ms and keep its
-  error. Also the parts of module.cpp that need no IIS (`src/module_logic.h`): body slots, the event 1006
-  budget, method spelling.
+  error, also when it is given up while AppSec still works on it. Also the parts of module.cpp that need no IIS
+  (`src/module_logic.h`): body reads and their limits, body slots, order and deadlines of several calls, when a
+  rewritten URL is asked about, the config copy, the event 1006 budget, method spelling, and the sharing of AppSec: a
+  stand-in engine with 8 runners on 2 CPUs is attacked from several addresses.
 
 ```powershell
 .\tests\check-scripts.ps1
 ```
 
-Checks that the install scripts parse and that `install.ps1` passes appcmd its arguments intact
-(needs `python` on PATH as a stand-in for appcmd); `-Lint` adds PSScriptAnalyzer.
+Checks the install scripts without admin rights, IIS or CrowdSec: they parse, `install.ps1` passes appcmd its arguments
+intact (needs `python` on PATH as a stand-in for appcmd), and functions of both scripts and the hub script run against
+stand-ins; `-Lint` adds PSScriptAnalyzer.
 
 ```powershell
 .\tests\check-binary.ps1
@@ -67,6 +70,20 @@ Integration tests (IIS + CrowdSec) run in `live-test.yml` on GitHub's Windows Se
 by hand on the AWS proof stack. Results of the manual runs are below.
 
 ## Live test results
+
+### New in v0.5.0: no live result yet
+
+These parts ran only in the unit tests, against stand-ins, or not at all. The runs below are of older versions and do not
+cover them:
+
+- body reads that hold no IIS thread, and ending the oldest one under a flood;
+- the second look at URLs changed by URL Rewrite, ARR or `RewritePath`, and at the handler IIS chose (a default
+  document included);
+- sharing AppSec by `appsec_routines`. With the stand-in engine, one to three attacking addresses no longer made other
+  visitors' requests late; eight still made all of them late. CrowdSec with the CRS was not measured, nor were the
+  suggested number of routines and what it costs CrowdSec;
+- the other readings of query and body under real rules, their false positives and the time they take;
+- the registry copy of the config, the lock on CrowdSec's folder and the port guard.
 
 ### v0.4.0 on Windows Server 2022 and 2025 runners (2026-12-17)
 

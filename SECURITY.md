@@ -33,21 +33,21 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   CrowdSec when the hub changed, which is such an outage: about 20 s in our tests. It starts at a
   random time between 03:00 and 07:00, but an attacker who keeps sending a request AppSec blocks can
   notice when it passes. Only `ban` closes that window. The task tests the new config (`crowdsec -t`)
-  every night, also when nothing changed, restarts only with a config that loads, kills CrowdSec if it does not
-  stop within 60 s, and logs event 1005 if any step fails, or if others can change CrowdSec's `config` or `hub`
-  files (it then does nothing).
+  every night, restarts only with a config that loads, kills CrowdSec if it does not stop within 60 s, and
+  logs event 1005 if any step fails. It does nothing while others can change CrowdSec's files.
   With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
   WinHTTP failure) and when a request body cannot be read (read error, a body that ends before its
   `Content-Length`, or an allocation failure; the URI, headers and the part that arrived are still
-  inspected first, and a ban from AppSec blocks). A missing or unreadable
-  config file, or a missing `api_key`, means no policy: every request passes uninspected, and
-  an error event (1003, with the error code) at app-pool start tells you (an unreadable one also
-  logs event 1002 at most once a minute). Any app pool can read the config, so any site's code can
-  hold it open without sharing and make app pools that start meanwhile pass everything.
+  inspected first, and a ban from AppSec blocks).
+- **Without a config every request passes uninspected:** a missing file, a missing `api_key`, or a file that cannot be
+  read when there is no usable copy. Event 1003 at app-pool start tells you. Any site's code can hold the file open;
+  the module then uses [the copy install.ps1 made](docs/how-it-works.md#config-file-and-its-copy) in the registry.
 - A request whose body cannot be put back after inspection gets 500, also in `log_only` mode.
 - A request body not fully received within 10 s is inspected as far as it arrived; if AppSec allows
   it, the client gets 408 in enforce mode (in `log_only` mode it passes). `appsec_failure_action`
-  does not change this 408; it applies only if the AppSec call itself fails.
+  does not change this 408; it applies only if the AppSec call itself fails. A stalled body holds no IIS thread. When
+  a worker process has 1000 body reads or 64 MiB of them open, the oldest one of the client with the most ends the same
+  way.
 - **It starts in `log_only: true`**: the module blocks nothing until you turn that off. CrowdSec can
   still ban a client's IP for its AppSec hits, and other bouncers enforce that.
 - An `override` with `off`, `log_only`, `allow` or a lower body limit weakens protection for its site or
@@ -56,16 +56,16 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   setting does not apply.
 - `trusted_proxies` decides whose `X-Forwarded-For` is believed. List only your own proxies, and make
   sure clients cannot reach IIS except through them if you rely on it.
-- When 32 request bodies (or 8 from the same IPv4 address or IPv6 /64) are already being read, or, above
-  16 KiB, being inspected, further requests with a body get 503 (in `log_only` mode they pass
-  uninspected). Both numbers can be configured. A few clients cannot hold all places, but enough addresses
-  with stalled uploads can.
-- One client sending requests that are slow to inspect can make AppSec time out for others: see
-  [docs/limits.md](docs/limits.md#timeouts-and-body-size).
-- The AppSec listener is not authenticated: while CrowdSec is stopped, any local process can take its port, read
-  every request with the API key, and allow them all. See [docs/limits.md](docs/limits.md#deployment-and-trust).
+- When 32 requests that send AppSec more than 16 KiB of body (or 8 from the same IPv4 address or IPv6 /64) are being
+  inspected, further ones get 503 (in `log_only` mode they pass uninspected). Both numbers can be configured. A few
+  clients cannot hold all places, but about eight or more addresses can.
+- With `appsec_routines` set, one client cannot take all of AppSec. Many addresses together still can, and the limit counts
+  for each worker process: see [docs/limits.md](docs/limits.md#concurrency-and-memory).
+- AppSec's port is not authenticated over plain http. install.ps1 adds Windows filters that let only the CrowdSec service,
+  running as SYSTEM, use the port of an AppSec on this server. Administrators can remove them, and some setups get none:
+  see [docs/limits.md](docs/limits.md#deployment-and-trust).
 - It is a mitigation, not a patch. It cannot see attacks on http.sys itself, responses served from
-  the kernel cache, query strings made by URL Rewrite (or ARR) rules, or anything past the first
+  the kernel cache, routing inside the application, WebSocket messages, or anything past the first
   `max_body_bytes` of a request body (event 1006; `body_limit_action: block` refuses
   those, and is what `install.ps1 -Enforce` writes into a new config). See [docs/limits.md](docs/limits.md).
 - The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
