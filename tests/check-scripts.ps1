@@ -1065,7 +1065,7 @@ if ($fns['Get-UntrustedItem'] -and $fns['Lock-CrowdsecFolder']) {
     if (@($got).Count -eq 2 -and $got[0] -eq ',\config,\hub,\plugins' -and $got[1] -match 'cannot be checked: .*NOPE\\x' -and $got[1] -notmatch 'icacls|Delete') { 'ok   Get-UntrustedItem takes the service''s account for a trusted one in its data folder only' }
     else { $fail++; "FAIL Get-UntrustedItem with the service's account: $($got -join ';')" }
     Remove-Item function:Get-CimInstance
-    [IO.Directory]::Delete("$tmp\cs\hub\in")  # a recursive delete stops at a junction without elevation
+    foreach ($d in 'hub\in', 'config\out', 'config\shown', 'data\log') { if (Test-Path "$tmp\cs\$d") { [IO.Directory]::Delete("$tmp\cs\$d") } }  # a recursive delete stops at a junction without elevation
     [IO.Directory]::Delete("\\?\$tmp", $true)
 }
 # Lock, scan, then cscli or crowdsec; whatever -NoHubTask or a planted config say. The scan again right before each call.
