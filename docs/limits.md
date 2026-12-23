@@ -11,6 +11,7 @@ tests so far, is in [Testing](testing.md#live-test-results).
 - [Failure handling](#failure-handling)
 - [Known legitimate senders that are blocked](#known-legitimate-senders-that-are-blocked)
 - [Deployment and trust](#deployment-and-trust)
+- [Unsigned DLLs and scripts](#unsigned-dlls-and-scripts)
 
 ## Scope of protection
 
@@ -288,3 +289,31 @@ about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; low
   administrator can still remove or unlock it.
 - Windows Server 2012 R2 is untested. The DLLs use the static CRT and only Windows 8.1-era APIs, so they need no VC++
   redistributable.
+
+## Unsigned DLLs and scripts
+
+The DLLs and PowerShell scripts have no Authenticode signature, so Windows shows no publisher for them. The
+[attestation check](../README.md#2-get-the-module) proves that the zip comes from this repository's CI, but Windows
+itself does not look at it. This matters on a server that allows only signed code. Nothing in this section is tested with
+the module; the commands follow Microsoft's documentation. Try the policy in audit mode first.
+
+- **App Control for Business (WDAC) and AppLocker DLL rules** need a hash rule for each DLL, and new ones for every
+  release. They compare the Authenticode hash, not the file hash in `SHA256SUMS`, so let Windows make the rules from the
+  DLLs you verified (`$out` as in the README):
+
+  ```powershell
+  $dlls = "$out\x64\crowdsec-iis-bouncer.dll", "$out\x86\crowdsec-iis-bouncer.dll"
+
+  # App Control: writes a policy file with only these rules. Merge it into your policy, do not deploy it alone.
+  $rules = $dlls | ForEach-Object { New-CIPolicyRule -DriverFilePath $_ -Level Hash }
+  New-CIPolicy -Rules $rules -FilePath .\crowdsec-iis-bouncer.xml
+
+  # AppLocker: prints the rules as XML.
+  Get-AppLockerFileInformation -Path $dlls | New-AppLockerPolicy -RuleType Hash -User Everyone -Xml
+  ```
+- **App Control also limits the scripts.** PowerShell runs a script that the policy does not allow in
+  [Constrained Language Mode](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/script-enforcement),
+  and `install.ps1` uses .NET calls that this mode refuses. It also compiles a little code while it runs, which the
+  policy may block even when the script itself is allowed.
+- **Antivirus and EDR products** may trust an unsigned DLL less. If one reports it, verify the zip again before you add
+  an exception.

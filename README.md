@@ -138,6 +138,10 @@ foreach ($dll in "$out\x64\crowdsec-iis-bouncer.dll", "$out\x86\crowdsec-iis-bou
 }
 ```
 
+The DLLs and scripts are not code-signed (no Authenticode signature). The attestation check above is what proves that
+they come from this repository's CI. If your server allows only signed code (App Control, AppLocker), read
+[Unsigned DLLs and scripts](docs/limits.md#unsigned-dlls-and-scripts) before you install.
+
 ### 3. Install
 
 In an **elevated** PowerShell, from the unzip folder, or for v0.4.0 and older from a checkout of the same

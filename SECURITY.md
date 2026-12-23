@@ -70,6 +70,9 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   `max_body_bytes` of a request body (event 1006; `body_limit_action: block` refuses
   those, and is what `install.ps1 -Enforce` writes into a new config). See [docs/limits.md](docs/limits.md).
 - The config file holds the CrowdSec bouncer API key. Every IIS app pool on the server can read it.
+- **The DLLs and scripts are not code-signed** (no Authenticode signature): Windows shows no publisher for them. Check
+  their origin with the attestation below. For servers that allow only signed code, see
+  [docs/limits.md](docs/limits.md#unsigned-dlls-and-scripts).
 - Release DLLs are built by CI with Control Flow Guard, ASLR, DEP, CET shadow-stack compatibility
   (x64) and a static CRT, and CI checks those flags on every build. Builds pushed to `main` and
   `v*` tags come with a SHA256SUMS file and a GitHub build provenance attestation; `v*` tags are
