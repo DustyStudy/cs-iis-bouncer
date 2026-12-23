@@ -144,6 +144,8 @@ tag (after a local build, set `$out = '.\out'` first):
 
 The script:
 
+- locks `C:\ProgramData\CrowdSec`: SYSTEM and Administrators can change it, Users only read it. CrowdSec's own installer
+  lets every local user add files there;
 - creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`);
 - writes the config in log-only mode;
 - copies the DLLs to `System32\inetsrv` (x64) and `SysWOW64\inetsrv` (x86);
@@ -162,19 +164,23 @@ The script:
 | `-Enforce` | Start in blocking mode (`log_only: false`). A new config also gets `body_limit_action: block`: bodies over 64 KB get 403 until an [override](#overrides) allows them for their path. |
 | `-NoHubTask` | Do not create the daily hub task, and remove an existing one. For fleets that test hub rules before rolling them out. |
 | `-AllowInsecureAppsecUrl` | Accept plain `http://` to AppSec on another machine (key, cookies and bodies cross the network in clear text). |
+| `-KeepCrowdsecAcl` | Do not lock `C:\ProgramData\CrowdSec`, now or in the daily task. Any local user can then stop the rule updates. |
+| `-AllowOtherAppsecProcess` | Accept that something other than the CrowdSec service listens on a plain `http://` AppSec URL of this server (Docker, WSL, a service wrapper). It gets the API key and every request. `https` does not need this. Pass it on every upgrade. |
 | `-ValidateConfig` | Only check the existing config; exits 0 or 1 and changes nothing. |
 
 An existing config is kept: `-Enforce` only sets `log_only: false` in it, and warns when it does not say
-`body_limit_action: block`. If `-ApiKeyFile` or an
-explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops. It also
-stops when accounts other than administrators own or can change files in CrowdSec's `config` or `hub` folder,
-and names each file with the command that fixes it ([why](docs/limits.md#deployment-and-trust)).
+`body_limit_action: block`. If
+`-ApiKeyFile` or an explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops. It also
+stops when accounts other than administrators own or can change files in CrowdSec's `config`, `hub`, `data` or `plugins`
+folder, and names each file with the command that fixes it ([why](docs/limits.md#deployment-and-trust)), and when a
+process other than the running CrowdSec service listens on AppSec's port.
+
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Installed, and AppSec answered a test request. |
 | 1 | Not installed (rolled back), or installed but AppSec refused the API key or IIS did not start. |
-| 3 | Installed, but requests are not being inspected: AppSec did not answer as expected. |
+| 3 | Installed, but requests are not being inspected: AppSec did not answer as expected, or another process took its port. |
 
 **Go back to the previous version:** an upgrade keeps the DLLs it replaced.
 
@@ -201,14 +207,17 @@ seconds per MB), or the larger bodies time out and get 403; `body_limit_action=l
 .\scripts\uninstall.ps1
 ```
 
+`C:\ProgramData\CrowdSec` stays locked; to undo that, run
+`icacls C:\ProgramData\CrowdSec /reset`.
+
 Add `-RemoveConfig` to also delete the config and the CrowdSec bouncer entry. Without it the config
 is kept, readable by SYSTEM and Administrators only, and its API key still works until
 `cscli bouncers delete crowdsec-iis-bouncer`. If the key was issued under another name or by another CrowdSec,
 the script says so: delete that bouncer there. A kept config that other users can change is reported and left as
 it is (exit 1).
 
-`-RemoveConfig` does not run cscli while others can change files in CrowdSec's folders: it lists them, says that
-the API key still works, and exits 1. Fix them and run it again.
+`-RemoveConfig` locks CrowdSec's folder first (not with `-KeepCrowdsecAcl`), and does not run cscli while others can
+change files in it: it lists them, says that the API key still works, and exits 1. Fix them and run it again.
 
 ## Configuration
 
