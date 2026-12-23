@@ -6,8 +6,10 @@
   Also delete the config file (it holds the API key) and the bouncer from CrowdSec.
   Both are kept (exit 1) while the module is still registered in IIS or its registration
   cannot be checked; to revoke the key anyway, run cscli bouncers delete crowdsec-iis-bouncer.
+.PARAMETER KeepCrowdsecAcl
+  With -RemoveConfig: do not lock <ProgramData>\CrowdSec (see install.ps1) before cscli reads its settings there.
 #>
-param([switch]$RemoveConfig)
+param([switch]$RemoveConfig, [switch]$KeepCrowdsecAcl)
 # First, before any command: PowerShell looks up a cmdlet whose module is not loaded yet (Split-Path, Get-Service...)
 # on PATH before autoloading it, so a user-writable folder on the machine PATH would run its Split-Path.cmd as SYSTEM.
 $env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
@@ -31,7 +33,10 @@ $ConfigDir  = Join-Path $ProgramData 'CrowdSec\bouncers'
 $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
-$CrowdsecDirs = (Join-Path $ProgramData 'CrowdSec\config'), (Join-Path $ProgramData 'CrowdSec\hub')
+$CrowdsecRoot = Join-Path $ProgramData 'CrowdSec'
+# The copy of the config that install.ps1 made for the module (64-bit view of the registry).
+$CopyHive = 'LocalMachine'
+$CopyKey = 'SOFTWARE\CrowdSec IIS Bouncer'
 # System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
@@ -74,8 +79,13 @@ $registered = [bool]$left  # registration still present, or unknown
 # While the module is registered its workers still log: without the log's key (and its CustomSD) their events go to
 # the Application log, which local users can read. Keep the keys, and the task with them, until it is gone.
 if ($registered) {
-    $left += "scheduled task 'CrowdSec hub upgrade' and Event Log keys (kept: the module is still registered in IIS)"
+    $left += "scheduled task 'CrowdSec hub upgrade', Event Log keys and the config copy HKLM\$CopyKey (kept: the module is still registered in IIS)"
 } else {
+    # Also without -RemoveConfig: it holds the API key, and every app pool can read it.
+    try {
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey($CopyHive, 'Registry64')
+        try { $hive.DeleteSubKeyTree($CopyKey, $false) } finally { $hive.Dispose() }
+    } catch { $left += "config copy HKLM\$CopyKey, with the API key ($_)" }
     # Removal errors (including 'not found') are suppressed; the checks afterwards decide.
     Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
     if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += "scheduled task 'CrowdSec hub upgrade'" }
@@ -108,11 +118,36 @@ function Test-TrustedFolder([string]$Path) {
     if (-not $i -or -not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
     try { return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -in $trusted } catch { return $false }
 }
-# What others own or can change in the folders cscli takes settings from, each with the command that fixes it (see install.ps1).
-function Get-UntrustedItem([string[]]$Roots) {
+# As install.ps1: only SYSTEM and Administrators can change CrowdSec's folder.
+function Lock-CrowdsecFolder([string]$Root) {
+    $i = Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue
+    if (-not $i) { return }
+    if (-not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$Root is a file or a link (junction); remove it and rerun." }
+    $old = Get-Acl -LiteralPath $Root
+    $owner = $old.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') { throw "untrusted pre-existing folder $Root (owner $owner); delete it and rerun." }
+    $broad = 'S-1-5-32-545', 'S-1-1-0', 'S-1-5-11', 'S-1-5-4'  # Users, Everyone, Authenticated Users, INTERACTIVE
+    $rules = @($old.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    # Add file and folder, write attributes, delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE.
+    if (-not @($rules | Where-Object { $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -in $broad -and ([int64]$_.FileSystemRights -band 0x500D0156L) })) { return }
+    $svc = Get-CimInstance Win32_Service -Filter "Name='crowdsec'"
+    if ($svc -and $svc.StartName -notin 'LocalSystem', 'NT AUTHORITY\SYSTEM') { throw "The CrowdSec service runs as $($svc.StartName), which could no longer write to $Root once it is locked. Lock it yourself (no write rights for Users) and rerun, or pass -KeepCrowdsecAcl to leave it open to every local user." }
+    $new = New-Object Security.AccessControl.DirectorySecurity
+    $new.SetAccessRuleProtection($true, $false)
+    # An administrator's own entries stay; CREATOR OWNER goes with the write rights it completed.
+    foreach ($r in $rules) { if ($r.AccessControlType -eq 'Deny' -or $r.IdentityReference.Value -notin ($broad + 'S-1-3-0')) { $new.AddAccessRule($r) } }
+    foreach ($e in @('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute')) {
+        $new.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$e[0], $e[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    # Not Set-Acl: it would write the audit entries too.
+    if ($PSVersionTable.PSEdition -eq 'Core') { [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]$Root, $new) } else { [IO.Directory]::SetAccessControl($Root, $new) }
+    Write-Host "Locked ${Root}: only SYSTEM and Administrators can change it now. That stays after a rollback or uninstall; to undo it: icacls `"$Root`" /reset"
+}
+# As install.ps1: what others own or can change in the folders cscli takes settings from, each with the command that fixes it.
+function Get-UntrustedItem([string]$Root, [bool]$Locked) {
     $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     $todo = New-Object Collections.Stack
-    foreach ($r in $Roots) { $i = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue; if ($i) { $todo.Push($i) } }
+    foreach ($r in $Root, "$Root\config", "$Root\hub", "$Root\data", "$Root\plugins") { $i = Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue; if ($i) { $todo.Push($i) } }
     while ($todo.Count) {
         $i = $todo.Pop()
         $q = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($i.FullName))'"  # a user may have chosen the name
@@ -120,15 +155,15 @@ function Get-UntrustedItem([string[]]$Roots) {
         # Never a new owner for a link: it would then be followed to where its creator pointed it.
         $fix = if ($link) { "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)" } else { "icacls $q /setowner *S-1-5-32-544" }
         try {
-            # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE (adding files is the default). Files: also write and append.
-            $mask = if ($i.PSIsContainer) { 0x500D0040L } else { 0x500D0006L }
+            # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, once locked also add file and folder. Files: also write and append.
+            $mask = if (-not $i.PSIsContainer) { 0x500D0006L } elseif ($Locked) { 0x500D0046L } else { 0x500D0040L }
             $acl = Get-Acl -LiteralPath $i.FullName  # of a link: the link's own
             $who = @(@($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) + @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
                 if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne 'S-1-3-0' -and ([int64]$r.FileSystemRights -band $mask)) { $r.IdentityReference.Value }
             }) | Where-Object { $_ -notin $trusted } | Select-Object -Unique)
             # Inherited entries first become the item's own: /remove leaves inherited ones.
             if ($who) { "$($i.FullName) ($($who -join ', '))`n    $fix$(if (-not $link) { "; icacls $q /inheritance:d; icacls $q /remove:g *$($who -join ' *')" })" }
-            elseif ($i.PSIsContainer -and -not $link) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
+            elseif ($i.PSIsContainer -and -not $link -and $i.FullName -ne $Root) { foreach ($c in Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop) { $todo.Push($c) } }
         } catch { if (Test-Path -LiteralPath $i.FullName) { "$($i.FullName) (cannot be checked: $($_.Exception.Message))`n    $fix$(if (-not $link) { "; icacls $q /grant *S-1-5-32-544:F" })" } }  # else CrowdSec's own temporary file, gone again
     }
 }
@@ -231,23 +266,30 @@ if ($RemoveConfig -and $registered) {
             else { Write-Host "Removed $ConfigPath" }
         }
     }
-    $bad = @(if (Test-Path $Cscli) { Get-UntrustedItem $CrowdsecDirs })
+    $bad = @(if (Test-Path $Cscli) {
+        # Lock, then look, as install.ps1.
+        try {
+            if (-not $KeepCrowdsecAcl) { Lock-CrowdsecFolder $CrowdsecRoot }
+            Get-UntrustedItem $CrowdsecRoot (-not $KeepCrowdsecAcl)
+        } catch { "$_" }
+    })
     if ($bad) {
         # With a user's config.yaml.local, say, cscli could delete the bouncer from another database and the key would still work.
-        $left += "CrowdSec bouncer crowdsec-iis-bouncer (or the one the key in the config was issued to, if another: see cscli bouncers list), its API key still works: cscli was not run, because others own or can change files it takes settings from:`n    $($bad -join "`n    ")`n    Delete each one you do not know. For one that belongs there, run the command under it in an elevated PowerShell, then check its content. Then run this script again with -RemoveConfig"
+        $left += "CrowdSec bouncer crowdsec-iis-bouncer (or the one the key in the config was issued to, if another: see cscli bouncers list), its API key still works: cscli was not run, because others own or can change files it takes settings from:`n    $($bad -join "`n    ")`n    Delete each one you do not know. One that belongs there: delete it too and put a trusted copy back from an elevated PowerShell. Or run the command under it in an elevated PowerShell, then check its content, and restart the server before you rely on it: a program that already has it open can still change it. Then run this script again with -RemoveConfig"
     } elseif (Test-Path $Cscli) {
         # cmd /c keeps cscli's stderr from stopping the script. Delete also fails when the bouncer is
         # already gone, so the list afterwards decides.
         $out = & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String
         $deleted = $LASTEXITCODE -eq 0
         if (-not $deleted) { Write-Verbose "cscli bouncers delete exited $LASTEXITCODE`: $out" }
-        $json = & $CmdExe /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String
         $names = $null  # stays $null when the list cannot be read
-        if ($LASTEXITCODE -eq 0) {
+        # Looked at again: with -KeepCrowdsecAcl a user can add a file at any time.
+        $json = if (-not (Get-UntrustedItem $CrowdsecRoot (-not $KeepCrowdsecAcl))) { & $CmdExe /c "`"$Cscli`" bouncers list -o json 2>nul" | Out-String }
+        if ($json -and $LASTEXITCODE -eq 0) {
             try { $names = @($json | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object { $_.name }) }
             catch { Write-Verbose "cscli bouncers list output is not JSON: $json" }
         }
-        if ($null -eq $names) { $left += "CrowdSec bouncer crowdsec-iis-bouncer: could not check, cscli bouncers list failed" }
+        if ($null -eq $names) { $left += "CrowdSec bouncer crowdsec-iis-bouncer: could not check, cscli bouncers list failed or others can change files in $CrowdsecRoot" }
         elseif ($names -contains 'crowdsec-iis-bouncer') {
             $left += "CrowdSec bouncer crowdsec-iis-bouncer, its API key still works: $($out.Trim())"
         } elseif ($deleted) { Write-Host 'Removed CrowdSec bouncer entry crowdsec-iis-bouncer' }
