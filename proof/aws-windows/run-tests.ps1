@@ -68,6 +68,14 @@ function New-Body([string]$Name, [string]$Text) {
     $p
 }
 
+# The output of a program that has ended: something can still hold the file open for a moment.
+function Read-Output([string]$Path) {
+    for ($i = 0; ; $i++) {
+        try { return [IO.File]::ReadAllText($Path) } catch { if ($i -ge 50) { throw } }
+        Start-Sleep -Milliseconds 100
+    }
+}
+
 # One request through curl.exe. Headers go through a file (-H @file): Windows PowerShell 5.1 mangles quotes in
 # native arguments, and a file keeps real tabs. "Expect:" stops curl's 100-continue on large bodies.
 function Invoke-Req([string]$Path, [string]$Method = 'GET', [string[]]$Headers = @(), [string]$BodyFile) {
@@ -577,7 +585,7 @@ try {
         $getMs = $sw.ElapsedMilliseconds
         while ($procs | Where-Object { -not $_.HasExited }) { Start-Sleep -Milliseconds 100 }
         $par19 = foreach ($n in 1..$par) {
-            $o = [IO.File]::ReadAllText("$Bodies\par-$n.txt").Trim()
+            $o = (Read-Output "$Bodies\par-$n.txt").Trim()
             if ($o -match '^(\d+):([\d.]+)$') { @{ code = $Matches[1]; ms = [int]([double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) * 1000) } }
             else { @{ code = $o; ms = 999999 } }
         }
@@ -620,7 +628,7 @@ try {
             if ($wp) { $m = (Get-Process -Id $wp -ErrorAction SilentlyContinue).PrivateMemorySize64; if ($m -gt $peak) { $peak = $m } }
             Start-Sleep -Milliseconds 200
         }
-        $codes = foreach ($n in 1..10) { [IO.File]::ReadAllText("$Bodies\code21-$n.txt").Trim() }
+        $codes = foreach ($n in 1..10) { (Read-Output "$Bodies\code21-$n.txt").Trim() }
         $ev = Get-EventsSince $mark
         $unexpected = @($ev | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*unexpected error*' })
         # A worker holds 64 MiB of bodies being read: the reads past that end early, with a 408, or with 000 when curl was
@@ -949,7 +957,7 @@ try {
         }
         Add-Row '38e' 'stalled body, attack in the URL' '403' $evil.Result.Code $(if ($evil.Result.Code -eq 403) { 'PASS' } else { 'FAIL' }) "$($evil.Result.Ms) ms"
         while (-not $slow.HasExited) { Start-Sleep -Milliseconds 200 }
-        $got = [IO.File]::ReadAllText($slowOut)
+        $got = Read-Output $slowOut
         Add-Row '38f' 'no FP: honest upload at 40 KB/s, 12 s' '200 + hash' $got.Split(' ')[0] $(if ($got -eq (Get-Hash 491520)) { 'PASS' } else { 'FAIL' }) ($got -replace '\s+', ' ')
         Add-Row '38g' 'recycle with 20 stalled bodies: old worker ends' '<=15 s' "$gone s" $(if ($gone -le 15) { 'PASS' } else { 'FAIL' }) "answers $(Format-Code @($x86 | ForEach-Object { $_.Result }))"
         Write-Detail "[38] threads $($threads -join ' -> '); x86 worker $x86Old gone after $gone s; slow upload '$got'"
@@ -1006,7 +1014,7 @@ try {
             $s.Append(']}').ToString() }
         $soapOk = $soap11 -f "Sean O'Brien &amp; Sons, 12 Main St."
         foreach ($c in @(
-                @('a', 'WCF', '/Svc.svc', 'application/xml', "<Item><x>Sean O'Brien</x></Item>"),
+                @('a', 'WCF', '/Svc.svc/', 'application/xml', "<Item><x>Sean O'Brien</x></Item>"),
                 @('b', 'SOAP', '/Svc.asmx', 'text/xml; charset=utf-8', $soapOk),
                 @('c', 'SAML response', '/hash.ashx', 'application/xml', $samlOk),
                 @('d', 'order XML, 120 lines', '/hash.ashx', 'application/xml', $order),
