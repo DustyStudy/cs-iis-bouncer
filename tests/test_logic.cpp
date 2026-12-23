@@ -1558,6 +1558,9 @@ int main() {
             CHECK(Has(extra(p, "<r>un<i> </i>ion<i xml:space=\"" + std::string(preserve) + "\"> </i>select</r>"), "<t>union select</t>"));
             CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST j xml:space (default|preserve) \"" + std::string(preserve) + "\">]><r>un<i> </i>ion<j> </j>select</r>"), "<t>union select</t>"));
         }
+        // A byte-order mark and blanks in any order: a StreamReader or string.Trim() takes them off.
+        for (const char* lead : {" \xEF\xBB\xBF", "\xEF\xBB\xBF \n", "\xEF\xBB\xBF\xEF\xBB\xBF", "\xC2\xA0", "\x0B\xE2\x80\x83", "\xC2\x85\xEF\xBB\xBF\r\n"})
+            CHECK(extra(p, lead + std::string("<r>sa<!-- -->m&#108;2</r>")) == "<t>saml2</t>");
         // The ids of the XHTML DOCTYPEs are an attack to the CRS (941130); anything else there is shown.
         CHECK(extra(p, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://h/x.dtd\"><html/>") == "<t>http://h/x.dtd</t>");
         CHECK(Has(extra(p, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN' x\" \"\"><html/>"), "<t>-//W3C//DTD XHTML 1.0 Strict//EN' x</t>"));
@@ -1715,6 +1718,23 @@ int main() {
         for (const char* made : {"new (1)", "new D ('x')"}) CHECK(Has(flat(p, "{\"a\":" + std::string(made) + rest), seen) && ok);  // a constructor, to Newtonsoft without a name too
         // Newtonsoft with SupportMultipleContent: a comma between documents.
         CHECK(flat(p, "{\"a\":1},{\"cmd\":\"\\u0077hoami\"}") == "{\"cmd\":\"\\u0077hoami\",\"a\":\"1\"}" && Has(flat(p, "[1],,['x']"), ":\"x\""));
+        // A document that is one string (JSON.parse, DeserializeObject<string>), and values in front of the first object.
+        for (const char* x : {"\"\\u0077hoami\"", " '\\u0077hoami'", "\xEF\xBB\xBF\"\\u0077hoami\" x", "/**/\"\\u0077hoami", "1 \"\\u0077hoami\"", ",'\\u0077hoami','x'"})
+            CHECK(flat(p, x) == "{\"0\":\"\\u0077hoami\"}" && ok);
+        CHECK(flat(p, "\"1' or '1'='1\"") == "{\"0\":\"1' or '1'='1\"}" && Has(flat(p, "'x','\\u0077hoami'"), "\"\\u0077hoami\""));
+        CHECK(flat(p, "\"id\",\"name\"\r\n\"1\",\"x\"") == "{\"0\":\"id\"}");  // CSV
+        for (const char* x : {",", "1 ", "null", "-1.5e3 true,", "\"x\"", "'a' \"b\"\n", "NaN,,undefined ", "new Date(1)", "'' new D('x'),"}) CHECK(Has(flat(p, x + std::string("{\"a\":1") + rest), seen) && ok);
+        for (const char* x : {"1", "null", "12 items {'a':'b'}", "2026-12-22 10:00 {\"a\":\"b\"}", "127.0.0.1 - - [22/Dec/2026:10:00:00 +0000] \"GET /\" 200",
+                              "nullable {'a':'b'}", "new items {'a':'b'}", "- [ ] 'todo'", "1. [see 'x'](y)"})
+            CHECK(flat(p, x).empty() && ok);
+        {
+            std::string csv;
+            while (csv.size() < (1 << 20)) csv += "\"1\",\"a, b\",\"c\"\r\n";
+            CHECK(Seconds([&] { CHECK(flat(p, csv, false, 2 << 20) == "{\"0\":\"1\"}" && ok); }) < 5);
+            std::string paths;
+            for (int k = 0; k < 9000; ++k) paths += "\"\\\\" + std::to_string(k) + "\"\n";
+            CHECK(Has(flat(p, paths, false, 131072), "\\\\8999\"") && ok);
+        }
         // The names Coraza gives the original; one that only has {} or [] too, and empty names.
         CHECK(flat(p, "{'a':{'b':['x',{'c':'y'}]},'':{'':'z'}}") == "{\"a.b.0\":\"x\",\"a.b.1.c\":\"y\",\".\":\"z\"}");
         CHECK(flat(p, "[['x'],,'y']") == "{\"0.0\":\"x\",\"2\":\"y\"}" && flat(p, "{'p':{'$ne':{}}}") == "{\"p.$ne\":\"\"}");

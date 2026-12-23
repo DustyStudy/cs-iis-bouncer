@@ -2209,6 +2209,19 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
     }
 }
 
+// Past the blanks at s[i]: control characters, Unicode's, Latin-1's two, and byte-order marks.
+size_t SkipBlanks(std::string_view s, size_t i) {
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        const std::string_view three = s.substr(i, 3);
+        if (c <= ' ' || c == 0x85 || c == 0xA0) ++i;
+        else if (UnicodeWs(s.substr(i, 2))) i += 2;
+        else if (UnicodeWs(three) || three == "\xEF\xBB\xBF") i += 3;
+        else break;
+    }
+    return i;
+}
+
 // Writes the values of a JSON body AppSec's strict parser fails on, or that has too many of them, as flat documents it
 // reads: {"a.b.0":"v"} gives the name json.a.b.0, as {"a":{"b":["v"]}} does. Reads what any .NET or JavaScript parser
 // takes: single quotes, bare names, comments, repeated commas, "new Date(1)", several documents in a row, any whitespace.
@@ -2227,8 +2240,8 @@ public:
     // False when the values with their paths pass 16x the body (at least one document) or kMaxReadings documents, or nest
     // over 1000 deep.
     bool Write(std::vector<Reading>* out) {
-        Skip();
-        if (i_ < s_.size() && (s_[i_] == '{' || s_[i_] == '[')) {
+        if (Lead()) {
+            start_ = i_;
             Walk();
             if (i_ < s_.size()) parted_ = (std::min)(parted_, item_);
             if (parted_< s_.size()) WalkContract();
@@ -2250,17 +2263,42 @@ private:
         bool array;                // it is an array or in one
     };
 
+    // At the first object, list or constructor. In front of it can be strings, numbers, literals and commas (JSON.parse and
+    // DeserializeObject<string> take a string alone, Newtonsoft with SupportMultipleContent goes on after each). The first string
+    // goes out. shortcut: later ones only with an escape and in one member, as a CSV file has thousands; rules see the others in
+    // the raw body, as they see plain text.
+    bool Lead() {
+        for (path_ = "0"; ok_;) {
+            Skip();
+            if (i_ == s_.size()) return false;
+            if (s_[i_] == '{' || s_[i_] == '[') return true;
+            const size_t from = i_;
+            if (s_[i_] == ',') {
+                ++i_;
+            } else if (Quote()) {
+                const std::string value = String();
+                if (!named_) Text(value, false);
+                else if (s_.substr(from, i_ - from).find('\\') != std::string_view::npos) Share(value);
+                named_ = true;
+            } else {
+                const std::string l = Lower(Bare());
+                if (l == "new") {  // "new Date(1){...}": Walk knows it
+                    i_ = from;
+                    return true;
+                }
+                if (l != "true" && l != "false" && l != "null" && l != "undefined" && l != "nan" && l != "infinity" && l != "-infinity" &&
+                    (l.empty() || l.find_first_not_of("0123456789+-.e") != std::string::npos || l.find_first_of("0123456789") == std::string::npos))
+                    return false;
+            }
+        }
+        return false;
+    }
+
     void Skip() {
         while (i_ < s_.size()) {
-            const unsigned char c = static_cast<unsigned char>(s_[i_]);
-            const std::string_view two = s_.substr(i_, 2), three = s_.substr(i_, 3);
-            if (c <= ' ' || c == 0x85 || c == 0xA0) {  // the last two: Latin-1's
-                ++i_;
-            } else if (UnicodeWs(two)) {
-                i_ += 2;
-            } else if (UnicodeWs(three) || three == "\xEF\xBB\xBF") {
-                i_ += 3;
-            } else if (two == "//") {
+            i_ = SkipBlanks(s_, i_);
+            const std::string_view two = s_.substr((std::min)(i_, s_.size()), 2);
+            if (two == "//") {
                 i_ = (std::min)(s_.find_first_of("\r\n", i_), s_.size());
             } else if (two == "/*") {
                 const size_t e = s_.find("*/", i_ + 2);
@@ -2535,7 +2573,7 @@ private:
         };
         path_.clear();
         plain_ = 0;
-        for (i_ = 0; ok_;) {
+        for (i_ = start_; ok_;) {
             while (i_ < s_.size() && (Blank(s_[i_]) || !s_[i_])) ++i_;
             if (i_ == s_.size()) break;
             const char c = s_[i_];
@@ -2622,7 +2660,7 @@ private:
 
     const std::string_view s_;
     const size_t limit_;
-    size_t left_, i_ = 0;
+    size_t left_, i_ = 0, start_ = 0;  // start_: see Lead
     size_t item_ = 0, parted_ = std::string_view::npos;          // where Walk's last item starts; see WalkContract
     std::string path_;                                           // of the value being read, escaped
     unsigned long long plain_ = 0;                               // a hash of it without the indexes
@@ -3544,9 +3582,8 @@ static bool TypedReadings(const std::string& contentType, std::string_view body,
     }
     const std::string sent = Trim(AppsecContentType(Trim(contentType)));
     if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart")) return true;
-    if (typed.substr(0, 3) == "\xEF\xBB\xBF") typed.remove_prefix(3);
-    const size_t i = typed.find_first_not_of(" \t\r\n");
-    if (i == std::string_view::npos || typed[i] != '<' || !XmlMarkup(typed, i)) return FlatJson(typed, limit).Write(out);
+    typed.remove_prefix(SkipBlanks(typed, 0));  // as a StreamReader and string.Trim() do
+    if (typed.empty() || typed[0] != '<' || !XmlMarkup(typed, 0)) return FlatJson(typed, limit).Write(out);
     std::string values;
     return IsXmlType(sent) || (XmlValues(typed, true, bodyCut).Write(&values) && XmlReadings(values, limit, out));
 }

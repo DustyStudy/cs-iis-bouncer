@@ -74,7 +74,8 @@ tests so far, is in [Testing](testing.md#live-test-results).
   What an external DTD or entity adds is never inspected: fetching it would be a request to a URL the client chose.
   Rules see that URL. Let the application refuse DTDs, and let a handler that reads the raw body accept only
   `application/json` or `application/xml`.
-- **Other body formats** (MessagePack, protobuf, YAML and so on) reach AppSec as raw bytes: it has no parser for them.
+- **Other body formats** (MessagePack, protobuf, YAML, CSV, plain text and so on) reach AppSec as raw bytes: it has no
+  parser for them, and most CRS rules look only at arguments.
 - **Long XML text:** AppSec gets the text of each element [joined over its child elements](how-it-works.md#json-and-xml-bodies),
   but of a text over 2 KB only the first and last 1 KB as a value of its own. The whole text is part of the document's
   text. A rule that must match exactly the whole of such a value misses it.
