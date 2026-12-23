@@ -2,6 +2,8 @@
 <#
 .SYNOPSIS
   Removes the CrowdSec AppSec bouncer module from IIS (run elevated).
+.DESCRIPTION
+  Also removes the port guard of install.ps1 (it lets only crowdsec.exe listen on the AppSec port), even if the rest is already gone.
 .PARAMETER RemoveConfig
   Also delete the config file (it holds the API key) and the bouncer from CrowdSec.
   Both are kept (exit 1) while the module is still registered in IIS or its registration
@@ -75,12 +77,41 @@ if (Test-Path $AppCmd) {
 }
 $registered = [bool]$left  # registration still present, or unknown
 
+# The port guard of install.ps1 (src\port_guard.cpp, same keys): eight filters and their sublayer in the Windows Filtering Platform. Straight from
+# Windows, not through the module DLL, which may be gone or older than the guard.
+function Remove-PortGuard {
+    $code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class CsbFilters {
+    [DllImport(@"SYSTEM\fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr server, uint authentication, IntPtr identity, IntPtr session, out IntPtr engine);
+    [DllImport(@"SYSTEM\fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport(@"SYSTEM\fwpuclnt.dll")] public static extern uint FwpmSubLayerDeleteByKey0(IntPtr engine, ref Guid key);
+    [DllImport(@"SYSTEM\fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr engine);
+}
+'@.Replace('SYSTEM', [Environment]::SystemDirectory)
+    # 5.1 compiles with csc.exe in the TMP folder, for SYSTEM one where any user can add files: in the Windows folder only administrators can.
+    $tmp = $env:TMP
+    try { $env:TMP = $WinDir; Add-Type -TypeDefinition $code } finally { $env:TMP = $tmp }
+    $engine = [IntPtr]::Zero
+    $e = [CsbFilters]::FwpmEngineOpen0([IntPtr]::Zero, 10, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine)  # 10: RPC_C_AUTHN_WINNT
+    if ($e) { throw ('cannot be looked for, error 0x{0:X8}; start the Base Filtering Engine service (BFE)' -f $e) }
+    try {
+        foreach ($n in 1..8 + 0) {  # the sublayer last: it cannot go while it holds filters
+            $key = [guid]"6d0e3f4b-52c7-4b0e-9a41-7c1d2a95e70$n"
+            $e = if ($n) { [CsbFilters]::FwpmFilterDeleteByKey0($engine, [ref]$key) } else { [CsbFilters]::FwpmSubLayerDeleteByKey0($engine, [ref]$key) }
+            if ($e -notin 0, 0x80320003L, 0x80320007L) { throw ('error 0x{0:X8}' -f $e) }  # filter not found, sublayer not found
+        }
+    } finally { $null = [CsbFilters]::FwpmEngineClose0($engine) }
+}
 
 # While the module is registered its workers still log: without the log's key (and its CustomSD) their events go to
 # the Application log, which local users can read. Keep the keys, and the task with them, until it is gone.
 if ($registered) {
-    $left += "scheduled task 'CrowdSec hub upgrade', Event Log keys and the config copy HKLM\$CopyKey (kept: the module is still registered in IIS)"
+    $left += "scheduled task 'CrowdSec hub upgrade', Event Log keys, the port guard and the config copy HKLM\$CopyKey (kept: the module is still registered in IIS)"
 } else {
+    try { Remove-PortGuard }
+    catch { $left += "port guard, which lets only the crowdsec.exe it was made for listen on the AppSec port ($_). Then run this script again" }
     # Also without -RemoveConfig: it holds the API key, and every app pool can read it.
     try {
         $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey($CopyHive, 'Registry64')
@@ -203,7 +234,7 @@ if ($cfgDirOk) {
 }
 $regs = @(if ($cfgDirOk) { Get-ChildItem -LiteralPath $ConfigDir -File -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match "^eventlog-backup-$guid\.reg$" } | ForEach-Object { $_.FullName } })
-$paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) +
+$paths = @($InstallDir) + $delDlls + @($dlls | ForEach-Object { "$_.bak" }) + "$($dlls[0]).guard" +
     @(Get-ChildItem -LiteralPath (Join-Path $WinDir 'system32\inetsrv\backup') -Directory -Attributes !ReparsePoint -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match "^crowdsec-iis-bouncer-$guid$" } | ForEach-Object { $_.FullName })
 if ($registered) {

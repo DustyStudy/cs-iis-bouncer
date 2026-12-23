@@ -8,6 +8,9 @@
   that updates the CrowdSec hub (Windows has no hub auto-update).
   An upgrade stops the whole server's IIS while the DLLs are replaced, and keeps the replaced DLLs in
   '<Program Files>\CrowdSec IIS Bouncer\previous': install.ps1 -SourceDir "<that folder>" goes back to them.
+  With a plain http:// AppSec on this server it also adds a port guard, which stays over reboots: only CrowdSec's own crowdsec.exe,
+  running as SYSTEM, can listen on the AppSec port. After you move CrowdSec or change its AppSec port (acquis.yaml and appsec_url),
+  run this script again and then restart CrowdSec: a moved crowdsec.exe cannot listen until then. uninstall.ps1 removes the guard.
 
   Exit codes: 0 installed, and AppSec answered 200 to a test request. 1 not installed (rolled back), or
   installed but AppSec rejects the API key or IIS did not start. 3 installed, but requests are not being
@@ -29,6 +32,7 @@
 .PARAMETER AllowOtherAppsecProcess
   Accept that a process other than the CrowdSec service listens on a plain http:// AppSec URL of this server (Docker, WSL, a service
   wrapper). Without it the install stops then: that process gets the API key and every request, and can allow them all.
+  With it there is no port guard, and one from an earlier run is removed: any account can take the port while your AppSec is down.
 .PARAMETER NoHubTask
   Do not create the daily hub task, and remove the one an earlier run created (for fleets that roll out hub rules
   themselves). A run without the switch creates it again.
@@ -487,6 +491,7 @@ function Get-AppsecStatus([string]$Url, [string]$Key) {
         $req = [Net.WebRequest]::Create($Url)
         $req.Proxy = $null  # like the module: straight to AppSec
         $req.AllowAutoRedirect = $false
+        $req.KeepAlive = $false  # a new connection each time: an open one would not show that the port guard refuses new ones
         $req.Timeout = 5000
         foreach ($h in @(@('Ip', '127.0.0.1'), @('Uri', '/'), @('Host', 'localhost'), @('Verb', 'GET'), @('Api-Key', $Key))) {
             $req.Headers.Add("X-Crowdsec-Appsec-$($h[0])", $h[1])
@@ -507,21 +512,85 @@ function Get-LocalAddress([string]$Url) {
     try { $ips = [Net.Dns]::GetHostAddresses($u.DnsSafeHost) } catch { return }
     foreach ($a in $ips) { if ([Net.IPAddress]::IsLoopback($a) -or "$a" -in @(Get-NetIPAddress | ForEach-Object { $_.IPAddress })) { "$a" } }
 }
-# Who listens there: 'crowdsec' for the running CrowdSec service, by PID (a stopped one has PID 0), else that process. Any account can take the port
-# while CrowdSec is down; it then gets the API key and every request, and can answer 'allow'.
+# Who listens there: 'crowdsec' for the running CrowdSec service, by PID (a stopped one has PID 0), else that process. Without the port guard any account
+# can take the port while CrowdSec is down; it then gets the API key and every request, and can answer 'allow'. A socket that is only bound counts
+# too: it keeps CrowdSec off the port and can listen later.
+# shortcut: Windows Server does not list such a socket (Windows 11 does); with the guard it gets no connection, and AppSec is reported as not answering.
 function Get-AppsecListener([string]$Url) {
     $ips = @(Get-LocalAddress $Url) + '0.0.0.0', '::'
     if ($ips.Count -eq 2) { return }
-    try { $rows = @(Get-NetTCPConnection -State Listen -LocalPort ([Uri]$Url).Port -ErrorAction Stop) }
+    try { $rows = @(Get-NetTCPConnection -LocalPort ([Uri]$Url).Port -ErrorAction Stop) }
     catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return }; throw }
     $csPid = [int](Get-CimInstance Win32_Service -Filter "Name='crowdsec'").ProcessId
-    foreach ($id in $rows | Where-Object { $_.LocalAddress -in $ips } | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique) {
+    foreach ($id in $rows | Where-Object { "$($_.State)" -in 'Listen', 'Bound' -and $_.LocalAddress -in $ips } | ForEach-Object { [int]$_.OwningProcess } | Select-Object -Unique) {
         if ($csPid -and $id -eq $csPid) { 'crowdsec'; continue }
         $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id"
         $o = try { Invoke-CimMethod -InputObject $p -MethodName GetOwner } catch { $null }
         "PID $id ($(if ($id -eq 4) { 'an application that listens through http.sys, see netsh http show servicestate' } else { "$($p.Name), account $($o.Domain)\$($o.User)" }))"
     }
 }
+# The program the port guard lets listen, then why there is no guard. Only for a plain http AppSec of this server that is the CrowdSec service itself:
+# for any other the guard would keep the real AppSec off its port.
+function Get-GuardProgram([string]$Url) {
+    if ($AllowOtherAppsecProcess) { return '', '-AllowOtherAppsecProcess' }
+    if (-not (Get-LocalAddress $Url)) { return '', "$Url uses https or is on another server" }
+    $svc = Get-CimInstance Win32_Service -Filter "Name='crowdsec'"
+    if (-not $svc) { return '', 'there is no CrowdSec service' }
+    if ($svc.StartName -notin 'LocalSystem', 'NT AUTHORITY\SYSTEM') { return '', "the CrowdSec service runs as $($svc.StartName), not as SYSTEM" }
+    if ($svc.PathName -notmatch '^\s*(?:"([A-Za-z]:\\[^"]*\\crowdsec\.exe)"|([A-Za-z]:\\.*?\\crowdsec\.exe)(?=\s|$))') { return '', "the CrowdSec service runs $($svc.PathName), not crowdsec.exe" }
+    "$($Matches[1])$($Matches[2])", ''
+}
+# 5.1 compiles with csc.exe in the TMP folder, for SYSTEM one where any user can add files: in the Windows folder only administrators can.
+function Add-NativeType([string]$Code) {
+    $tmp = $env:TMP
+    try { $env:TMP = $WinDir; Add-Type -TypeDefinition $Code } finally { $env:TMP = $tmp }
+}
+# The port guard is code of the module DLL (src\port_guard.cpp).
+$GuardCode = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CsbPortGuard {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibraryEx(string file, IntPtr zero, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] static extern IntPtr GetProcAddress(IntPtr dll, string name);
+    [DllImport("kernel32.dll")] static extern bool FreeLibrary(IntPtr dll);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)] delegate uint GetFn(out ushort port, StringBuilder program, uint size);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)] delegate uint AddFn(ushort port, string program);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)] delegate uint RemoveFn();
+    // Loaded for one call only: a loaded file cannot be deleted or replaced.
+    static void Call(string file, string name, Type type, Func<Delegate, uint> run) {
+        IntPtr dll = LoadLibraryEx(file, IntPtr.Zero, 0x800);  // LOAD_LIBRARY_SEARCH_SYSTEM32, for the DLLs it imports
+        if (dll == IntPtr.Zero) throw new Win32Exception();
+        try {
+            IntPtr at = GetProcAddress(dll, name);
+            if (at == IntPtr.Zero) throw new Win32Exception();
+            uint e = run(Marshal.GetDelegateForFunctionPointer(at, type));
+            if (e != 0) throw new Win32Exception((int)e, string.Format("{0}: 0x{1:X8} {2}", name, e, new Win32Exception((int)e).Message));
+        } finally { FreeLibrary(dll); }
+    }
+    // Port and program, or null when there is no guard.
+    public static object[] Get(string file) {
+        ushort port = 0;
+        StringBuilder program = new StringBuilder(32768);
+        Call(file, "GetPortGuard", typeof(GetFn), f => ((GetFn)f)(out port, program, (uint)program.Capacity));
+        return port == 0 ? null : new object[] { (int)port, program.ToString() };
+    }
+    public static void Add(string file, int port, string program) { Call(file, "AddPortGuard", typeof(AddFn), f => ((AddFn)f)(checked((ushort)port), program)); }
+    public static void Remove(string file) { Call(file, "RemovePortGuard", typeof(RemoveFn), f => ((RemoveFn)f)()); }
+}
+'@
+# Called in a copy next to the installed DLL, where only administrators can write: the installed one is replaced below, and others may write to -SourceDir.
+$GuardDll = "$($Targets[0].dst).guard"
+function Test-GuardDll([byte[]]$Bytes) { [Text.Encoding]::ASCII.GetString($Bytes).Contains('AddPortGuard') }
+# The guard that is there now, as port and program, or nothing.
+function Get-PortGuard([byte[]]$DllBytes) {
+    Add-NativeType $GuardCode
+    [IO.File]::WriteAllBytes($GuardDll, $DllBytes)
+    [CsbPortGuard]::Get($GuardDll)
+}
+# $Port 0 removes it.
+function Set-PortGuard([int]$Port, [string]$Program) { if ($Port) { [CsbPortGuard]::Add($GuardDll, $Port, $Program) } else { [CsbPortGuard]::Remove($GuardDll) } }
 # How many requests AppSec takes at once: 'routines' of the one appsec source on this port (missing or 0 is 1, as in CrowdSec), at most what the
 # module takes. Nothing when that cannot be told. CrowdSec's files are only read.
 # shortcut: finds plain 'key: value' lines at the start of a line; use a YAML parser if installs write their sources another way.
@@ -699,7 +768,8 @@ function Get-WebSocketSite($ServerManager) {
 $Backup = "crowdsec-iis-bouncer-$([guid]::NewGuid())"
 $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
 $evSaved = @{}  # Event Log key -> its reg export; no entry when the key did not exist
-$bouncerAdded = $configTouched = $copyTouched = $evTouched = $backedUp = $dllsTouched = $hubTouched = $false
+$bouncerAdded = $guardTouched = $configTouched = $copyTouched = $evTouched = $backedUp = $dllsTouched = $hubTouched = $false
+$prevGuard = $null
 $installDirExisted = $true  # until step 3 looks: the rollback removes the folder only if this run created it
 $iisStopped = $false
 $iisDown = $null
@@ -710,9 +780,32 @@ $failed = @()
 try {
     $anchor = Open-FolderAnchor $ConfigDir  # until the rollback is over: every step below goes through this folder's path
     Assert-TrustedOwner $ConfigDir 'folder'
-    # The port guard goes here, once a probe has shown that it works: WFP filters that let only the CrowdSec service bind and listen on a local
-    # AppSec port. After it: Get-AppsecListener again, and throw (rollback) for another process. Not with -AllowOtherAppsecProcess.
-    # shortcut: until then the port is only looked at (above and before the key test), so it can be taken whenever CrowdSec is down.
+    # The port guard before anything else: from here on no other process can take a local AppSec port while CrowdSec is down.
+    $guardProgram, $noGuard = Get-GuardProgram $AppsecUrl
+    $guardBytes = $Targets[0].bytes
+    if (-not (Test-GuardDll $guardBytes) -and (Test-Path -LiteralPath $Targets[0].dst)) { $guardBytes = [IO.File]::ReadAllBytes($Targets[0].dst) }  # going back to a DLL from before v0.5.0
+    if (-not (Test-GuardDll $guardBytes)) { Write-Warning 'The port guard was not looked at: these DLLs are from before v0.5.0 and do not have it. One that an earlier run added stays (uninstall.ps1 removes it).' }
+    else {
+        try { $prevGuard = Get-PortGuard $guardBytes }
+        catch {
+            if ($guardProgram) { throw "The port guard, which keeps other processes off the AppSec port, cannot be added: $_ It needs the Base Filtering Engine service (BFE). To install without it, pass -AllowOtherAppsecProcess: any account can then take the port while CrowdSec is down." }
+            Write-Warning "Could not check for a port guard from an earlier run: $_ If there is one, it lets only crowdsec.exe as SYSTEM listen on the port it was made for. Start the Base Filtering Engine service (BFE) and rerun."
+        }
+        if ($guardProgram) {
+            $guardPort = ([Uri]$AppsecUrl).Port
+            $answered = Get-AppsecStatus $AppsecUrl 'port-guard-test'  # not the key: any status means that it answers
+            $guardTouched = $true
+            Set-PortGuard $guardPort $guardProgram
+            # Again: someone may have taken the port since the first look, and keeps it.
+            $foreign = @(Get-AppsecListener $AppsecUrl) -ne 'crowdsec'
+            if ($foreign) { throw "Another process took the AppSec port ($AppsecUrl) before the port guard was there: $($foreign -join ', '). If you do not know it, stop it, start CrowdSec and rerun." }
+            if ($answered -and -not (Get-AppsecStatus $AppsecUrl 'port-guard-test')) { throw "AppSec answered on $AppsecUrl, and no longer does with the port guard: Windows does not take its process for $guardProgram running as SYSTEM. Check the path of the CrowdSec service, or pass -AllowOtherAppsecProcess to install without the guard." }
+            Write-Host "Port guard: only $guardProgram running as SYSTEM can listen on TCP port $guardPort. After you move CrowdSec or change its AppSec port, rerun this script, then restart CrowdSec."
+        } else {
+            if ($prevGuard) { $guardTouched = $true; Set-PortGuard 0 '' }
+            Write-Host "No port guard: $noGuard.$(if ($prevGuard) { " Removed the one for $($prevGuard[1]) on TCP port $($prevGuard[0])." })"
+        }
+    }
     # 2. Config (kept if it already exists).
     $text = $null
     if ($configExisted) {
@@ -971,8 +1064,8 @@ catch {
 try { `$svc.Start() } catch { `$null = `$_ }  # may already run again (service recovery): the check below decides
 for (`$i = 0; `$i -lt 60 -and (Get-Service crowdsec).Status -ne 'Running'; `$i++) { Start-Sleep 1 }
 if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did not start after the upgrade: AppSec is down and requests get appsec_failure_action.' }
-# AppSec listens only some 20 s later, and while it was down any account could take its port: AppSec then cannot start, and that process
-# gets every request. Empty when AppSec is on another server, uses https, or with -AllowOtherAppsecProcess.
+# AppSec listens only some 20 s later, and without the port guard any account could take its port while it was down: AppSec then cannot start,
+# and that process gets every request. Empty when AppSec is on another server, uses https, or with -AllowOtherAppsecProcess.
 `$url = '$hubUrl'
 if (`$url) {
     for (`$i = 0; `$i -lt 60; `$i++) {
@@ -980,7 +1073,7 @@ if (`$url) {
         if (`$on.Count -and -not (`$on -ne 'crowdsec')) { break }
         Start-Sleep 1
     }
-    if (`$i -eq 60) { Stop-WithEvent "CrowdSec was restarted, but `$(if (`$on -ne 'crowdsec') { "another process listens on its AppSec address `${url}: `$((`$on -ne 'crowdsec') -join ', '). It gets the API key and every request, and can allow them all. If you do not know it, stop it, then restart CrowdSec." } else { "AppSec does not listen on `$url after 60 s: requests get appsec_failure_action. Check CrowdSec's log." })" }
+    if (`$i -eq 60) { Stop-WithEvent "CrowdSec was restarted, but `$(if (`$on -ne 'crowdsec') { "another process listens on its AppSec address `${url}: `$((`$on -ne 'crowdsec') -join ', '). It gets the API key and every request, and can allow them all. If you do not know it, stop it, then restart CrowdSec." } else { "AppSec does not listen on `$url after 60 s: requests get appsec_failure_action. Check CrowdSec's log. If you moved CrowdSec, the port guard refuses it: rerun install.ps1, then restart CrowdSec." })" }
 }
 Write-HubEvent 'CrowdSec was restarted and runs the upgraded rules.' Information
 exit `$failed
@@ -1046,6 +1139,7 @@ exit `$failed
             if ($configTouched) { $failed += "$ConfigPath ($why)" }
             if ($copyTouched) { $failed += "config copy HKLM\$CopyKey ($why)" }
             if ($bouncerAdded) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer ($why)" }
+            if ($guardTouched) { $failed += "port guard as this run set it ($why)" }
         }
         if ($evTouched -and $configRestored) {
             foreach ($k in $evKeys) {
@@ -1089,7 +1183,13 @@ exit `$failed
             $out = if ($bad) { "not run, others can change files in $CrowdsecRoot" } else { & $CmdExe /c "`"$Cscli`" bouncers delete crowdsec-iis-bouncer 2>&1" | Out-String }
             if ($bad -or $LASTEXITCODE -ne 0) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer (cscli bouncers delete crowdsec-iis-bouncer): $($out.Trim())" }
         }
+        # Back to the guard of the earlier run, also for another port or program. A program that is gone makes that fail and changes nothing.
+        if ($guardTouched -and $configRestored) {
+            try { if ($prevGuard) { Set-PortGuard $prevGuard[0] $prevGuard[1] } else { Set-PortGuard 0 '' } }
+            catch { $failed += "port guard (before: $(if ($prevGuard) { "$($prevGuard[1]) on TCP port $($prevGuard[0])" } else { 'none' }); this run's may still be there: rerun install.ps1, or uninstall.ps1 removes it)"; Write-Warning "Could not restore the port guard. $_" }
+        }
     }
+    Remove-Item -LiteralPath $GuardDll -Force -ErrorAction SilentlyContinue
     if ($anchor) { $anchor.Dispose() }
     if ($iisStopped) {
         # Not iisreset /start: it also starts services an admin had stopped. Start only what ran before.
@@ -1158,7 +1258,7 @@ if ($code -eq 401) {
     exit 1
 }
 if ($code -ne 200) {
-    $why = if ($code -eq 0) { "nothing answers on $AppsecUrl. Set up the CrowdSec AppSec component (see README)" } else { "AppSec at $AppsecUrl answered $code to a test request; check the CrowdSec AppSec setup" }
+    $why = if ($code -eq 0) { "nothing answers on $AppsecUrl. Set up the CrowdSec AppSec component (see README), or restart CrowdSec if you moved it or changed its AppSec port" } else { "AppSec at $AppsecUrl answered $code to a test request; check the CrowdSec AppSec setup" }
     Write-Warning "Installed, but requests are not being inspected: $why."
     exit 3
 }

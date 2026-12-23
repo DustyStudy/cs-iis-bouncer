@@ -19,6 +19,9 @@ $x64Only = @{
 }
 # Static CRT: nothing beyond these system DLLs may be imported (no VCRUNTIME/MSVCP/ucrtbase).
 $allowedImports = 'WINHTTP.dll', 'WS2_32.dll', 'ADVAPI32.dll', 'KERNEL32.dll'
+# Loaded only when install.ps1 calls the port guard, never by a worker process.
+$delayedImports = 'fwpuclnt.dll'
+$wantExports = 'AddPortGuard GetPortGuard RegisterModule RemovePortGuard'
 
 $fail = 0
 # /GS leaves no reliable PE marker (the static CRT always provides a Security Cookie), so check the build flags.
@@ -74,12 +77,49 @@ foreach ($arch in 'x64', 'x86') {
             $text.loadconfig -match '(?m)^\s*0*[1-9A-Fa-f][0-9A-Fa-f]*\s+Safe Exception Handler Count\s*$') { "ok   $arch SafeSEH table" }
         else { $fail++; "FAIL $arch missing: SafeSEH table" }
     }
-    $deps = & $dumpbin.FullName /nologo /dependents $dll | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' -and $_ -ne $dll -and $_ -notmatch '\\' }
-    $extra = $deps | Where-Object { $allowedImports -notcontains $_ }
-    if ($extra) { $fail++; "FAIL $arch unexpected imports: $($extra -join ', ')" } else { "ok   $arch imports only $($deps -join ', ')" }
-    if ((& $dumpbin.FullName /nologo /exports $dll | Out-String) -match '\bRegisterModule\b') { "ok   $arch exports RegisterModule" }
-    else { $fail++; "FAIL $arch does not export RegisterModule" }
+    $deps = @{ now = @(); delayed = @() }; $kind = 'now'
+    foreach ($l in & $dumpbin.FullName /nologo /dependents $dll) {
+        $l = $l.Trim()
+        if ($l -match 'delay load dependencies') { $kind = 'delayed' }
+        elseif ($l -match '\.dll$' -and $l -ne $dll -and $l -notmatch '\\') { $deps[$kind] += $l }
+    }
+    $extra = @($deps.now | Where-Object { $allowedImports -notcontains $_ })
+    if ($extra -or -not $deps.now) { $fail++; "FAIL $arch unexpected imports: $($extra -join ', ')" } else { "ok   $arch imports only $($deps.now -join ', ')" }
+    if (($deps.delayed -join ',') -eq $delayedImports) { "ok   $arch delay-loads only $delayedImports" } else { $fail++; "FAIL $arch must delay-load $delayedImports and nothing else: $($deps.delayed -join ', ')" }
+    $exports = @(& $dumpbin.FullName /nologo /exports $dll | ForEach-Object { if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]{8}\s+(\S+)') { $Matches[1] } } | Sort-Object) -join ' '
+    if ($exports -eq $wantExports) { "ok   $arch exports only $exports" } else { $fail++; "FAIL $arch exports '$exports', not '$wantExports'" }
 }
+
+# The port guard as the scripts call it: install.ps1's native code on the built x64 DLL. A bad argument is refused before Windows' filters are touched.
+$code = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'scripts\install.ps1')), "(?s)\`$GuardCode = @'\r?\n(.*?)\r?\n'@").Groups[1].Value
+$x64 = Join-Path $OutDir 'x64\crowdsec-iis-bouncer.dll'
+if ($code -and (Test-Path $x64)) {
+    Add-Type -TypeDefinition $code
+    $copy = Join-Path ([IO.Path]::GetTempPath()) "guard-$([guid]::NewGuid()).dll.guard"
+    [IO.File]::WriteAllBytes($copy, [IO.File]::ReadAllBytes((Resolve-Path $x64).ProviderPath))
+    $why = try { [CsbPortGuard]::Add($copy, 0, 'x') } catch { $_.Exception.InnerException.Message }
+    $mods = @([Diagnostics.Process]::GetCurrentProcess().Modules | Where-Object { $_.FileName -eq $copy -or $_.ModuleName -eq 'fwpuclnt.dll' })
+    if ($why -like 'AddPortGuard: 0x00000057 *' -and -not $mods) { 'ok   install.ps1 calls the port guard in the DLL, which loads fwpuclnt.dll only when it needs it and is let go of' }
+    else { $fail++; "FAIL port guard call: '$why', still loaded: $($mods.ModuleName -join ', ')" }
+    # The real thing on a throwaway machine only (an administrator there): it would replace and remove the guard of an installed bouncer.
+    if ($env:GITHUB_ACTIONS) {
+        $rm = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'scripts\uninstall.ps1'), [ref]$null, [ref]$null).Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-PortGuard' }, $true)
+        . ([scriptblock]::Create($rm.Extent.Text))
+        $WinDir = Split-Path ([Environment]::SystemDirectory); $program = "$WinDir\System32\cmd.exe"
+        $listen = { param($port) $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, $port); try { $l.Start(); 'listens' } catch { "$($_.Exception.InnerException.ErrorCode)" } finally { $l.Stop() } }
+        $got = try {
+            "$([CsbPortGuard]::Get($copy))", (& $listen 17422)
+            [CsbPortGuard]::Add($copy, 17421, "$WinDir\explorer.exe"); "$([CsbPortGuard]::Get($copy))"
+            [CsbPortGuard]::Add($copy, 17422, $program); "$([CsbPortGuard]::Get($copy))"; & $listen 17422; & $listen 17421
+            Remove-PortGuard; "$([CsbPortGuard]::Get($copy))"; & $listen 17422
+            [CsbPortGuard]::Add($copy, 17422, $program); [CsbPortGuard]::Remove($copy); "$([CsbPortGuard]::Get($copy))"
+        } catch { "$_" }
+        try { [CsbPortGuard]::Remove($copy) } catch { $got = @($got) + "cleanup: $_" }
+        if (($got -join ',') -eq ",listens,17421 $WinDir\explorer.exe,17422 $program,10013,listens,,listens,") { 'ok   the port guard refuses others, reads back port and program, is replaced by a second one, and both scripts can remove it' }
+        else { $fail++; "FAIL port guard on this machine: $($got -join ',')" }
+    } else { 'skip the port guard on real filters (only on a CI runner)' }
+    Remove-Item -LiteralPath $copy
+} else { $fail++; 'FAIL $GuardCode not found in install.ps1, or no x64 DLL' }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all binary checks passed'

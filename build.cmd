@@ -28,7 +28,8 @@ if "%1"=="x86" set LFLAGS=%LFLAGS% /SAFESEH
 rc /nologo /fo "%OUT%\obj\version.res" "%ROOT%src\version.rc" || exit /b 1
 rem For the SBOM (scripts\make-sbom.ps1): the toolset and SDK this build really used.
 >"%OUT%\obj\toolchain.txt" echo %VCToolsVersion% %WindowsSDKVersion%
-cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" "%ROOT%src\appsec_client.cpp" "%OUT%\obj\version.res" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" %LFLAGS% winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
+rem fwpuclnt.dll (port_guard.cpp) is delay-loaded: only install.ps1 needs it, so no worker process loads it.
+cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" "%ROOT%src\appsec_client.cpp" "%ROOT%src\port_guard.cpp" "%OUT%\obj\version.res" /Fe"%OUT%\crowdsec-iis-bouncer.dll" /link /DEF:"%ROOT%src\module.def" %LFLAGS% /DELAYLOAD:fwpuclnt.dll delayimp.lib winhttp.lib ws2_32.lib advapi32.lib || exit /b 1
 cl %CFLAGS% "%ROOT%tests\test_logic.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_logic.exe" || exit /b 1
 echo [%1] unit tests:
 "%OUT%\test_logic.exe" || exit /b 1

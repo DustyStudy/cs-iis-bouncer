@@ -25,6 +25,7 @@
 # 10. README's release checks run as written, with a stand-in gh.
 # 11. CrowdSec's folder is locked before it is scanned and before cscli runs, in all three scripts; who listens on the AppSec port is looked at
 #     before anything changes and before the key is sent; the registry copy of the config; appsec_routines; the WebSocket warning.
+# 12. The port guard: when it is made, its rollback, the native calls of both scripts, and its removal by uninstall.ps1.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -81,7 +82,7 @@ else {
 $fns = @{}
 foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
     'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor', 'Get-UntrustedItem',
-    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-AppsecRoutine', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy', 'Get-WebSocketSite') {
+    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-AppsecRoutine', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy', 'Get-WebSocketSite', 'Get-GuardProgram', 'Add-NativeType', 'Test-GuardDll', 'Get-PortGuard', 'Set-PortGuard') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -998,12 +999,13 @@ if ($fns['Get-AppsecListener'] -and $fns['Get-LocalAddress']) {
         @('nothing', 'http://127.0.0.1:7422/', 42, '', $false), @('other process', 'http://127.0.0.1:7422/', 42, '127.0.0.1=7', $false), @('beside crowdsec', 'http://localhost:7422/', 42, '127.0.0.1=42 ::1=7', $false),
         @('crowdsec stopped', 'http://127.0.0.1:7422/', 0, '127.0.0.1=7', $false), @('PID 0', 'http://127.0.0.1:7422/', 0, '127.0.0.1=0', $false), @('http.sys', 'http://127.0.0.1:7422/', 42, '127.0.0.1=4', $false),
         @('no service', 'http://127.0.0.1:7422/', $null, '0.0.0.0=7', $false), @('another address', 'http://127.0.0.1:7422/', 42, '10.0.0.5=7', $false), @('own LAN address', 'http://10.0.0.5:7422/', 42, '10.0.0.5=7', $false),
-        @('another server', 'http://192.0.2.1:7422/', 42, '0.0.0.0=7', $false), @('https', 'https://127.0.0.1:7422/', 42, '127.0.0.1=7', $false), @('accepted', 'http://127.0.0.1:7422/', 42, '127.0.0.1=7', $true)) {
+        @('another server', 'http://192.0.2.1:7422/', 42, '0.0.0.0=7', $false), @('https', 'https://127.0.0.1:7422/', 42, '127.0.0.1=7', $false), @('bound, not listening', 'http://127.0.0.1:7422/', 42, '127.0.0.1=7=Bound', $false),
+        @('a connection', 'http://127.0.0.1:7422/', 42, '127.0.0.1=7=Established', $false), @('accepted', 'http://127.0.0.1:7422/', 42, '127.0.0.1=7', $true)) {
         $AppsecUrl = $c[1]; $AllowOtherAppsecProcess = $c[4]
         $r = & {
             function Get-NetIPAddress { [pscustomobject]@{ IPAddress = '10.0.0.5' } }
-            function Get-NetTCPConnection { param($State, $LocalPort, $ErrorAction) if (-not $c[3]) { Write-Error 'none' -Category ObjectNotFound -ErrorAction Stop }
-                if ($LocalPort -eq 7422 -and $State -eq 'Listen') { foreach ($x in $c[3] -split ' ') { $a, $p = $x -split '='; [pscustomobject]@{ LocalAddress = $a; OwningProcess = [uint32]$p } } } }
+            function Get-NetTCPConnection { param($LocalPort, $ErrorAction) if (-not $c[3]) { Write-Error 'none' -Category ObjectNotFound -ErrorAction Stop }
+                if ($LocalPort -eq 7422) { foreach ($x in $c[3] -split ' ') { $a, $p, $s = "$x=Listen" -split '='; [pscustomobject]@{ State = @($s)[0]; LocalAddress = $a; OwningProcess = [uint32]$p } } } }
             function Get-CimInstance { param($c0, $Filter) if ($Filter -eq "Name='crowdsec'") { if ($null -ne $c[2]) { [pscustomobject]@{ ProcessId = [uint32]$c[2] } } } else { [pscustomobject]@{ Name = 'squat.exe' } } }
             function Invoke-CimMethod { [pscustomobject]@{ Domain = 'D'; User = 'joe' } }
             try { . ([scriptblock]::Create($lsSet[0].Extent.Text)); . ([scriptblock]::Create($lsIf[0].Extent.Text)); 'goes on' }
@@ -1011,7 +1013,7 @@ if ($fns['Get-AppsecListener'] -and $fns['Get-LocalAddress']) {
         }
         "$($c[0])=$r"
     }
-    $want = 'crowdsec=goes on,localhost=goes on,all addresses=goes on,nothing=goes on,other process=stops,beside crowdsec=stops,crowdsec stopped=stops,PID 0=stops,http.sys=stops,no service=stops,another address=goes on,own LAN address=stops,another server=goes on,https=goes on,accepted=goes on'
+    $want = 'crowdsec=goes on,localhost=goes on,all addresses=goes on,nothing=goes on,other process=stops,beside crowdsec=stops,crowdsec stopped=stops,PID 0=stops,http.sys=stops,no service=stops,another address=goes on,own LAN address=stops,another server=goes on,https=goes on,bound, not listening=stops,a connection=goes on,accepted=goes on'
     if (($got -join ',') -eq $want -and $lsIf.Count -eq 2 -and $lsIf[0].Extent.EndOffset -lt $txStart -and $lsIf[1].Extent.StartOffset -gt $tx.Extent.EndOffset -and $lsIf[1].Extent.EndOffset -lt $iText.IndexOf('$code = Get-AppsecStatus') -and
         $lsIf[1].Extent.Text -match 'exit 3\s*\}$' -and $lsSet[1].Extent.Text -ceq $lsSet[0].Extent.Text) { 'ok   install.ps1 stops for a process other than CrowdSec on the AppSec port, before anything changes and before it sends the key' }
     else { $fail++; "FAIL install.ps1 AppSec listener check: $($got -join ',')" }
@@ -1152,9 +1154,9 @@ $svcObj | Add-Member ScriptMethod Start { [Console]::WriteLine('START'); if ($gl
 function Get-Service { $global:svcObj }
 function Get-CimInstance { param($c, $Filter) if ($Filter -eq "Name='crowdsec'") { [pscustomobject]@{ ProcessId = 4242; StartName = 'LocalSystem' } } else { [pscustomobject]@{ Name = 'x.exe' } } }
 function Invoke-CimMethod { }
-function Get-NetTCPConnection { param($State, $LocalPort, $ErrorAction) $global:polls++
+function Get-NetTCPConnection { param($LocalPort, $ErrorAction) $global:polls++
     if ($global:mode -eq 'silent' -or $global:polls -lt 20) { Write-Error 'none' -Category ObjectNotFound -ErrorAction Stop }
-    [pscustomobject]@{ LocalAddress = '127.0.0.1'; OwningProcess = $(if ($global:mode -eq 'squat') { 7 } else { 4242 }) } }
+    [pscustomobject]@{ State = 'Listen'; LocalAddress = '127.0.0.1'; OwningProcess = $(if ($global:mode -eq 'squat') { 7 } else { 4242 }) } }
 function Stop-Process { param($Id, [switch]$Force) [Console]::WriteLine("KILL $Id"); $global:st = [ServiceProcess.ServiceControllerStatus]'Stopped' }
 function Start-Sleep { }
 function Write-EventLog { param($LogName, $Source, $EventId, $EntryType, $Message) if ($Message.Length -gt 31800) { throw 'too long' }; [Console]::WriteLine("EVENT $EventId $EntryType $(($Message -split ' ')[3..5] -join ' ')") }
@@ -1199,6 +1201,99 @@ exit $LASTEXITCODE
     if ($LASTEXITCODE -eq 0 -and $keepOk -and "$out" -cmatch 'EVENT 1005 Information' -and (Get-Acl -LiteralPath "$tmp\cs2").Sddl -ceq $was) { 'ok   hub script locks CrowdSec''s folder, and not with -KeepCrowdsecAcl' }
     else { $fail++; "FAIL hub script with -KeepCrowdsecAcl and -AllowOtherAppsecProcess (exit $LASTEXITCODE, locked before: $keepOk): $out" }
     Remove-Item -LiteralPath $tmp -Recurse
+}
+
+# 12. The port guard. Only for an AppSec that is the CrowdSec service itself: any other would be locked out of its port.
+if ($fns['Get-GuardProgram']) {
+    $cs = 'C:\Program Files\CrowdSec\crowdsec.exe'; $AllowOtherAppsecProcess = $false
+    $got = foreach ($c in @('http://127.0.0.1:7422/', 'LocalSystem', "`"$cs`" -c `"C:\x\crowdsec.exe`""), @('http://localhost:7422/', 'NT AUTHORITY\SYSTEM', "$cs -c x"), @('http://[::1]:7422/', 'LocalSystem', 'd:\cs\CrowdSec.EXE'),
+        @('http://127.0.0.1:7422/', 'LocalSystem', "`"$cs`"", $true), @('https://127.0.0.1:7422/', 'LocalSystem', $cs), @('http://192.0.2.1:7422/', 'LocalSystem', $cs), @('http://127.0.0.1:7422/', '.\svc', $cs),
+        @('http://127.0.0.1:7422/', 'LocalSystem', "`"C:\nssm.exe`" $cs"), @('http://127.0.0.1:7422/', 'LocalSystem', 'crowdsec.exe'), @('http://127.0.0.1:7422/', $null, $null)) {
+        & { function Get-NetIPAddress { }; function Get-CimInstance { if ($c[1]) { [pscustomobject]@{ StartName = $c[1]; PathName = $c[2] } } }
+            $AllowOtherAppsecProcess = [bool]$c[3]; $p, $why = Get-GuardProgram $c[0]; if ($p) { "$p$why" } else { "-$(($why -split ' ')[-1])" } }
+    }
+    if (($got -join '|') -ceq "$cs|$cs|d:\cs\CrowdSec.EXE|--AllowOtherAppsecProcess|-server|-server|-SYSTEM|-crowdsec.exe|-crowdsec.exe|-service") { 'ok   install.ps1 makes a port guard only for the CrowdSec service on plain http here' }
+    else { $fail++; "FAIL Get-GuardProgram: $($got -join '|')" }
+}
+# The step in the transaction and its rollback, with stand-ins for Windows' filters, the listener and AppSec's answer.
+$gdAll = @($tx.Body.Statements | ForEach-Object { $_.Extent.Text })
+$gdAt = [array]::IndexOf($gdAll, '$guardProgram, $noGuard = Get-GuardProgram $AppsecUrl')
+$gdUndo = $tx.Finally.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$guardTouched -and $configRestored' }, $true)
+if ($gdAt -lt 0 -or -not $gdUndo -or -not $fns['Test-GuardDll']) { $fail++; 'FAIL install.ps1: the port guard step or its rollback not found' }
+else {
+    $step = $gdAll[$gdAt..($gdAt + 4)] -join "`n"
+    $new = [Text.Encoding]::ASCII.GetBytes('MZ AddPortGuard'); $oldDll = [Text.Encoding]::ASCII.GetBytes('MZ')
+    $dst = [IO.Path]::GetTempFileName()
+    # name, program, earlier guard, bytes of this run's and of the installed DLL, what fails
+    $got = foreach ($c in @('first', 'C:\cs.exe', $null, $new, $null, ''), @('rerun', 'C:\cs.exe', @(7422, 'C:\cs.exe'), $new, $new, ''), @('moved, other port', 'C:\cs.exe', @(7000, 'D:\old.exe'), $new, $new, ''),
+        @('CrowdSec down', 'C:\cs.exe', $null, $new, $null, 'down'), @('port just taken', 'C:\cs.exe', @(7000, 'D:\old.exe'), $new, $null, 'foreign'), @('CrowdSec locked out', 'C:\cs.exe', $null, $new, $null, 'lockout'),
+        @('cannot add', 'C:\cs.exe', $null, $new, $null, 'add'), @('no filtering engine', 'C:\cs.exe', $null, $new, $null, 'get'), @('not wanted', '', $null, $new, $null, ''), @('not wanted any more', '', @(7422, 'C:\cs.exe'), $new, $new, ''),
+        @('not wanted, no filtering engine', '', $null, $new, $null, 'get'), @('going back', 'C:\cs.exe', $null, $oldDll, $new, ''), @('gone back', 'C:\cs.exe', $null, $oldDll, $oldDll, '')) {
+        & {
+            $script:guard = $c[2]; $mode = $c[5]; $script:asked = 0
+            function Get-GuardProgram { $c[1]; 'why' }
+            function Get-PortGuard([byte[]]$DllBytes) { if ($mode -eq 'get' -or $DllBytes.Count -lt 5) { throw 'BFE' }; $script:guard }
+            function Set-PortGuard([int]$Port, [string]$Program) { if ($mode -eq 'add' -and $Port) { throw 'x' }; $script:guard = if ($Port) { $Port, $Program } }
+            function Get-AppsecStatus { $script:asked++; if ($mode -eq 'down' -or ($mode -eq 'lockout' -and $script:asked -gt 1)) { 0 } else { 401 } }
+            function Get-AppsecListener { if ($mode -eq 'foreign') { 'crowdsec', 'PID 7 (x)' } elseif ($mode -ne 'down') { 'crowdsec' } }
+            $AppsecUrl = 'http://127.0.0.1:7422/'; $guardTouched = $false; $prevGuard = $null; $configRestored = $true; $failed = @()
+            if ($c[4]) { [IO.File]::WriteAllBytes($dst, $c[4]) } else { Remove-Item -LiteralPath $dst -ErrorAction SilentlyContinue }
+            $Targets = @(@{ bytes = $c[3]; dst = $dst })
+            $r = try { $o = . ([scriptblock]::Create($step)) 3>&1 6>&1 | Out-String -Width 4096; if ($o -match 'left as|not looked at|Could not check') { 'warned' } elseif ($o -match 'No port guard: why\.( Removed the one)?') { "none$($Matches[1])" } else { 'on' } }
+                 catch { if ("$_" -match 'Another process took') { 'foreign' } elseif ("$_" -match 'no longer does') { 'lockout' } elseif ("$_" -match 'cannot be added: BFE .*-AllowOther') { 'no engine' } else { "$_" } }
+            $during = "$script:guard"
+            . ([scriptblock]::Create($gdUndo.Extent.Text)) 3>$null
+            "$($c[0])=$r [$during] back [$script:guard]$($failed.Count)"
+        }
+    }
+    Remove-Item -LiteralPath $dst -ErrorAction SilentlyContinue
+    $want = 'first=on [7422 C:\cs.exe] back []0', 'rerun=on [7422 C:\cs.exe] back [7422 C:\cs.exe]0', 'moved, other port=on [7422 C:\cs.exe] back [7000 D:\old.exe]0', 'CrowdSec down=on [7422 C:\cs.exe] back []0',
+        'port just taken=foreign [7422 C:\cs.exe] back [7000 D:\old.exe]0', 'CrowdSec locked out=lockout [7422 C:\cs.exe] back []0', 'cannot add=x [] back []0', 'no filtering engine=no engine [] back []0', 'not wanted=none [] back []0',
+        'not wanted any more=none Removed the one [] back [7422 C:\cs.exe]0', 'not wanted, no filtering engine=warned [] back []0', 'going back=on [7422 C:\cs.exe] back []0', 'gone back=warned [] back []0'
+    $diff = @(for ($i = 0; $i -lt $want.Count; $i++) { if (@($got)[$i] -cne $want[$i]) { "$(@($got)[$i]) (want $($want[$i]))" } })
+    # An earlier guard that cannot come back is reported with its port and program.
+    $left = & { function Set-PortGuard { throw 'gone' }; $guardTouched = $configRestored = $true; $prevGuard = 7000, 'D:\old.exe'; $failed = @(); . ([scriptblock]::Create($gdUndo.Extent.Text)) 3>$null; "$failed" }
+    if (-not $diff -and $left -match 'D:\\old\.exe on TCP port 7000.*rerun install\.ps1' -and $evKeepIf.Extent.Text -match 'if \(\$guardTouched\) \{ \$failed \+=') { 'ok   install.ps1 sets the port guard, stops for a process that has the port or a CrowdSec it locks out, and puts the earlier guard back' }
+    else { $fail++; "FAIL install.ps1 port guard step: $($diff -join ' ;; '); not restored: $left" }
+    # Before the key exists and before anything else changes; and the copy of the DLL goes after the rollback used it.
+    if ($gdAt -eq 2 -and $iText.IndexOf('Remove-Item -LiteralPath $GuardDll') -in $gdUndo.Extent.EndOffset..$tx.Finally.Extent.EndOffset -and $iText -match '(?m)^\$GuardDll = "\$\(\$Targets\[0\]\.dst\)\.guard"' -and $iText -notmatch 'GuardDll[^\r\n]*\$SourceDir') { 'ok   install.ps1 sets the port guard first and deletes its copy of the DLL last' }
+    else { $fail++; "FAIL install.ps1: the port guard must be the transaction's first change (statement $gdAt), its DLL copy deleted after the rollback" }
+}
+# The native call: compiled in a folder of our choice, a DLL that fails is named, let go of and can be deleted. (check-binary.ps1 calls the real DLL.)
+$codeAst = $top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$GuardCode' }
+$rmGuard = $uAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Remove-PortGuard' }, $true)
+if (-not $codeAst -or -not $rmGuard) { $fail++; 'FAIL $GuardCode not found in install.ps1, or Remove-PortGuard in uninstall.ps1' }
+else {
+    . ([scriptblock]::Create($codeAst.Extent.Text))
+    $WinDir = Join-Path ([IO.Path]::GetTempPath()) "gd-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $WinDir | Out-Null
+    $GuardDll = "$WinDir\x.dll.guard"; $tmpWas = $env:TMP
+    $script:tmpUsed = @()
+    $got = & {
+        function Add-Type { param($TypeDefinition) $script:tmpUsed += $env:TMP; Microsoft.PowerShell.Utility\Add-Type -TypeDefinition $TypeDefinition }
+        foreach ($b in [IO.File]::ReadAllBytes($dll.FullName), [byte[]](1, 2)) {  # a DLL without the guard, not a DLL. Twice: a rerun in the same session
+            try { "got $(Get-PortGuard $b)" } catch { [int]($_.Exception.InnerException -is [ComponentModel.Win32Exception]) }
+            [IO.File]::Delete($GuardDll); [int](Test-Path -LiteralPath $GuardDll) }
+        # uninstall.ps1's removal with other keys, so that no real guard goes: nothing there is no error. Without elevation Windows may refuse to look.
+        . ([scriptblock]::Create($rmGuard.Extent.Text.Replace('6d0e3f4b-52c7', '00000000-52c7')))
+        foreach ($i in 1, 2) { try { Remove-PortGuard; 'ok' } catch { if ("$_" -eq 'error 0x00000005') { 'denied' } else { "$_" } } }
+    }
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $rmWant = if ($admin -or $got[-1] -eq 'ok') { 'ok' } else { 'denied' }
+    if (($got -join ',') -eq "1,0,1,0,$rmWant,$rmWant" -and $script:tmpUsed.Count -eq 4 -and -not @($script:tmpUsed -ne $WinDir) -and $env:TMP -ceq $tmpWas) { "ok   both scripts call Windows' filters, compile outside TEMP and leave no file loaded (removal: $rmWant)" }
+    else { $fail++; "FAIL native port guard calls (no guard in the DLL, deleted, no DLL, deleted, uninstall twice): $($got -join ','), TMP: $($script:tmpUsed -join ',')" }
+    Remove-Item -LiteralPath $WinDir -Recurse -Force
+    Remove-Variable WinDir
+    # The same keys as the C++ code, which adds what uninstall.ps1 deletes.
+    $gCpp = [IO.File]::ReadAllText((Join-Path $root 'src\port_guard.cpp'))
+    $k = [regex]::Match($gCpp, 'kPortGuardSublayer = \{0x(\w{8}), 0x(\w{4}), 0x(\w{4}), \{0x(\w\w), 0x(\w\w), 0x(\w\w), 0x(\w\w), 0x(\w\w), 0x(\w\w), 0x(\w\w), 0x(\w)0\}\};').Groups
+    $key = "$($k[1])-$($k[2])-$($k[3])-$($k[4])$($k[5])-$(-join $k[6..11])"
+    if ($rmGuard.Extent.Text.Contains("[guid]`"$key`$n`"") -and $gCpp -match 'kFilters = 8;' -and $rmGuard.Extent.Text -match 'foreach \(\$n in 1\.\.8 \+ 0\)') { 'ok   uninstall.ps1 deletes the filters port_guard.cpp adds' } else { $fail++; "FAIL uninstall.ps1 must delete the keys of port_guard.cpp ($key, 8 filters)" }
+    # Always when the module is unregistered, also with the DLLs gone, and before they go; kept with it. A failure is a leftover (exit code 1).
+    $call = $evIf.ElseClause.Statements[0]
+    $got = foreach ($c in 'fails', 'works') { & { function Remove-PortGuard { if ($c -eq 'fails') { throw 'error 0x5' } }; $left = @(); . ([scriptblock]::Create($call.Extent.Text)); "$($left.Count)$([int]("$left" -match '^port guard.*error 0x5'))" } }
+    if (($got -join ',') -eq '11,00' -and $evIf.Parent -eq $uAst.EndBlock -and $evIf.Extent.EndOffset -lt $uText.IndexOf('foreach ($p in $paths)') -and $evIf.Clauses[0].Item2.Extent.Text -match 'the port guard .*kept: the module is still registered') { 'ok   uninstall.ps1 removes the port guard with the module and reports one it cannot remove' }
+    else { $fail++; "FAIL uninstall.ps1 port guard removal (fails, works): $($got -join ',')" }
 }
 
 # 10. README's release check, run as written with a stand-in gh that refuses files holding 'evil': the zip (it brings the scripts that run
