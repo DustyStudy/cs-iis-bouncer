@@ -72,20 +72,31 @@ by hand on the AWS proof stack. Results of the manual runs are below.
 
 ## Live test results
 
-### New in v0.5.0: no live result yet
+### v0.5.0 on Windows Server 2022 and 2025 runners (2026-12-23)
 
-These parts ran only in the unit tests, against stand-ins, or not at all. The runs below are of older versions and do not
-cover them:
+[`live-test.yml`](../.github/workflows/live-test.yml) on GitHub-hosted runners with 4 CPUs, CrowdSec 1.8.3 and the CRS
+([PR 46](https://github.com/DustyStudy/cs-iis-bouncer/pull/46) links the runs). A version is released only after the same
+test passes on its tag. Shown on both servers:
 
-- body reads that hold no IIS thread, and ending the oldest one under a flood;
-- the second look at URLs changed by URL Rewrite, ARR or `RewritePath`, and at the handler IIS chose (a default
-  document included);
-- sharing AppSec by `appsec_routines`. With the stand-in engine, one to three attacking addresses no longer made other
-  visitors' requests late; eight still made all of them late. CrowdSec with the CRS was not measured, nor were the
-  suggested number of routines and what it costs CrowdSec;
-- the other readings of query and body under real rules, their false positives and the time they take;
-- the registry copy of the config, and the lock on CrowdSec's folder;
-- the port guard with a real CrowdSec. Its filters were tested alone, see below.
+- **Body reads:** 200 stalled bodies end after 10 s without more IIS threads, 32 uploads of 16 MiB at once arrive whole,
+  and a paused upload finishes beside three slow clients.
+- **Changed URLs:** AppSec sees the target of `RewritePath`, a default document, and a raw non-ASCII query as sent.
+- **Other readings:** cookies as classic ASP and PHP read them, JSON, XML and SOAP under other types, and no block for the
+  ordinary forms, JSON, XML, SAML and cookies in block 39.
+- **Installer:** the registry copy of the config applies when the file is not trusted, the port guard keeps an
+  administrator off CrowdSec's port, the locked folders still take rule updates, a long path or a link that leads out
+  stops the installer and the hub task, and uninstall removes all of it.
+- **One client that floods AppSec** (12 connections with slow 60 KB forms, 3 runs for each figure): with 8 routines, five
+  other visitors waited 6 ms (median) and 182 to 190 ms (95th percentile). Without `appsec_routines` they waited about
+  520 ms and some were refused.
+
+Not measured: the URL Rewrite module and ARR themselves (not on the runners), PHP before 7.4.11, 2 CPUs or fewer, more
+than 4 CPUs, a remote AppSec, and several worker processes under load.
+
+With the default `appsec_timeout_ms` of 200, a harmless 60 KB JSON body as `text/plain` was refused in some runs, because
+AppSec took 240 to 260 ms on these runners. Run with `log_only: true` first and
+[set the timeout](limits.md#timeouts-and-body-size) for your server.
+
 
 ### Port guard probe on Windows Server 2022 and 2025
 

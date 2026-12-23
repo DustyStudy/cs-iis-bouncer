@@ -12,8 +12,8 @@ component for IIS. It gives IIS and classic ASP.NET (.NET Framework) servers tha
 front of them CrowdSec's virtual-patching rules.
 
 **Status: v0.5.0.** Security-reviewed. Every PR that changes the module, scripts or test kit runs the live
-IIS + CrowdSec test on Windows Server 2022 and 2025. [Test results](docs/testing.md#live-test-results) say which parts of
-v0.5.0 have no live result yet. Read the [Limits](#limits) before you rely on it.
+IIS + CrowdSec test on Windows Server 2022 and 2025. [Test results](docs/testing.md#live-test-results) say what was
+not measured. Read the [Limits](#limits) before you rely on it.
 
 ## Contents
 
