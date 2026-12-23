@@ -403,10 +403,11 @@ public:
 
     AppsecGate(unsigned routines, unsigned cap) : routines_(routines), cap_(cap) {}
 
-    // The most places of one client: a quarter, or with AppSec on this machine as many as it has CPUs (cpus, 0 for
-    // another machine), so that one address many visitors share can use them all, within half of the places.
+    // The most places of one client: a quarter, or with AppSec on this machine half as many as it has CPUs (cpus, 0 for
+    // another machine), within half of the places. A slow call keeps a CPU busy, and near 100% CPU IIS adds no threads
+    // to its pool: the few it has then all wait for AppSec, and every other request waits for one of them (measured).
     static unsigned Cap(unsigned routines, unsigned cpus) {
-        return (std::max)({1u, routines / 4, (std::min)(cpus, routines / 2)});
+        return (std::max)(1u, cpus ? (std::min)(cpus, routines) / 2 : routines / 4);
     }
 
     // Late: no place by the deadline. Unreachable: neither, but no call reached AppSec meanwhile, or Abandon was called.

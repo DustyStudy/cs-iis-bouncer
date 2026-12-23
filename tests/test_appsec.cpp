@@ -742,8 +742,8 @@ static bool Drained(csb::AppsecGate& gate, DWORD ms) {
 }
 
 static void TestAppsecGate() {
-    CHECK(csb::AppsecGate::Cap(1, 8) == 1 && csb::AppsecGate::Cap(4, 8) == 2 && csb::AppsecGate::Cap(8, 2) == 2);
-    CHECK(csb::AppsecGate::Cap(32, 8) == 8 && csb::AppsecGate::Cap(32, 24) == 16 && csb::AppsecGate::Cap(32, 0) == 8);
+    CHECK(csb::AppsecGate::Cap(1, 8) == 1 && csb::AppsecGate::Cap(4, 8) == 2 && csb::AppsecGate::Cap(8, 2) == 1 && csb::AppsecGate::Cap(8, 4) == 2);
+    CHECK(csb::AppsecGate::Cap(32, 4) == 2 && csb::AppsecGate::Cap(32, 24) == 12 && csb::AppsecGate::Cap(8, 1) == 1 && csb::AppsecGate::Cap(32, 0) == 8);
     using Places = std::vector<std::unique_ptr<csb::AppsecPlace>>;
     auto takeAll = [](csb::AppsecGate& gate, const std::string& ip, Places* held) {
         unsigned n = 0;
@@ -1020,9 +1020,10 @@ static void TestAttacks() {
     // Its calls are never answered: it holds its own share only.
     CHECK(Attack("1 address, calls never answered", true, 1, 0, 4, false, 100).Late() <= 5);
     Attack("8 addresses, slow requests (stays open)", true, 8, 60, 4, false, 100);
-    // Ordinary traffic: 64 visitors behind one address (NAT) are refused no more often than without the gate.
-    const double before = Attack("64 visitors behind 1 address", false, 0, 0, 64, true, 1500).Late();
-    CHECK(Attack("64 visitors behind 1 address", true, 0, 0, 64, true, 1500).Late() <= before + 2);
+    // Ordinary traffic: 64 visitors behind one address (NAT) are refused no more often than without the gate. They keep
+    // this engine, which takes about ten times as long as AppSec for a small request, busy for half of its one place.
+    const double before = Attack("64 visitors behind 1 address", false, 0, 0, 64, true, 3000).Late();
+    CHECK(Attack("64 visitors behind 1 address", true, 0, 0, 64, true, 3000).Late() <= before + 2);
 }
 
 static void TestBodyLimitLog() {
