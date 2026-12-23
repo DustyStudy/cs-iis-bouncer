@@ -120,16 +120,17 @@ tests so far, is in [Testing](testing.md#live-test-results).
 - **Enough clients together can still make AppSec too slow for everyone.** AppSec works on `routines` requests at a time
   and queues the rest, also those nobody waits for any more. With [`appsec_routines`](how-it-works.md#sharing-appsec)
   set, one client gets only a part of these places. That does not cover:
-  - about `routines / 2` or more addresses that send slow requests at the same time: each looks like an ordinary
-    visitor;
+  - two or more addresses that send slow requests at the same time, with AppSec on this server (about four or more with
+    AppSec elsewhere): each looks like an ordinary visitor. With 4 CPUs and 4 routines, visitors then waited about 0.2 s
+    per request for two such addresses and 0.3 to 0.4 s for three, against 6 ms for one;
   - visitors who share the attacker's address (NAT, or a proxy missing from `trusted_proxies`): they share its places;
-  - fewer than 4 routines. With 1, CrowdSec's default, one client can hold the only place, and a request that AppSec
-    never answers holds it for about 33 s;
+  - 1 routine, CrowdSec's default: one client can hold the only place, most other visitors are then refused, and a request
+    that AppSec never answers holds it for about 33 s;
   - several worker processes (app pools, web gardens): each counts for itself;
   - out-of-band rules: they run after AppSec's answer on the same CPUs, and only CrowdSec could limit them;
   - a config without `appsec_routines`, or with 0: every client can fill AppSec. Event 1003 warns at each start.
 
-  Give CrowdSec 8 or more routines and enough CPU, set `appsec_routines` to that number divided by the number of
+  Give CrowdSec one routine per CPU, at least 4, set `appsec_routines` to that number divided by the number of
   protected worker processes, lower `max_body_bytes`, and limit request rates in front of the module (IIS Dynamic IP
   Restrictions, for example; behind a proxy use its proxy mode or the proxy's own limit; not tested with this module).
   More routines cost CrowdSec memory and start time; how much is not measured yet.

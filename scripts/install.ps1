@@ -1290,7 +1290,7 @@ if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli) -an
 
 # What the module's per-client share of AppSec rests on. CrowdSec's files are never edited here: more routines cost it memory and start time.
 $set = @(Get-ConfigValue $after 'appsec_routines')[-1]
-$want = [Math]::Max(8, [Math]::Min(4 * [Environment]::ProcessorCount, 32))
+$want = [Math]::Max(4, [Math]::Min([Environment]::ProcessorCount, 32))
 $raise = "add or raise 'routines: $want' in the 'source: appsec' part of CrowdSec's acquis.yaml, restart CrowdSec, set appsec_routines to the same number in $ConfigPath and rerun this script. More routines cost CrowdSec memory and start time"
 if (-not $routines -and -not [int]$set) { Write-Warning "appsec_routines is off, so one client that sends slow requests can delay AppSec for everyone: the number of AppSec's routines could not be read from CrowdSec's files on this server. Set appsec_routines in $ConfigPath to the 'routines' of your AppSec source (1 if it has none) and rerun this script." }
 elseif ($routines -and -not [int]$set) { Write-Warning "appsec_routines is off (0) in $ConfigPath, so one client that sends slow requests can delay AppSec for everyone. AppSec has $routines routine(s) now. Set it to $routines$(if ($routines -lt $want) { ", or better $raise" } else { ' and rerun this script' })." }

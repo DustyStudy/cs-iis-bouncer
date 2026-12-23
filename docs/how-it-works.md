@@ -112,9 +112,10 @@ AppSec works on as many requests at a time as its `routines` say (1 without that
 rest, also those the module gave up on. Without a limit, one client's slow requests make everybody else's time out.
 
 With `appsec_routines` set to that number, the module keeps at most so many calls in AppSec. One client (an IPv4 address
-or IPv6 /64) gets at most a quarter of these places; with AppSec on this server, as many as it has CPUs, but never more
-than half (always at least one). As with the body slots, a client's share shrinks as places run out, and one that holds
-none may take any free place.
+or IPv6 /64) gets at most a quarter of these places; with AppSec on this server, half of them or half as many as it has
+CPUs, whichever is less (always at least one). A slow call keeps a CPU busy, and IIS adds no threads while all CPUs are
+busy: everybody else would then wait for a thread. As with the body slots, a client's share shrinks as places run out,
+and one that holds none may take any free place.
 
 Other calls wait in the module, within their own deadline. A free place goes to the client that holds the fewest, then
 to the one that waited longest. A call that gets no place in time is a timeout (event 1002, `waited for AppSec, other
@@ -123,8 +124,8 @@ with it, at most about 33 s.
 
 install.ps1 reads `routines` of an AppSec on this server and writes `appsec_routines` into a new config, or into a kept
 one that has no such line. It never edits CrowdSec's files. It warns when the number is low or higher than AppSec's own,
-and suggests 4 per CPU, at least 8 and at most 32. That suggestion is not measured yet. Each worker process counts for
-itself: with several protected app pools, divide the number by theirs.
+and suggests one per CPU, at least 4 and at most 32. On a server with 4 CPUs, more than that made visitors wait longer
+when two or three clients attacked at once; other sizes were not measured. Each worker process counts for itself: with several protected app pools, divide the number by theirs.
 [What this does not cover](limits.md#concurrency-and-memory).
 
 ## When AppSec or the module fails

@@ -89,13 +89,13 @@ Append an AppSec listener to `C:\ProgramData\CrowdSec\config\acquis.yaml`:
 source: appsec
 listen_addr: 127.0.0.1:7422
 appsec_config: crowdsecurity/virtual-patching
-routines: 8
+routines: 4
 labels:
   type: appsec
 ```
 
 `routines` is how many requests AppSec inspects at once. Without it that is 1, and one slow request delays all others. As a
-start, use 4 per CPU, at least 8 and at most 32 (not measured yet; more cost memory).
+start, use one per CPU, at least 4 and at most 32 (measured with 4 CPUs only; more cost memory).
 
 Then restart CrowdSec:
 
