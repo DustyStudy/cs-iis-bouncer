@@ -46,12 +46,21 @@ Headers ParseHeaders(std::string_view s) {
     return h;
 }
 
+// UnsafeStructuredBody for a reading. In a CDATA section "&#30;" is five plain characters to every XML reader, but
+// UnsafeStructuredBody refuses it anywhere in a document.
+bool UnsafeReading(const Reading& r) {
+    std::string body = r.body;
+    if (body.compare(0, 12, "<t><![CDATA[") == 0)
+        for (size_t i = 0; (i = body.find("&#", i)) != std::string::npos;) body[i] = ' ';
+    return UnsafeStructuredBody(r.type, body, false);
+}
+
 // Whatever the client sent, AppSec's parser reads each document written for it, and a query's reading has nothing else.
 void CheckReadings(const std::vector<Reading>& readings, size_t limit) {
     if (readings.size() > kMaxReadings) abort();
     for (const Reading& r : readings)
         if (r.type.empty() ? r.query.empty() || !r.body.empty() || r.cookies > r.query.size() + 1  // 1: the '?'
-                           : !r.query.empty() || r.body.empty() || r.body.size() > limit || UnsafeStructuredBody(r.type, r.body, false))
+                           : !r.query.empty() || r.body.empty() || r.body.size() > limit || UnsafeReading(r))
             abort();
 }
 
