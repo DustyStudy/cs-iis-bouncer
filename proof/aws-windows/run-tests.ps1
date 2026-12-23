@@ -1129,11 +1129,12 @@ try {
         # Whether the CRS takes 25,991 '&' for an attack was not measured; 40f shows the module's part of 39v without it.
         Test-Req '39w' 'the same without the attack' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body '39w.txt' ($xmlLong -f 'sealed')) -Want 200 -Observe
         Test-Req '39x' 'SOAP with 60 KB of JSON in CDATA' '/Svc.asmx' POST @('Content-Type: text/xml; charset=utf-8', $soapAction) (New-Body '39x.txt' ($soap11 -f "<![CDATA[$(& $beacon 60000)]]>")) -Want 200 -Observe
-        foreach ($c in @('y', 'UTF-16 JSON as text/plain', 'saml2', 403), @('z', 'no FP: the same without the attack', 'ok', 200)) {
+        # Not as text/plain: there the CRS blocks the raw body for its NUL bytes (920270), attack or not.
+        foreach ($c in @('y', 'UTF-16 JSON as octet-stream', 'saml2', 403), @('z', 'no FP: the same without the attack', 'ok', 200)) {
             $wide = Join-Path $Bodies "39$($c[0]).txt"
             [IO.File]::WriteAllBytes($wide, [Text.Encoding]::Unicode.GetBytes("{`"VMwareSSOToken`":`"$($c[2])`"}"))
-            if ($c[3] -eq 403) { Test-Req '39y' $c[1] '/dcjson.ashx' POST @('Content-Type: text/plain') $wide -Want 403 -EventId 1000 -EventText 'reason=appsec' }
-            else { Test-Req '39z' $c[1] '/dcjson.ashx' POST @('Content-Type: text/plain') $wide -Want 200 -NoBlockEvent; Set-LastRow ($script:last.body -eq 'token=ok') "the page read '$($script:last.body)'" }
+            if ($c[3] -eq 403) { Test-Req '39y' $c[1] '/dcjson.ashx' POST @($octet) $wide -Want 403 -EventId 1000 -EventText 'reason=appsec' }
+            else { Test-Req '39z' $c[1] '/dcjson.ashx' POST @($octet) $wide -Want 200 -NoBlockEvent; Set-LastRow ($script:last.body -eq 'token=ok') "the page read '$($script:last.body)'" }
         }
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
         # The default timeout: what a slower call than that means for the largest ordinary ones.

@@ -89,9 +89,8 @@ tests so far, is in [Testing](testing.md#live-test-results).
   the hub's cookie rules decode first; a custom rule keyed to a cookie needs a `urldecode` transform. Known session and
   tracking cookies (`ASP.NET_SessionId`, `PHPSESSID`, `_ga` and so on) are not shown to AppSec as arguments, because
   the CRS blocks session names there. They are still in the `Cookie` header.
-  [How classic ASP and PHP read a cookie](how-it-works.md#repeated-names) was not tested on a real engine. Classic ASP's
-  way is taken from Microsoft's documentation and current PHP's from its source; that of PHP before 7.4.11 is not
-  confirmed. If an engine reads a cookie in another way, a rule can miss it.
+  [How classic ASP and PHP read a cookie](how-it-works.md#repeated-names) is confirmed by the live test on Windows
+  Server 2022 and 2025, but not for PHP before 7.4.11. If an engine reads a cookie in another way, a rule can miss it.
 - **AppSec stops reading a body after its `body_read_timeout`** (default 1 s) and inspects what arrived. An AppSec on
   this server gets a body of a few MiB well within that. With a remote or overloaded one, raise it, or the end of a
   large body may go uninspected.
