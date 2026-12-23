@@ -16,7 +16,7 @@ function Invoke-AsUser([scriptblock]$Code) {
     try {
         Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $name
         $si = New-Object Diagnostics.ProcessStartInfo "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe",
-            "-NoProfile -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("$Code")))"
+            '-NoProfile -Command "Invoke-Expression ([Console]::In.ReadToEnd())"'  # Windows takes 1024 characters at most with a user name
         $si.UseShellExecute = $false
         $si.WorkingDirectory = $env:windir  # the workspace may be closed to this user
         $si.RedirectStandardInput = $si.RedirectStandardOutput = $true
@@ -25,6 +25,7 @@ function Invoke-AsUser([scriptblock]$Code) {
         $si.Password = $password
         $si.LoadUserProfile = $true
         $p = [Diagnostics.Process]::Start($si)
+        $p.StandardInput.Write("$Code")
         $p.StandardInput.Close()
         $text = $p.StandardOutput.ReadToEndAsync()
         if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'the code did not end within 2 minutes' }
