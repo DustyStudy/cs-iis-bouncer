@@ -85,29 +85,40 @@ std::string LogUri(const std::string& uri, LogQuery mode);
 // Turns an absolute-form request target (http://host/path?q) into origin-form (/path?q).
 std::string ToOriginForm(const std::string& rawUrl);
 
-// The scripts whose way of reading arguments AppSec is shown besides ASP.NET's.
-enum Script : unsigned { kScriptAsp = 1, kScriptPhp = 2 };
+// The scripts whose way of reading arguments AppSec is shown besides ASP.NET Core's. Any of them also reads a cookie as
+// a parameter (Request.Params["x"], Request("x"), $_REQUEST). Net: System.Web.
+enum Script : unsigned { kScriptAsp = 1, kScriptPhp = 2, kScriptNet = 4 };
 
-// The Script bits of a cooked path: a segment ends in .asp or .php (any case).
+// The Script bits of a cooked path: a segment ends in .asp, .php or an ASP.NET handler's extension (any case).
 // shortcut: a default document or a rewritten URL ("/" run by index.php) has none, add a setting if rules need it there.
 unsigned ScriptOf(const std::string& cookedPath);
 
 struct RequestInfo {
     std::string ip, uri, host, verb, user_agent;
     int http_version = 11;  // major*10 + minor, as the AppSec protocol wants
-    unsigned script = 0;    // ScriptOf the cooked path
+    unsigned script = 0;    // ScriptOf the cooked path, and kScriptNet when System.Web is loaded in the worker
 };
+
+// One more AppSec call for a request, besides the primary one.
+struct Reading {
+    std::string query;       // replaces the request's query, without '?'; empty: the original
+    std::string body, type;  // replace the body and its Content-Type; type empty: the primary call's
+};
+constexpr size_t kMaxReadings = 8;  // per request
 
 // Builds the CRLF-terminated header block sent to AppSec: the X-Crowdsec-Appsec-* headers,
 // then the client's own headers minus hop-by-hop ones (one with an unusual value goes as X-Client-<name>) and any
 // spoofed X-Crowdsec-Appsec-*.
 // The block is 7-bit ASCII: control bytes are sent as a space and bytes >= 0x80 as %XX. A Content-Type that
 // ASP.NET reads as JSON or XML is sent as application/json or application/xml, the types AppSec parses.
-// formCopy: the body goes to AppSec as a form copy that carries the Request.Params pairs (see ParamsArgs).
-// bodyType: sent as the Content-Type instead of the client's when not empty (see SniffBodyType); AppSec must get the
-// client's own value in another call.
+// The query gets what applications read in it besides its pairs: joined values (see RepeatedArgs, ParamsArgs), other names
+// and, with any bit in r.script, the cookies as arguments (but known session and tracking ones); when that takes it over
+// AppSec's limit of 1000 arguments, ExtraReadings has the rest.
+// reading: one of ExtraReadings; its query goes as it is, its type instead of the client's Content-Type.
+// cookieBytes: how much of the block are cookies repeated in the query, which do not count for kFailClosedBytes: a small
+// request must not fail closed for the module's own copy of its Cookie header.
 std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey,
-                               bool formCopy = false, const std::string& bodyType = std::string());
+                               const Reading& reading = Reading(), size_t* cookieBytes = nullptr);
 
 // Makes a URI safe for AppSec's Go URL parser, which rejects a '%' not followed by two hex digits
 // (that failure would let the request through uninspected) and hides anything after '#':
@@ -129,25 +140,25 @@ std::string RepeatedArgs(std::string_view args);
 // "&name=v1,v2,v3" for each name given in more than one of query, form and the Cookie headers, or in more than one
 // cookie, the values in that order, else "". System.Web's Request.Params["name"] joins them so: "?id=1/*", a form
 // "id=*/union/*" and a cookie "id=*/select/*" read "1/*,*/union/*,*/select/*". Cookies go out %XX-encoded.
-// shortcut: server variables (also in Request.Params) are not joined, and a name only one cookie has is no argument to
-// AppSec, which sees it as a cookie: add those if rules on arguments must cover them. Multipart fields: see MultipartCopy.
+// Multipart fields: see MultipartCopy. shortcut: server variables (also in Request.Params) are not joined, their names are fixed.
 std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers);
 
-// The copy of a form body AppSec inspects: the body through EscapeStrayPercent (no '#' escape), then its
-// RepeatedArgs and the ParamsArgs of query (the raw query string), that copy and the Cookie headers. It
-// can be about 9x the body, more than AppSec's body limit lets through whole: returns false, out
-// untouched, when the copy would be longer than limit.
-// script: ScriptOf the cooked path; PHP's names and classic ASP's reading of a stray '%' are added for those only.
+// The copy of a form body AppSec inspects: the body through EscapeStrayPercent (no '#' escape), its RepeatedArgs, the
+// ParamsArgs of its names (query: the raw query string), and the other names ASP.NET Core and MVC bind and, for script
+// (ScriptOf the cooked path), PHP's and classic ASP's reading of a stray '%'. When all that takes it over AppSec's limit of
+// 1000 arguments or over limit, rest gets the form once more for each reading that did not fit, every name replaced by the
+// one read so. False, out untouched, when the body alone or one of those is over limit, or there are too many (or no rest).
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out,
-              unsigned script = 0);
+              unsigned script = 0, std::vector<Reading>* rest = nullptr);
 
 // The copy of a canonical multipart body (UnsafeMultipart false) AppSec inspects: ASP.NET joins repeated form
-// fields with ',' whatever the encoding, and AppSec keeps each multipart value apart, so the RepeatedArgs, the
-// names ASP.NET Core binds and the ParamsArgs of its form fields go in front of the body as extra parts (in
-// front, so a body cut short keeps them). *out stays empty when there is nothing to add. False when the copy would
-// be longer than limit, or a value from the query or a cookie holds the boundary and would split the copy.
+// fields with ',' whatever the encoding, and AppSec keeps each multipart value apart, so what FormCopy adds to a form goes
+// in front of the body as extra parts (in front, so a body cut short keeps them). *out stays empty when there is nothing to
+// add. What does not fit, or would split the copy (a query or cookie value with the boundary), goes to rest as forms of
+// all the fields. False when one of those is over limit or there are too many (or no rest).
 bool MultipartCopy(const std::string& contentType, std::string_view body, bool truncated, std::string_view query,
-                   const Headers& headers, size_t limit, std::string* out, unsigned script = 0);
+                   const Headers& headers, size_t limit, std::string* out, unsigned script = 0,
+                   std::vector<Reading>* rest = nullptr);
 
 // The copy of a strict JSON body AppSec inspects. Coraza makes no argument of a member whose value is {} or [], so
 // for {"password":{"$ne":{}}} no rule sees "$ne": such a member gets "name":"", in front of it (last wins in .NET's
@@ -157,13 +168,6 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 // False when the copy would be over limit.
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out);
 
-// One more AppSec call for a request, besides the primary one.
-struct Reading {
-    std::string query;       // replaces the request's query, without '?'; empty: the original
-    std::string body, type;  // replace the body and its Content-Type; type empty: the primary call's
-};
-constexpr size_t kMaxReadings = 8;  // per request
-
 // The copy of an XML body AppSec inspects, when UnsafeStructuredBody is false for it. InnerText and XElement.Value join an
 // element's text across its child elements ("<q>un<x/>ion</q>" is "union"), while AppSec keeps each piece apart: the joined
 // texts go in front of the body, as "<t>...</t>" (in front, as a cut body can end inside a comment), or into rest when the
@@ -172,13 +176,17 @@ constexpr size_t kMaxReadings = 8;  // per request
 bool XmlCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out,
              std::vector<Reading>* rest);
 
-// The calls that show AppSec what the primary one cannot, for the body as the client sent it (headers has its
-// Content-Type): a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy; any other body that starts as
-// XML under a type AppSec does not parse, cut or a form too, as a document of all its values, with internal entities
-// expanded and text joined as .NET's readers do. False, and no call, when that passes 8x the body or kMaxReadings, or its
-// DOCTYPE uses a parameter entity: a detection (form_copy).
+// All that AppSec is shown of the body, and of the query beyond BuildAppsecHeaders. body: the inspected part, bodyCut: it is
+// only a prefix; empty (also when compressed): the query's readings only. allow: the policy's Check bits.
+// copy: the body for the primary call, by its FormCopy, MultipartCopy, JsonCopy or XmlCopy; empty: as the client sent it.
+// out: one more call each, at most kMaxReadings:
+// - what did not fit into the primary call's query and copy;
+// - a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy;
+// - one that starts as XML: a document of all its values, with internal entities expanded and text joined as .NET's readers do.
+// False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body), or a DOCTYPE uses
+// a parameter entity. Then copy is empty and out has the query's readings only, to send when the detection is allowed.
 bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
-                   std::vector<Reading>* out);
+                   unsigned allow, std::string* copy, std::vector<Reading>* out);
 
 // The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
 // make AppSec work much more than for a max_body_bytes body (its time grows with the bytes, ~1-5 ms per KB

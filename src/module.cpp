@@ -850,11 +850,9 @@ private:
         if (sentLen <= csb::kFailClosedBytes) slot.reset();
         // In log_only a locally refused request goes on, so AppSec still sees it, as sent: its rules may match too.
         const bool ask = !localReject || pol.log_only;
-        // A multipart copy leaves the query's and cookies' own joins to the URI (MultipartCopy).
-        const bool formCopy = urlencoded && !form.empty();
         std::string cookedUri;
         std::string appsecHeaders;
-        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key, formCopy);
+        if (ask) appsecHeaders = csb::BuildAppsecHeaders(ri, headers, g_cfg.api_key);
         // What AppSec is sent (or would be, if skipped): past kFailClosedBytes a failure blocks (FailureBlocks).
         size_t appsecBytes = appsecHeaders.size() + sentLen;
         *sentBytes = (std::max)(*sentBytes, appsecBytes);
@@ -889,7 +887,7 @@ private:
                     cookedUri = rc.uri;
                 }
                 std::string cookedHeaders =
-                    csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, formCopy, retyped ? bodyType : std::string());
+                    csb::BuildAppsecHeaders(rc, headers, g_cfg.api_key, {"", "", retyped ? bodyType : std::string()});
                 const DWORD len = retyped ? static_cast<DWORD>(typed.size()) : inspectLen;
                 appsecBytes = (std::max)(appsecBytes, cookedHeaders.size() + size_t{len});
                 *sentBytes = (std::max)(*sentBytes, appsecBytes);

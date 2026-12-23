@@ -46,11 +46,13 @@ Headers ParseHeaders(std::string_view s) {
     return h;
 }
 
-// Whatever the client sent, AppSec's parser reads each document written for it.
+// Whatever the client sent, AppSec's parser reads each document written for it, and a query's reading has nothing else.
 void CheckReadings(const std::vector<Reading>& readings, size_t limit) {
     if (readings.size() > kMaxReadings) abort();
     for (const Reading& r : readings)
-        if (r.type.empty() || r.body.empty() || r.body.size() > limit || UnsafeStructuredBody(r.type, r.body, false)) abort();
+        if (r.type.empty() ? r.query.empty() || !r.body.empty()
+                           : !r.query.empty() || r.body.empty() || r.body.size() > limit || UnsafeStructuredBody(r.type, r.body, false))
+            abort();
 }
 
 void Run(uint8_t sel, std::string_view d) {
@@ -75,7 +77,9 @@ void Run(uint8_t sel, std::string_view d) {
         }
         auto [key, headers] = Split(rest, "\n");
         r.script = ScriptOf(r.uri);
-        const std::string block = BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key));
+        size_t cookies = 0;
+        const std::string block = BuildAppsecHeaders(r, ParseHeaders(headers), std::string(key), Reading(), &cookies);
+        if (cookies > block.size()) abort();
         for (size_t i = 0; i < block.size(); ++i) {  // whole CRLF lines of printable ASCII and tabs
             const unsigned char c = static_cast<unsigned char>(block[i]);
             if (c == '\r' ? block.compare(i, 2, "\r\n") != 0 : c == '\n' ? i == 0 || block[i - 1] != '\r' : (c < 0x20 && c != '\t') || c >= 0x7F) abort();
@@ -132,7 +136,11 @@ void Run(uint8_t sel, std::string_view d) {
         std::string out;
         // The module's limit for a max_body_bytes of the form's size: an ordinary form fits, a crafted one may not.
         size_t limit = FormCopyLimit(static_cast<unsigned>(form.size()));
-        if (FormCopy(form, query, ParseHeaders(headers), limit, &out, sel & 0x80 ? kScriptAsp | kScriptPhp : 0) && out.size() > limit) abort();
+        std::vector<Reading> more;
+        if (FormCopy(form, query, ParseHeaders(headers), limit, &out, sel & 0x80 ? kScriptAsp | kScriptPhp : 0, &more)) {
+            if (out.size() > limit) abort();
+            CheckReadings(more, limit);
+        }
         break;
     }
     case kMultipartCopy: {  // query NUL headers NUL Content-Type NUL body; bit 0x80: truncated
@@ -140,8 +148,10 @@ void Run(uint8_t sel, std::string_view d) {
         auto [headers, rest2] = Split(rest, std::string_view("\0", 1));
         auto [ct, body] = Split(rest2, std::string_view("\0", 1));
         std::string out;
+        std::vector<Reading> more;
         size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
-        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out, headers.size() % 4);
+        bool ok = MultipartCopy(std::string(ct), body, (sel & 0x80) != 0, query, ParseHeaders(headers), limit, &out, headers.size() % 4, &more);
+        if (ok) CheckReadings(more, limit);
         // A copy is within the limit and is extra parts, then the untouched body.
         if (!ok && !out.empty()) abort();
         if (!out.empty() && (out.size() > limit || std::string_view(out).substr(out.size() - body.size()) != body)) abort();
@@ -203,11 +213,20 @@ void Run(uint8_t sel, std::string_view d) {
         CheckReadings(rest, limit);
         break;
     }
-    case kExtraReadings: {  // Content-Type LF body; bit 0x80: cut
-        auto [ct, body] = Split(d, "\n");
+    case kExtraReadings: {  // Content-Type LF query LF Cookie LF body; bit 0x80: cut
+        auto [ct, rest] = Split(d, "\n");
+        auto [query, rest2] = Split(rest, "\n");
+        auto [cookie, body] = Split(rest2, "\n");
+        RequestInfo r;
+        r.uri = "/a?" + std::string(query);
+        r.script = static_cast<unsigned>(query.size() % 8);
+        std::string copy;
         std::vector<Reading> out;
         const size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
-        if (!ExtraReadings(RequestInfo(), {{"Content-Type", std::string(ct)}}, body, (sel & 0x80) != 0, limit, &out) && !out.empty()) abort();
+        const Headers h = {{"Content-Type", std::string(ct)}, {"Cookie", std::string(cookie)}};
+        const bool ok = ExtraReadings(r, h, body, (sel & 0x80) != 0, limit, static_cast<unsigned>(cookie.size()), &copy, &out);
+        if (copy.size() > limit + 3) abort();  // 3: a completed XML tag
+        if (!ok && (!copy.empty() || std::any_of(out.begin(), out.end(), [](const Reading& x) { return !x.type.empty(); }))) abort();
         CheckReadings(out, limit);
         break;
     }

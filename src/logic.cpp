@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <random>
 #include <set>
@@ -18,8 +19,8 @@ namespace csb {
 namespace {
 
 // Defined with the other argument helpers below.
-std::string AliasArgs(std::string_view raw, std::string_view args, unsigned script, bool escapeHash, std::string_view params,
-                      std::string* optional);
+std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned script, std::vector<std::string>* rest,
+                      size_t* jarBytes);
 std::string GoLower(std::string_view s);
 std::string OrdinalUpper(std::string_view s);
 bool UnicodeWs(std::string_view s);
@@ -568,8 +569,8 @@ std::string ToOriginForm(const std::string& raw) {
     return raw;
 }
 
-std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey, bool formCopy,
-                               const std::string& bodyType) {
+std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, const std::string& apiKey,
+                               const Reading& reading, size_t* cookieBytes) {
     std::string b;
     auto add = [&b](const char* name, const std::string& value) {
         b += name;
@@ -583,17 +584,13 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     size_t slashes = uri.find_first_not_of('/');
     if (slashes == std::string::npos) slashes = uri.size();
     if (slashes > 1) uri.erase(0, slashes - 1);
-    const std::string raw = uri;
-    uri = EscapeStrayPercent(uri);
-    const size_t q = uri.find('?');
-    auto queryOf = [](const std::string& u) { return std::string_view(u).substr(std::min(u.find('?'), u.size() - 1) + 1); };
-    const std::string_view query = queryOf(uri);
-    // With a form copy, the full Params join (form values included) is there.
-    const std::string params = formCopy ? std::string() : ParamsArgs(query, {}, original);
-    std::string optional, extra = AliasArgs(queryOf(raw), query, r.script, true, params, &optional);
-    extra += optional + params;
-    if (q == std::string::npos && !extra.empty()) extra[0] = '?';  // cookies alone
-    uri += extra;
+    const size_t q = std::min(uri.find('?'), uri.size());
+    std::vector<std::string> rest;  // ExtraReadings has them
+    size_t jar = 0;
+    const std::string query = reading.query.empty() ? QueryCopy(std::string_view(uri).substr(std::min(q + 1, uri.size())), original, r.script, &rest, &jar)
+                                                    : reading.query;
+    if (cookieBytes) *cookieBytes = jar;
+    uri = EscapeStrayPercent(uri.substr(0, q)) + (q < uri.size() || !query.empty() ? "?" : "") + query;
     add("X-Crowdsec-Appsec-Uri", uri);
     add("X-Crowdsec-Appsec-Host", r.host);
     add("X-Crowdsec-Appsec-Verb", r.verb);
@@ -611,7 +608,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         std::string name = Lower(h.first);
         if (!IsToken(h.first)) continue;
         if (StartsWithI(name, "x-crowdsec-appsec-")) continue;  // client must not set our verdict inputs
-        bool skipped = !bodyType.empty() && name == "content-type";
+        bool skipped = !reading.type.empty() && name == "content-type";
         for (const char* s : skip) skipped |= (name == s);
         if (skipped) continue;
         if (std::find(std::begin(hop), std::end(hop), name) != std::end(hop)) {
@@ -622,7 +619,7 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
         // Content-Type), so AppSec must see it too, with spaces for the control bytes AppSec would reject.
         b += h.first + ": " + HeaderValue(name == "content-type" ? AppsecContentType(h.second) : h.second) + "\r\n";
     }
-    if (!bodyType.empty()) add("Content-Type", bodyType);
+    if (!reading.type.empty()) add("Content-Type", reading.type);
     return b;
 }
 
@@ -733,10 +730,15 @@ std::string PercentEncodePath(const std::string& utf8) {
     return out;
 }
 
-bool PathSpellings(const std::string& cooked, std::vector<std::string>* out) {
+// True for a lower-case path segment that System.Web runs.
+static bool NetHandler(const std::string& seg) {
     static const char* const kExt[] = {".aspx", ".asmx", ".ashx", ".axd", ".svc", ".cshtml", ".vbhtml", ".rem", ".soap",
-                                         ".cshtm", ".vbhtm", ".xamlx", ".xoml", ".rules",  // Web Pages, WF/WCF activation
-                                         ".php", ".asp",    // PHP over FastCGI, classic ASP: same PATH_INFO split
+                                         ".cshtm", ".vbhtm", ".xamlx", ".xoml", ".rules"};  // Web Pages, WF/WCF activation
+    return std::any_of(std::begin(kExt), std::end(kExt), [&seg](const char* x) { return EndsWith(seg, x); });
+}
+
+bool PathSpellings(const std::string& cooked, std::vector<std::string>* out) {
+    static const char* const kExt[] = {".php", ".asp",    // PHP over FastCGI, classic ASP: same PATH_INFO split
                                          ".dll", ".exe", ".cfm", ".cfc", ".cfml"};  // ISAPI, CGI, ColdFusion
     const size_t kMax = 5;  // each one is an AppSec call
     const std::string plain = WithoutCookieless(cooked);
@@ -747,7 +749,7 @@ bool PathSpellings(const std::string& cooked, std::vector<std::string>* out) {
         // The last segment has nothing after it.
         for (size_t b = 0, e; (e = p->find('/', b)) != std::string::npos; b = e + 1) {
             const std::string seg = Lower(p->substr(b, e - b));
-            if (std::none_of(std::begin(kExt), std::end(kExt), [&seg](const char* x) { return EndsWith(seg, x); })) continue;
+            if (!NetHandler(seg) && std::none_of(std::begin(kExt), std::end(kExt), [&seg](const char* x) { return EndsWith(seg, x); })) continue;
             const std::string cut = p->substr(0, e);
             if (std::find(out->begin(), out->end(), cut) != out->end()) continue;
             if (out->size() == kMax) return false;
@@ -762,7 +764,8 @@ unsigned ScriptOf(const std::string& cooked) {
     for (size_t b = 0, e; b < cooked.size(); b = e + 1) {
         e = std::min(cooked.find('/', b), cooked.size());
         const std::string seg = Lower(cooked.substr(b, e - b));
-        script |= (EndsWith(seg, ".asp") ? kScriptAsp : 0) | (EndsWith(seg, ".php") ? kScriptPhp : 0);
+        script |= (EndsWith(seg, ".asp") ? kScriptAsp : 0) | (EndsWith(seg, ".php") ? kScriptPhp : 0) |
+                  (NetHandler(seg) ? kScriptNet : 0);
     }
     return script;
 }
@@ -1093,89 +1096,138 @@ std::string CanonicalNames(std::string_view args) {
     return out;
 }
 
+constexpr size_t kMaxArgs = 1000;  // SecArgumentsLimit: AppSec blocks a query or a form with more
+
+size_t Pairs(std::string_view extra) { return static_cast<size_t>(std::count(extra.begin(), extra.end(), '&')); }
+
+// Calls f(pair, its offset) for each pair of args that is not empty.
+template <class F>
+void EachPair(std::string_view args, F f) {
+    for (size_t b = 0, e; b < args.size(); b = e + 1) {
+        e = std::min(args.find('&', b), args.size());
+        if (e > b) f(args.substr(b, e - b), b);
+    }
+}
+
+// True for the name of the pair that makes MVC bind "ids[k]" with any k to ids.
+bool IndexName(const std::string& name) {
+    const std::string l = Lower(name);
+    return l == "index" || EndsWith(l, ".index") || EndsWith(l, "[index]");
+}
+
+bool HasIndex(std::string_view args) {
+    bool found = false;
+    EachPair(args, [&](std::string_view pair, size_t) { found = found || IndexName(DecodeName(ArgAt(pair, 0).name)); });
+    return found;
+}
+
 // ASP.NET Core MVC's jQuery value providers (form and query, on by default) read "x[]" as x and "x[f]" as x.f
 // ("[]" dropped, "[f]" with f not starting with a digit as ".f", "[0]" kept); a leading "." is the top level
-// (so "[jk]" binds jk). "&name=v" with that name for each pair it changes, so rules keyed on the name see it.
-// *indexed gets the names that keep an index, and those with the indexes left out: MVC binds "ids[0]" as an element of
-// ids and "items[0].cmd" as an element's cmd, and with a pair "ids.index=k" also "ids[k]": the name without its "[f]"s.
-// That pair can be in the other of query and form, so only nested names ("x[a][b]", mostly jQuery's) need one in args.
-std::string JQueryArgs(std::string_view args, std::string* indexed) {
-    std::string out;
-    auto each = [args](auto f) {
-        for (size_t b = 0; b <= args.size(); b = std::min(args.find('&', b), args.size()) + 1) {
-            const Arg a = ArgAt(args, b);
-            if (a.named) f(DecodeName(a.name), a.value);
-        }
-    };
-    bool anyIndex = false;
-    each([&](const std::string& key, std::string_view) {
-        const std::string l = Lower(key);
-        anyIndex = anyIndex || l == "index" || EndsWith(l, ".index") || EndsWith(l, "[index]");
-    });
-    each([&](const std::string& key, std::string_view value) {
+// (so "[jk]" binds jk). MVC binds "ids[0]" as an element of ids and "items[0].cmd" as an element's cmd: the name without
+// its indexes; and with a pair "ids.index=k" also "ids[k]": the name without its "[f]"s. That pair can be in the other of
+// query and form: index, needed for nested names ("x[a][b]", mostly jQuery's) only. add gets args once for each of the
+// three, every name replaced by the one read so.
+template <class Add>
+void MvcViews(std::string_view args, bool index, Add add) {
+    std::string views[3];
+    bool any = false;
+    index = index || HasIndex(args);
+    EachPair(args, [&](std::string_view pair, size_t) {
+        const Arg a = ArgAt(pair, 0);
+        const std::string key = DecodeName(a.name);
         std::string mvc, flat, bare;
         size_t pos = 0, open = key.find('[');
-        if (open == std::string::npos) return;
         for (; open != std::string::npos; open = key.find('[', pos)) {
             const std::string text = key.substr(pos, open - pos);
             size_t close = key.find(']', open);
-            if (close == std::string::npos) return;  // ASP.NET Core refuses the request
+            if (close == std::string::npos) break;
             const std::string field = key.substr(open + 1, close - open - 1);
-            const bool index = !field.empty() && field[0] >= '0' && field[0] <= '9';
-            mvc += text + (index ? "[" + field + "]" : field.empty() ? "" : "." + field);
-            flat += text + (index || field.empty() ? "" : "." + field);
+            const bool digit = !field.empty() && field[0] >= '0' && field[0] <= '9';
+            mvc += text + (digit ? "[" + field + "]" : field.empty() ? "" : "." + field);
+            flat += text + (digit || field.empty() ? "" : "." + field);
             bare += text;
             pos = close + 1;
         }
+        if (open != std::string::npos) pos = 0;  // no ']': ASP.NET Core refuses the request
+        any = any || pos;
+        const std::string* use = &key;  // a reading that leaves no name keeps the one before it
+        std::string* to = views;
         for (std::string* name : {&mvc, &flat, &bare}) {
             *name += key.substr(pos);
             if (!name->empty() && (*name)[0] == '.') name->erase(0, 1);
-            if (name->empty() || *name == key || (name != &mvc && *name == mvc) || (name == &bare && (bare == flat || (!anyIndex && key.find("][") != std::string::npos)))) continue;
-            std::string& to = name == &mvc && mvc.find('[') == std::string::npos ? out : *indexed;
-            to += '&';
-            PctEncode(&to, *name);
-            to.append("=").append(value);
+            if (pos && !name->empty() && (name != &bare || index || key.find("][") == std::string::npos)) use = name;
+            if (!to->empty()) *to += '&';
+            if (*use == key) {
+                *to += pair;
+            } else {
+                PctEncode(to, *use);
+                to->append("=").append(a.value);
+            }
+            ++to;
         }
     });
-    return out;
+    if (!any) return;
+    for (std::string& view : views) add(std::move(view));
 }
 
-// "&name=v" for each pair whose name PHP changes: leading spaces dropped, cut at a NUL, ' ' and '.' before the first
+// args with the names PHP makes of them: leading spaces dropped, cut at a NUL, ' ' and '.' before the first
 // '[' as '_', an unclosed '[' too, and what follows a "[...]" but another one dropped.
-std::string PhpArgs(std::string_view args) {
+std::string PhpView(std::string_view args) {
     std::string out;
-    for (size_t b = 0; b <= args.size(); b = std::min(args.find('&', b), args.size()) + 1) {
-        const Arg a = ArgAt(args, b);
-        if (!a.named) continue;
+    EachPair(args, [&](std::string_view pair, size_t) {
+        const Arg a = ArgAt(pair, 0);
         const std::string key = DecodeName(a.name);
         std::string name = key.substr(std::min(key.find_first_not_of(' '), key.size()));
         name.resize(std::min(name.find('\0'), name.size()));
         size_t end = name.find('[');  // of what PHP keeps
-        if (end == 0 || name.empty()) continue;  // PHP drops the pair
         const bool array = end != std::string::npos && name.find(']', end) != std::string::npos;
         const size_t plain = array ? end : name.size();
+        const bool dropped = end == 0 || name.empty();  // by PHP
         for (size_t i = 0; i < plain; ++i)
             if (name[i] == ' ' || name[i] == '.' || i == end) name[i] = '_';
         if (array) {
             for (size_t close; end < name.size() && name[end] == '[' && (close = name.find(']', end)) != std::string::npos;) end = close + 1;
             name.resize(end);
         }
-        if (name == key) continue;
-        out += '&';
+        if (!out.empty()) out += '&';
+        if (dropped || name == key) {
+            out += pair;
+            return;
+        }
         PctEncode(&out, name);
         out.append("=").append(a.value);
-    }
+    });
     return out;
 }
 
-// "&name=v1,v2" for each name given more than once in all parts, when it is in more than one part or in a part whose
-// bit is in own. The pairs without '=' count as one name, joined as "&=v1,v2" (into *nameless when given).
+// Cookies no application reads as a parameter: session ids, on whose names CRS 943110 and 943120 block an argument, and
+// those of common trackers, which CRS leaves out of its cookie rules.
+bool KnownCookie(const std::string& decoded) {
+    static const char* const kNames[] = {
+        "asp.net_sessionid", ".aspxauth", "__requestverificationtoken", "jsessionid", "jservsession", "jwsession",
+        "zend_session_id", "phpsession", "phpsessid", "play_session", "weblogicsession", "wlsession", "rack.session",
+        "laravel_session", "next-auth.session-token", "__secure-next-auth.session-token", "__host-next-auth.session-token",
+        "meteor_login_token", "sessionid", "session_id", "session-id", "sails.sid", "shiny-token", "_session_id",
+        "_flask_session", "_rails_session", "cfid", "cfsid", "cftoken", "connect.sid", "cakephp", "ci_session", "koa.sess",
+        "koa:sess", "_ga", "_gid", "fccdcf", "fcnec", "__eoi", "__gads", "__gpi", "_awl", "_clck", "_clsk", "sharedid"};
+    const std::string name = Lower(decoded);
+    for (const char* prefix : {".aspnet", "aspsessionid", "fedauth", "arraffinity", "_ga_", "__utm", "_pk_", "pbjs-"})
+        if (name.compare(0, strlen(prefix), prefix) == 0) return true;
+    return std::any_of(std::begin(kNames), std::end(kNames), [&name](const char* k) { return name == k; });
+}
+
+// "&name=v1,v2" for each name given more than once in all parts (argument lists; the third holds the cookies), when it is
+// in more than one part and one of them is in mine (bits), or in a single one that is in own. The pairs without '=' count
+// as one name, joined as "&=v1,v2".
 // Go's lower case and .NET's OrdinalIgnoreCase make different names equal (U+0130 and i): then the joins of both.
-std::string JoinRepeated(const std::vector<std::string_view>& parts, unsigned own, std::string* nameless = nullptr) {
-    std::string go, net;
+// joined: gets the offsets of the joined pairs that are in the part mine. jar: gets the names only cookies have instead,
+// with singles also those given once, but for KnownCookie.
+std::string JoinRepeated(const std::vector<std::string_view>& parts, unsigned own, unsigned mine,
+                         std::vector<size_t>* joined = nullptr, std::string* jar = nullptr, bool singles = false) {
+    std::string go, net, goJar, netJar;
     bool high = false;  // some name is not ASCII: only then can the two differ
-    auto joinInto = [&](std::string* to) {
-        return [&, to](size_t count, const auto& nth) {
+    auto joinInto = [&](std::string* to, std::string* toJar) {
+        return [&, to, toJar](size_t count, const auto& nth) {
             const Arg first = nth(0).first;
             unsigned in = 0;
             size_t filled = 0;
@@ -1184,15 +1236,19 @@ std::string JoinRepeated(const std::vector<std::string_view>& parts, unsigned ow
                 in |= 1u << a.second;
                 filled += !a.first.value.empty();
             }
-            if (!(in & own) && (in & (in - 1)) == 0) return;
+            if (!(in & (in & (in - 1) ? mine : own))) return;
+            if (count == 1 && KnownCookie(DecodeName(first.name))) return;
             if (!first.named && (filled < 2 || to == &net)) return;  // "a=1&&b=2&" holds two empty ones
-            std::string& out = !first.named && nameless ? *nameless : *to;
+            std::string& out = jar && in == 4 ? *toJar : *to;
             out += '&';
             out += first.name;
             out += '=';
             for (size_t i = 0; i < count; ++i) {
+                const auto a = nth(i);
                 if (i) out += ',';
-                out += nth(i).first.value;
+                out += a.first.value;
+                if (joined && (1u << a.second & mine))
+                    joined->push_back((a.first.named ? a.first.name : a.first.value).data() - parts[a.second].data());
             }
         };
     };
@@ -1202,15 +1258,20 @@ std::string JoinRepeated(const std::vector<std::string_view>& parts, unsigned ow
         high = high || std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; });
         return fold(name);
     };
-    EachRepeated(parts, 2, [&](const Arg& a) { return key(a, GoLower); }, joinInto(&go));
-    if (!high) return go;
-    EachRepeated(parts, 2, [&](const Arg& a) { return key(a, OrdinalUpper); }, joinInto(&net));
-    return go + NewPairs(net, go);
+    const size_t min = singles ? 1 : 2;
+    EachRepeated(parts, min, [&](const Arg& a) { return key(a, GoLower); }, joinInto(&go, &goJar));
+    if (high) {
+        EachRepeated(parts, min, [&](const Arg& a) { return key(a, OrdinalUpper); }, joinInto(&net, &netJar));
+        go += NewPairs(net, go);
+        goJar += NewPairs(netJar, goJar);
+    }
+    if (jar) *jar = goJar;
+    return go;
 }
 
-// See ParamsArgs. fieldsOnly: leaves out the names only cookies repeat, whose join is in the URI.
-std::string JoinParams(std::string_view query, std::string_view form, const Headers& headers, bool fieldsOnly,
-                       std::string* nameless = nullptr) {
+// See ParamsArgs; own to singles: see JoinRepeated.
+std::string JoinParams(std::string_view query, std::string_view form, const Headers& headers, unsigned own, unsigned mine,
+                       std::vector<size_t>* joined = nullptr, std::string* jar = nullptr, bool singles = false) {
     // System.Web's cookies: split on ';', trimmed, the name before the first '=', neither part URL-decoded.
     // They go to AppSec %XX-encoded, so it decodes them back to the bytes the application reads.
     // Trimmed of the whitespace .NET's Trim removes; loose: of any control or non-ASCII byte, as it reads them in a
@@ -1229,7 +1290,7 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
         while (size_t n = ws(false)) s.remove_suffix(n);
         return s;
     };
-    auto jar = [&](bool loose) {
+    auto cookies = [&](bool loose) {
         std::string out;
         for (const auto& h : headers) {
             if (Lower(h.first) != "cookie") continue;
@@ -1247,85 +1308,146 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
         }
         return out;
     };
-    const unsigned own = fieldsOnly ? 0 : 4;  // the cookies
-    const std::string strict = jar(false), loose = jar(true);
-    const std::string out = JoinRepeated({query, form, strict}, own, nameless);
+    const std::string strict = cookies(false), loose = cookies(true);
+    std::string out = JoinRepeated({query, form, strict}, own, mine, joined, jar, singles);
     if (loose == strict) return out;
-    std::string again;
-    return out + NewPairs(JoinRepeated({query, form, loose}, own, &again), out);
+    std::string looseJar;
+    out += NewPairs(JoinRepeated({query, form, loose}, own, mine, joined, jar ? &looseJar : nullptr, singles), out);
+    if (jar) *jar += NewPairs(looseJar, *jar);
+    return out;
 }
 
-size_t Pairs(std::string_view extra) { return static_cast<size_t>(std::count(extra.begin(), extra.end(), '&')); }
+// An argument list for AppSec with what applications read in it besides its pairs one by one.
+struct ArgList {
+    std::string args;                // as sent, but readable to AppSec
+    std::string joins;               // "&name=v1,v2" for each name of args given more than once, here or in another part
+    std::vector<size_t> joined;      // the offsets in args of the pairs with such a name
+    std::vector<std::string> views;  // the whole list once more for each other way to read its names
+};
 
-// The aliases ("&name=v...") for a request with have other arguments: each apart, or, when AppSec's limit of 1000
-// would refuse the request for them, one per name with its values joined, then without the names that keep an index, or
-// none (all: every name, also over the limit).
-// shortcut: padding to about 1000 arguments hides them from AppSec, refuse such requests if a rule must have them.
-std::string FitAliases(const std::string& aliases, size_t have, bool all = false) {
-    auto fits = [have](const std::string& s) { return have + Pairs(s) <= 1000; };
-    if (aliases.empty() || fits(aliases)) return aliases;
-    std::string joined, plain;
-    EachRepeated({std::string_view(aliases).substr(1)}, 1, [](const Arg& a) { return GoLower(DecodeName(a.name)); },
-                 [&](size_t count, const auto& nth) {
-                     const size_t at = joined.size();
-                     joined.append("&").append(nth(0).first.name).append("=");
-                     for (size_t i = 0; i < count; ++i) joined.append(i ? "," : "").append(nth(i).first.value);
-                     if (nth(0).first.name.find("%5B") == std::string_view::npos) plain.append(joined, at);
-                 });
-    return all || fits(joined) ? joined : fits(plain) ? plain : std::string();
+// "&pair" for each pair of args but those at the offsets in joined.
+std::string Without(std::string_view args, std::vector<size_t> joined) {
+    std::sort(joined.begin(), joined.end());
+    std::string out;
+    EachPair(args, [&](std::string_view pair, size_t at) {
+        if (!std::binary_search(joined.begin(), joined.end(), at)) out.append("&").append(pair);
+    });
+    return out;
 }
 
-// What applications read in args (raw before EscapeStrayPercent) besides its pairs one by one: repeated names joined,
-// the names MVC and, for its scripts (see ScriptOf), PHP bind, and for classic ASP the pairs without the stray '%' it
-// drops ("%S%E%LECT"). *optional gets what is no reason to refuse a copy over its limit; what it already holds and
-// params (ParamsArgs) go to AppSec too and count towards its argument limit.
-std::string AliasArgs(std::string_view raw, std::string_view args, unsigned script, bool escapeHash, std::string_view params,
-                      std::string* optional) {
-    std::string indexed;
-    std::string out = JoinRepeated({args}, 1, optional);
-    const size_t have = Pairs(args) + 1 + Pairs(params) + Pairs(*optional);
-    out += FitAliases(JQueryArgs(args, &indexed), have + Pairs(out), true);
+// Fills views: MVC's names and, for its scripts (see ScriptOf), PHP's, and for classic ASP the pairs without the stray
+// '%' it drops ("%S%E%LECT"). raw: args before EscapeStrayPercent. index: see MvcViews.
+void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash, bool index, size_t limit) {
+    auto add = [a](std::string v) {
+        if (!NewPairs(v, a->args).empty() && std::find(a->views.begin(), a->views.end(), v) == a->views.end())
+            a->views.push_back(std::move(v));
+    };
+    MvcViews(a->args, index, add);
     if (script & kScriptAsp) {
         const std::string asp = EscapePercent(raw, escapeHash, "");
-        if (asp != args) out += NewPairs(asp + RepeatedArgs(asp), std::string(args) + out);
+        std::vector<size_t> joined;
+        const std::string joins = asp == a->args ? std::string() : JoinRepeated({asp}, 1, 1, &joined);
+        if (Pairs(asp) + Pairs(joins) < kMaxArgs && joins.size() <= limit - (std::min)(limit, asp.size())) {
+            add(asp + joins);
+        } else {
+            add(asp);
+            add(Without(asp, joined) + joins);
+        }
     }
     if (script & kScriptPhp) {
-        const std::string php = PhpArgs(args);
-        out += FitAliases(php + JQueryArgs(php, &indexed), have + Pairs(out));
+        const std::string php = PhpView(a->args);
+        add(php);
+        MvcViews(php, index, add);
     }
-    *optional += FitAliases(indexed, have + Pairs(out));
+}
+
+// Shares out what AppSec is shown of a list. All of it goes with the primary call when that fits (use(extra) is false when
+// args with extra does not). Else what does not fit goes to rest, for one more call each, as complete lists: a rule on two
+// arguments sees both under the names one framework reads, however many others pad the request. Such a list has no more
+// pairs than the client sent. jar: the pairs of names only cookies have.
+// shortcut: over 1000 with those, they are cut into several lists, where a rule on two of them can miss; browsers keep fewer.
+template <class Use>
+bool ShareOut(const ArgList& a, const std::string& jar, Use use, std::vector<std::string>* rest) {
+    std::string all = a.joins + jar;
+    for (const std::string& view : a.views) all += NewPairs(view, a.args + all);
+    if (use(all)) return true;
+    *rest = a.views;
+    if (use(a.joins + jar)) return true;
+    std::string list = Without(a.args, a.joined) + a.joins;  // each repeated name once
+    size_t n = Pairs(list);
+    EachPair(jar, [&](std::string_view pair, size_t) {
+        if (n >= kMaxArgs) {
+            rest->push_back(std::move(list));
+            list.clear();
+            n = 0;
+        }
+        list.append("&").append(pair);
+        ++n;
+    });
+    rest->push_back(std::move(list));
+    return (!jar.empty() && use(a.joins)) || use(std::string());
+}
+
+std::string_view NoAmp(std::string_view list) { return list.substr(list.substr(0, 1) == "&" ? 1 : 0); }
+
+// The query (raw, without '?') for the primary call; rest gets the lists for more calls, see ShareOut. *jarBytes: how much
+// of the query are names only cookies have.
+std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned script, std::vector<std::string>* rest,
+                      size_t* jarBytes) {
+    ArgList a;
+    a.args = EscapeStrayPercent(raw);
+    std::string jar, out;
+    a.joins = JoinRepeated({a.args}, 1, 1, &a.joined);
+    a.joins += JoinParams(a.args, {}, headers, 4, 1, &a.joined, &jar, script != 0);
+    AddViews(&a, raw, script, true, false, std::string::npos);
+    ShareOut(a, jar, [&](const std::string& extra) {
+        if (!extra.empty() && Pairs(a.args) + !a.args.empty() + Pairs(extra) > kMaxArgs) return false;
+        out = a.args + extra;
+        *jarBytes = extra.size() >= a.joins.size() + jar.size() ? jar.size() : 0;
+        return true;
+    }, rest);
+    if (a.args.empty()) out.erase(0, 1);
     return out;
+}
+
+// The lists as form bodies. False when one is over limit or they are too many.
+bool FormReadings(const std::vector<std::string>& lists, size_t limit, std::vector<Reading>* rest) {
+    if (lists.empty()) return true;
+    if (!rest || lists.size() > kMaxReadings) return false;
+    for (const std::string& list : lists) {
+        rest->push_back({"", CanonicalNames(NoAmp(list)), "application/x-www-form-urlencoded"});
+        if (rest->back().body.size() > limit) return false;
+    }
+    return true;
 }
 }  // namespace
 
-std::string RepeatedArgs(std::string_view args) { return JoinRepeated({args}, 1); }
+std::string RepeatedArgs(std::string_view args) { return JoinRepeated({args}, 1, 1); }
 
 std::string ParamsArgs(std::string_view query, std::string_view form, const Headers& headers) {
-    return JoinParams(query, form, headers, false);
+    return JoinParams(query, form, headers, 4, 7);
 }
 
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out,
-              unsigned script) {
-    std::string form = EscapeStrayPercent(body, false);
-    if (form.size() > limit) return false;  // checked after each step: each can add up to 3x
-    // Left out when the copy would be over the limit with it: a long text or JSON sent as a form ("curl -d @file") is
-    // one or more pairs without '=', and their join would double it; so can the aliases of a grid's indexed names.
-    // shortcut: padding to max_body_bytes hides those two from AppSec, refuse such bodies if a rule must have them.
-    std::string optional;
-    const std::string params = JoinParams(EscapeStrayPercent(query), form, headers, false, &optional);
-    if (params.size() > limit - form.size()) return false;
-    std::string extra = AliasArgs(body, form, script, false, params, &optional);
-    extra += params;
-    if (extra.size() > limit - form.size()) return false;
-    for (const std::string& opt : {optional, std::string()}) {
-        if (opt.size() > limit - form.size() - extra.size()) continue;
+              unsigned script, std::vector<Reading>* rest) {
+    ArgList a;
+    a.args = EscapeStrayPercent(body, false);
+    if (a.args.size() > limit) return false;  // it can be 3x the body
+    const std::string other = EscapeStrayPercent(query);
+    a.joins = JoinRepeated({a.args}, 1, 1, &a.joined);
+    a.joins += JoinParams(other, a.args, headers, 0, 2, &a.joined);
+    AddViews(&a, body, script, false, HasIndex(other), limit);
+    std::string copy;
+    std::vector<std::string> lists;
+    auto use = [&](const std::string& extra) {
+        if (!extra.empty() && (Pairs(a.args) + 1 + Pairs(extra) > kMaxArgs || extra.size() > limit - a.args.size())) return false;
         // One spelling per name: a name's first spelling (in the body) replaces its others, which can be longer.
-        std::string copy = CanonicalNames(form + extra + opt);
-        if (copy.size() > limit) continue;
-        *out = std::move(copy);
-        return true;
-    }
-    return false;
+        copy = CanonicalNames(a.args + extra);
+        return copy.size() <= limit;
+    };
+    if (!ShareOut(a, std::string(), use, &lists) || !FormReadings(lists, limit, rest)) return false;
+    *out = std::move(copy);
+    return true;
 }
 
 size_t FormCopyLimit(unsigned maxBodyBytes) {
@@ -1757,86 +1879,55 @@ bool UnsafeMultipart(const std::string& contentType, std::string_view body, bool
 }
 
 bool MultipartCopy(const std::string& contentType, std::string_view body, bool truncated, std::string_view query,
-                   const Headers& headers, size_t limit, std::string* out, unsigned script) {
+                   const Headers& headers, size_t limit, std::string* out, unsigned script, std::vector<Reading>* rest) {
     Fields fields;
     if (UnsafeMultipart(contentType, body, truncated, &fields) || fields.empty()) return true;
     std::string boundary;
     CanonicalContentType(Trim(contentType), &boundary);
     const std::string delim = "--" + boundary;
-    // As a form body, so the same joins apply; then each joined pair back into a part.
+    // As a form body, so the same joins and names apply; then each added pair back into a part.
     // Joined with the empty_file parts (ASP.NET Core) and without them (System.Web): a value put in one must not
     // split the join the other framework reads.
-    std::string form, classic;
+    ArgList a, classic;
     bool emptyFiles = false;
     auto add = [](std::string* to, const Field& f) {
         if (!to->empty()) *to += '&';
         PctEncode(to, f.name);
         *to += '=';
-        PctEncode(to, f.value);
+        for (char c : f.value)  // no more than needed, so that text in any language stays within the limit as a form too
+            *to += c == '%' ? "%25" : c == '&' ? "%26" : c == '+' ? "%2B" : std::string(1, c);
     };
     for (const Field& f : fields) {
-        add(&form, f);
+        add(&a.args, f);
         emptyFiles |= f.empty_file;
     }
     if (emptyFiles)
         for (const Field& f : fields)
-            if (!f.empty_file) add(&classic, f);
+            if (!f.empty_file) add(&classic.args, f);
     const std::string queryArgs = EscapeStrayPercent(query);
-    std::string parts;
-    size_t sentFields = fields.size();
-    auto append = [&](std::string_view extra, const std::set<std::string_view>& sent) {
-        for (size_t b = 1; b < extra.size();) {  // extra is empty or starts with '&'
-            size_t e = std::min(extra.find('&', b), extra.size());
-            std::string_view pair = extra.substr(b, e - b);
-            b = e + 1;
-            if (sent.count(pair)) continue;
-            size_t eq = pair.find('=');
-            std::string name = DecodeName(pair.substr(0, eq)), value = DecodeName(pair.substr(eq + 1));
-            // Only a name from the query and a cookie (never a field's) can hold these: that join is in the URI.
-            if (name.find_first_of("\"\\") != std::string::npos || HasCtl(name) || name.find('\t') != std::string::npos) continue;
-            if (value.find(delim) != std::string::npos || name.find(delim) != std::string::npos) return false;
-            parts += delim + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
-            ++sentFields;
-            if (body.size() > limit || parts.size() > limit - body.size()) return false;
-        }
-        return true;
-    };
-    // One join at a time, each checked against the limit: all at once cost 15x the body. Those FitAliases cuts go last.
-    for (int step = 0; step < 5; ++step) {
-        auto join = [&](const std::string& f) {
-            if (step == 0) return RepeatedArgs(f);
-            if (step == 2) return JoinParams(queryArgs, f, headers, true);
-            std::string indexed;
-            std::string names = JQueryArgs(f, &indexed);
-            if (step == 1) return FitAliases(names, sentFields, true);
-            names.clear();
-            if (script & kScriptPhp) {
-                const std::string php = PhpArgs(f);
-                names = php + JQueryArgs(php, &indexed);
-            }
-            return FitAliases(step == 3 ? names : indexed, sentFields);
-        };
-        const std::string all = join(form);
-        const size_t before = parts.size();
-        if (!append(all, {})) {
-            if (step < 4) return false;
-            parts.resize(before);  // as in FormCopy
-            break;
-        }
-        if (!emptyFiles) continue;
-        const std::string some = join(classic);
-        if (some == all) continue;
-        std::set<std::string_view> sent;  // browsers send filename="" for every empty file input: no pair twice
-        for (size_t b = 1; b < all.size();) {
-            size_t e = std::min(all.find('&', b), all.size());
-            sent.insert(std::string_view(all).substr(b, e - b));
-            b = e + 1;
-        }
-        if (!append(some, sent)) {
-            if (step < 4) return false;
-            parts.resize(before);
-        }
+    for (ArgList* l : {&a, &classic}) {
+        l->joins = JoinRepeated({l->args}, 1, 1, &l->joined);
+        l->joins += JoinParams(queryArgs, l->args, headers, 0, 2, &l->joined);
     }
+    a.joins += NewPairs(classic.joins, a.joins);
+    AddViews(&a, a.args, script, false, HasIndex(queryArgs), limit);
+    std::string parts;
+    const size_t room = limit - (std::min)(limit, body.size());
+    auto use = [&](const std::string& extra) {
+        bool fits = extra.empty() || fields.size() + Pairs(extra) <= kMaxArgs;
+        parts.clear();
+        EachPair(extra, [&](std::string_view pair, size_t) {
+            if (!fits) return;
+            const size_t eq = pair.find('=');
+            const std::string name = DecodeName(pair.substr(0, eq)), value = DecodeName(pair.substr(eq + 1));
+            parts += delim + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
+            // A pair that holds the boundary (from the query or a cookie) would split the copy.
+            fits = parts.size() <= room && value.find(delim) == std::string::npos && name.find(delim) == std::string::npos;
+        });
+        return fits;
+    };
+    std::vector<std::string> lists;
+    if (!ShareOut(a, std::string(), use, &lists) || !FormReadings(lists, limit, rest)) return false;
     if (!parts.empty()) out->assign(parts).append(body);
     return true;
 }
@@ -2793,32 +2884,66 @@ std::string SniffBodyType(const std::string& contentType, std::string_view* insp
     return type;
 }
 
-bool ExtraReadings(const RequestInfo&, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
-                   std::vector<Reading>* out) {
-    std::string contentType;
-    for (const auto& h : headers)
-        if (Lower(h.first) == "content-type") contentType = h.second;
-    out->clear();
-    bool ok = true;
+// The readings of a body under a type its content does not say.
+static bool TypedReadings(const std::string& contentType, std::string_view body, bool bodyCut, size_t limit, std::vector<Reading>* out) {
     std::string_view typed = body;
     const std::string type = bodyCut ? std::string() : SniffBodyType(contentType, &typed);
     if (!type.empty()) {
+        const size_t at = out->size();
         out->push_back({"", "", type});
         std::string copy;
-        ok = JsonCopy(type, typed, false, limit, &copy) && XmlCopy(type, typed, false, limit, &copy, out);
+        if (!JsonCopy(type, typed, false, limit, &copy) || !XmlCopy(type, typed, false, limit, &copy, out)) return false;
         if (copy.empty()) copy = typed;
-        out->front().body = std::move(copy);
-    } else {
-        const std::string sent = Trim(AppsecContentType(Trim(contentType)));
-        if (typed.substr(0, 3) == "\xEF\xBB\xBF") typed.remove_prefix(3);
-        const size_t i = typed.find_first_not_of(" \t\r\n");
-        if (i == std::string_view::npos || typed[i] != '<' || !XmlMarkup(typed, i) || IsXmlType(sent) ||
-            StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart"))
-            return true;
-        std::string values;
-        ok = XmlValues(typed, true, bodyCut).Write(&values) && XmlReadings(values, limit, out);
+        (*out)[at].body = std::move(copy);
+        return true;
     }
-    if (!ok) out->clear();
+    const std::string sent = Trim(AppsecContentType(Trim(contentType)));
+    if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart")) return true;
+    if (typed.substr(0, 3) == "\xEF\xBB\xBF") typed.remove_prefix(3);
+    const size_t i = typed.find_first_not_of(" \t\r\n");
+    if (i == std::string_view::npos || typed[i] != '<' || !XmlMarkup(typed, i)) return true;
+    std::string values;
+    return IsXmlType(sent) || (XmlValues(typed, true, bodyCut).Write(&values) && XmlReadings(values, limit, out));
+}
+
+bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
+                   unsigned allow, std::string* copy, std::vector<Reading>* out) {
+    std::string contentType;
+    for (const auto& h : headers)
+        if (Lower(h.first) == "content-type") contentType = h.second;
+    copy->clear();
+    out->clear();
+    const std::string_view query = std::string_view(ri.uri).substr((std::min)(ri.uri.find('?'), ri.uri.size() - 1) + 1);
+    std::vector<std::string> lists;
+    size_t jarBytes = 0;
+    QueryCopy(query, headers, ri.script, &lists, &jarBytes);
+    if (DecodeName(query).find("][") != std::string::npos) {
+        // MVC's "x.index" pair in the body also names pairs of the query.
+        bool index = IsFormUrlencoded(contentType) && HasIndex(body);
+        Fields fields;
+        if (!UnsafeMultipart(contentType, body, bodyCut, &fields))
+            for (const Field& f : fields) index = index || IndexName(f.name);
+        ArgList without, with;
+        without.args = with.args = EscapeStrayPercent(query);
+        AddViews(&without, query, 0, true, false, limit);
+        if (index) AddViews(&with, query, 0, true, true, limit);
+        for (const std::string& view : with.views)
+            if (std::find(without.views.begin(), without.views.end(), view) == without.views.end()) lists.push_back(view);
+    }
+    bool ok = lists.size() <= kMaxReadings;
+    for (const std::string& list : lists)
+        if (out->size() < kMaxReadings) out->push_back({std::string(NoAmp(list)), "", ""});
+    if (body.empty()) return ok;
+    std::vector<Reading> rest;
+    if (IsFormUrlencoded(contentType))
+        ok = ok && FormCopy(body, query, headers, limit, copy, ri.script, &rest);
+    else
+        ok = ok && MultipartCopy(contentType, body, bodyCut, query, headers, limit, copy, ri.script, &rest) &&
+             JsonCopy(contentType, body, bodyCut, limit, copy) &&
+             ((allow & kCheckStructured) || XmlCopy(contentType, body, bodyCut, limit, copy, &rest));
+    ok = ok && TypedReadings(contentType, body, bodyCut, limit, &rest) && out->size() + rest.size() <= kMaxReadings;
+    if (ok) out->insert(out->end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+    else copy->clear();
     return ok;
 }
 
