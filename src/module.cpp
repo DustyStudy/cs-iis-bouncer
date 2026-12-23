@@ -23,6 +23,7 @@
 namespace {
 
 using csb::SrwExclusive;
+using csb::Utf8;
 
 const wchar_t kConfigRelPath[] = L"\\CrowdSec\\bouncers\\crowdsec-iis-bouncer.yaml";
 const wchar_t kUserAgent[] = L"crowdsec-iis-bouncer/v" CSB_VERSION;
@@ -172,10 +173,21 @@ void HoldBytes(csb::BodyRead& r, size_t bytes) {
         {
             SrwExclusive guard(&g_readsLock);
             g_reads.Hold(r, bytes);
-            victim = g_reads.Evict();
+            victim = g_reads.Evict(GetTickCount64());
         }
         if (victim) EndRead(*victim, csb::BodyRead::Stop::Evicted);
     } while (victim);
+}
+
+// Sizes the budget of the read buffers. A 32-bit process has 2 or 4 GB of address space, whatever the machine has.
+void SetReadBudget() {
+    unsigned largest = g_cfg.max_body_bytes;
+    for (const csb::Override& o : g_cfg.overrides)
+        if (o.has_max_body) largest = (std::max)(largest, o.set.max_body_bytes);
+    MEMORYSTATUSEX m = {sizeof(m)};
+    const uint64_t memory = GlobalMemoryStatusEx(&m) ? (std::min)(m.ullTotalPhys, m.ullTotalVirtual) : 0;
+    SrwExclusive guard(&g_readsLock);
+    g_reads.SetBudget(csb::BodyReads::Budget(largest, g_cfg.max_concurrent_bodies, memory));
 }
 
 bool ShouldLogBodyLimit(const std::string& ip, const std::string& path, LONG64 now, LONG* suppressed) {
@@ -360,6 +372,7 @@ void Init() {
             "cannot create a timer (" + std::to_string(GetLastError()) + "); appsec_failure_action applies to every request");
         return;
     }
+    SetReadBudget();
     // Asynchronous, so appsec_timeout_ms can be one deadline for the whole call (see appsec_client.cpp).
     g_session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
                             WINHTTP_FLAG_ASYNC);
@@ -538,15 +551,6 @@ std::string RoutedHost(const HTTP_REQUEST* raw) {
     return n > 0 ? std::string(buf, n) : Known(raw, HttpHeaderHost);
 }
 
-std::string Utf8(const wchar_t* w, int chars) {
-    if (chars <= 0) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, chars, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string out(static_cast<size_t>(n), '\0');
-    if (WideCharToMultiByte(CP_UTF8, 0, w, chars, &out[0], n, nullptr, nullptr) != n) return std::string();
-    return out;
-}
-
 // The path IIS routes on, in UTF-8: http.sys has already decoded and canonicalized it. Empty if absent.
 std::string CookedPath(const HTTP_REQUEST* raw) {
     const HTTP_COOKED_URL& cu = raw->CookedUrl;
@@ -558,10 +562,13 @@ std::string CookedPath(const HTTP_REQUEST* raw) {
 }
 
 // The query string the application gets, without its '?': http.sys leaves it as sent, a rewrite replaces it.
-std::string CookedQuery(const HTTP_REQUEST* raw) {
+// sent: the client's (see csb::QueryBytes).
+std::string CookedQuery(const HTTP_REQUEST* raw, std::string_view sent) {
     const HTTP_COOKED_URL& cu = raw->CookedUrl;
-    const std::string query = cu.pQueryString ? Utf8(cu.pQueryString, cu.QueryStringLength / sizeof(wchar_t)) : std::string();
-    return query.substr(!query.empty() && query[0] == '?' ? 1 : 0);
+    if (!cu.pQueryString) return std::string();
+    std::wstring_view query(cu.pQueryString, cu.QueryStringLength / sizeof(wchar_t));
+    if (!query.empty() && query[0] == L'?') query.remove_prefix(1);
+    return csb::QueryBytes(query, sent);
 }
 
 // The Script bits of the path, and System.Web's when the worker has it loaded: MVC and Web API URLs have no extension.
@@ -805,7 +812,8 @@ private:
             csb::Look now;
             now.paths.push_back(cooked);
             now.raw_path = RawPath(raw);
-            now.query = CookedQuery(raw);
+            const std::string_view sent = first_.uri;
+            now.query = CookedQuery(raw, sent.substr((std::min)(sent.find('?'), sent.size())));
             now.script = Script(cooked);
             now.headers = csb::WithoutOriginalUrl(RequestHeaders(raw));
             const IScriptMapInfo* map = early ? nullptr : ctx->GetScriptMap();
@@ -853,6 +861,7 @@ private:
     // and nothing else uses ctx any more. Never throws.
     static bool Pump(IHttpContext* ctx, csb::BodyRead* read) {
         while (!read->Done()) {
+            read->Progress(GetTickCount64());
             if (read->len == read->size) {
                 const DWORD bigger = read->NextSize();
                 HoldBytes(*read, size_t{read->size} + bigger);
