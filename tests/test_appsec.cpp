@@ -468,6 +468,48 @@ static void TestBodyReads() {
     }
 }
 
+static void TestAskAll() {
+    // Runs the calls with the given answers ("reading.uri" => status, 200 otherwise) and returns "status: calls".
+    struct Reply {
+        const char* call;
+        unsigned status;
+        bool stop;
+    };
+    std::vector<ULONGLONG> deadlines;
+    auto run = [&deadlines](size_t readings, size_t uris, size_t firstUri, std::vector<Reply> replies) {
+        std::string calls;
+        deadlines.clear();
+        const unsigned status = csb::AskAll(readings, uris, firstUri, 200, [&](size_t r, size_t u, ULONGLONG deadline, bool) {
+            const std::string call = std::to_string(r) + "." + std::to_string(u);
+            calls += " " + call;
+            deadlines.push_back(deadline);
+            Sleep(20);
+            for (const Reply& x : replies)
+                if (call == x.call) return csb::Answer{x.status, x.stop};
+            return csb::Answer{200, false};
+        });
+        return std::to_string(status) + ":" + calls;
+    };
+    CHECK(run(0, 1, 0, {}) == "200: 0.0");  // an ordinary request: one call
+    // A reading takes each spelling the application may run, not the raw path when that is another one.
+    CHECK(run(2, 3, 1, {}) == "200: 0.0 0.1 0.2 1.1 1.2 2.1 2.2");
+    // One deadline for the spellings of one reading, a fresh one for the next reading.
+    CHECK(deadlines[0] == deadlines[2] && deadlines[3] == deadlines[4] && deadlines[3] > deadlines[2] && deadlines[5] > deadlines[4]);
+    // Any block wins and ends the calls, also after a failure.
+    CHECK(run(2, 2, 0, {{"1.1", 403, false}}) == "403: 0.0 0.1 1.0 1.1");
+    CHECK(run(1, 2, 0, {{"0.0", 500, false}, {"1.0", 431, false}}) == "431: 0.0 0.1 1.0");
+    // Then any failure, whatever the later calls say.
+    CHECK(run(1, 2, 0, {{"0.0", 500, false}}) == "500: 0.0 0.1 1.0 1.1");
+    CHECK(run(2, 1, 0, {{"1.0", 500, false}}) == "500: 0.0 1.0 2.0");
+    // Without an answer the other spellings are still asked (a client may have made this one fail), but no reading.
+    CHECK(run(2, 2, 0, {{"0.0", 0, false}}) == "0: 0.0 0.1");
+    CHECK(run(2, 2, 0, {{"0.0", 0, false}, {"0.1", 403, false}}) == "403: 0.0 0.1");
+    CHECK(run(2, 1, 0, {{"1.0", 0, false}}) == "0: 0.0 1.0");
+    // A refused request or a stopped engine ends them.
+    CHECK(run(2, 2, 0, {{"0.0", 0, true}}) == "0: 0.0");
+    CHECK(run(2, 2, 0, {{"0.1", 0, true}}) == "0: 0.0 0.1");
+}
+
 static void TestBodyLimitLog() {
     const int64_t t0 = 1000000;
     long dropped = 0;
@@ -513,6 +555,7 @@ int main() {
     TestBodySlots();
     TestBodyRead();
     TestBodyReads();
+    TestAskAll();
     TestBodyLimitLog();
     {
         Server sv;

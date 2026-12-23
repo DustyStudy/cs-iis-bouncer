@@ -216,6 +216,37 @@ private:
     size_t reads_ = 0, bytes_ = 0;
 };
 
+// One AppSec call: its status (0 = no answer), and whether further calls are pointless (request refused, no engine).
+struct Answer {
+    unsigned status;
+    bool stop;
+};
+
+// Every AppSec call of a request, one after the other: ask(reading, uri, deadline, reached) for the request as sent
+// (reading 0), then for each other reading of it, with each of the `uris` spellings of its path (a reading starts at
+// firstUri). A block (403, 431) from any call blocks and ends it; otherwise a failure of any call is a failure (a
+// client may have made it fail on purpose); otherwise the request is allowed.
+// The spellings of one reading share a deadline of timeoutMs. The next reading gets a fresh one, so an ordinary request
+// is not refused because it needs more calls, and starts only when every earlier call got an answer, so a hung engine
+// costs one timeoutMs.
+template <class Ask>
+unsigned AskAll(size_t readings, size_t uris, size_t firstUri, ULONGLONG timeoutMs, const Ask& ask) {
+    unsigned status = 200;
+    bool reached = false, all = true;
+    for (size_t r = 0; r <= readings && all; ++r) {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (size_t u = r ? firstUri : 0; u < uris; ++u) {
+            const Answer a = ask(r, u, deadline, reached);
+            const bool block = MapStatus(a.status) == Verdict::Block;
+            if (block || MapStatus(status) == Verdict::Allow) status = a.status;
+            if (block || a.stop) return status;
+            reached |= a.status != 0;
+            all &= a.status != 0;
+        }
+    }
+    return status;
+}
+
 // The body slots: `total` at once, at most `cap` for one client (key). Once half of them are taken, at most 2 * cap
 // for an IPv6 /48 (wide; equal to key for IPv4): one host may hold a whole /48, or many customers share it. As slots
 // run out a client's share shrinks with them, so a few clients at their cap cannot hold every slot; one that holds
