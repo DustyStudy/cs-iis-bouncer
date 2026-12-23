@@ -34,7 +34,8 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   random time between 03:00 and 07:00, but an attacker who keeps sending a request AppSec blocks can
   notice when it passes. Only `ban` closes that window. The task tests the new config (`crowdsec -t`)
   every night, restarts only with a config that loads, kills CrowdSec if it does not stop within 60 s, and
-  logs event 1005 if any step fails. It does nothing while others can change CrowdSec's files.
+  logs event 1005 if any step fails. It does nothing while others can change CrowdSec's files
+  or a link leads out of its folders.
   With `ban`, the same applies when the module cannot start its AppSec client (bad `appsec_url`,
   WinHTTP failure) and when a request body cannot be read (read error, a body that ends before its
   `Content-Length`, or an allocation failure; the URI, headers and the part that arrived are still
@@ -46,8 +47,8 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
 - A request body not fully received within 10 s is inspected as far as it arrived; if AppSec allows
   it, the client gets 408 in enforce mode (in `log_only` mode it passes). `appsec_failure_action`
   does not change this 408; it applies only if the AppSec call itself fails. A stalled body holds no IIS thread. When
-  a worker process has 1000 body reads or 64 MiB of them open, the oldest one of the client with the most ends the same
-  way.
+  a worker process has more than 1000 body reads open, or their buffers pass a memory limit (64 MiB with the default
+  settings), it ends some of them the same way: see [docs/limits.md](docs/limits.md#concurrency-and-memory).
 - **It starts in `log_only: true`**: the module blocks nothing until you turn that off. CrowdSec can
   still ban a client's IP for its AppSec hits, and other bouncers enforce that.
 - An `override` with `off`, `log_only`, `allow` or a lower body limit weakens protection for its site or

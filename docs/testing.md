@@ -11,7 +11,8 @@
 .\build.cmd
 ```
 
-Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs:
+Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs the tests below. `build.cmd x64` or
+`build.cmd x86` does only that one, so the two can run at the same time.
 
 - `test_logic.exe`: config parsing, overrides, client IP, event text, AppSec header building, the copies and other
   readings of query and body, every local check, verdict mapping.

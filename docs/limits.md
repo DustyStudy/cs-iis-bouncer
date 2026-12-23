@@ -61,11 +61,16 @@ tests so far, is in [Testing](testing.md#live-test-results).
   [more calls](how-it-works.md#more-than-1000-names) when it does not fit. Two kinds of data are then cut into pieces,
   and a rule that needs two values at once misses them when they fall into different pieces:
   - the values of a JSON body that AppSec cannot take as it is (see the next entry), when there are over 1000;
-  - over 1000 arguments together with the cookies (classic ASP, PHP and System.Web only).
+  - a query that has over 1000 arguments, or over 48,000 bytes, together with the cookies (classic ASP, PHP and
+    System.Web only).
 - **JSON or XML under another type is judged by its values.** AppSec reads JSON and XML only under a few content types,
   and only in strict form. For other bodies that start as JSON or XML it gets
   [the values in a new document](how-it-works.md#json-or-xml-under-another-type). In that document, numbers, `true`,
-  `false` and `null` with the same path share one argument, so a rule that compares one such number can miss.
+  `false` and `null` with the same path share one argument, so a rule that compares one such number can miss. In a body
+  with over 4000 values, or with long paths, the same holds for words, numbers and lists of numbers under 8 bytes in
+  arrays (`admin`), and a client can pad its body to get there. An XML attribute value over the
+  [copy limit](how-it-works.md#copy-limit) (131,072 bytes by default, after escaping) is shown as text, so a rule that
+  looks only at attributes misses it.
   What an external DTD or entity adds is never inspected: fetching it would be a request to a URL the client chose.
   Rules see that URL. Let the application refuse DTDs, and let a handler that reads the raw body accept only
   `application/json` or `application/xml`.
@@ -84,6 +89,9 @@ tests so far, is in [Testing](testing.md#live-test-results).
   the hub's cookie rules decode first; a custom rule keyed to a cookie needs a `urldecode` transform. Known session and
   tracking cookies (`ASP.NET_SessionId`, `PHPSESSID`, `_ga` and so on) are not shown to AppSec as arguments, because
   the CRS blocks session names there. They are still in the `Cookie` header.
+  [How classic ASP and PHP read a cookie](how-it-works.md#repeated-names) was not tested on a real engine. Classic ASP's
+  way is taken from Microsoft's documentation and current PHP's from its source; that of PHP before 7.4.11 is not
+  confirmed. If an engine reads a cookie in another way, a rule can miss it.
 - **AppSec stops reading a body after its `body_read_timeout`** (default 1 s) and inspects what arrived. An AppSec on
   this server gets a body of a few MiB well within that. With a remote or overloaded one, raise it, or the end of a
   large body may go uninspected.
@@ -127,19 +135,35 @@ tests so far, is in [Testing](testing.md#live-test-results).
   Restrictions, for example; behind a proxy use its proxy mode or the proxy's own limit; not tested with this module).
   More routines cost CrowdSec memory and start time; how much is not measured yet.
 - **Many stalled uploads can end an honest slow one.** A stalled body holds no IIS thread, but memory and one of the
-  application's concurrent requests. A worker process therefore keeps at most 1000 body reads and 64 MiB of their
-  buffers. Past either, the oldest read of the client (an IPv4 address or IPv6 /48) that holds the most ends as if it
-  had timed out (408, `body=read-evicted-at-N-bytes`). One address only hurts itself that way. A flood from many
-  addresses can hit others: limit connections in front of IIS.
+  application's concurrent requests. A worker process therefore limits both, by ending reads as if they had timed out
+  (408, `body=read-evicted-at-N-bytes`). A client is an IPv4 address or IPv6 /48 here:
+  - Past 1000 body reads, one of the client with the most reads ends: a stalled one if it has any, else its oldest.
+  - Past the memory limit (see Memory below), one of the client with the most memory ends in the same way. Two kinds go
+    before that: any read of a client with over half of the memory in use, then a large read that has stalled for a second,
+    if its client holds more than an eighth of the limit.
+
+  One address only hurts itself that way. A flood from about seven or more addresses can hit others. So can fewer that
+  keep sending, when the other client itself holds more than an eighth of the limit (8 MiB of 64) and pauses for over a
+  second. Limit connections in front of IIS.
 - **About eight or more addresses that keep sending complete bodies over 16 KiB can use up the inspection slots.** At
   most 32 requests that send AppSec more than 16 KiB of body are inspected at once (`max_concurrent_bodies`), 8 per
   client (`max_concurrent_bodies_per_client`; an IPv4 address or IPv6 /64). Past that such a request gets 503 (with
   `log_only` it passes uninspected; event 1002). Smaller bodies need no slot. Clients behind one NAT address share the
   limit; for your own proxies set `trusted_proxies`.
-- **Memory:** a body takes up to `max_body_bytes` until the request ends, and twice that for a moment while its buffer
-  grows. While AppSec is asked, a crafted body can add up to about 18 times `max_body_bytes` (its copy and 8 readings,
-  each at most twice as large). Copies that cannot be allocated make the request a detection. Keep this in mind before
-  you raise `max_body_bytes` for 32-bit app pools.
+- **Memory:** a body takes up to `max_body_bytes` until the request ends, and one and a half times that for a moment while
+  its buffer grows. Each worker process counts for itself, so several app pools can together use a multiple of this:
+  - **Bodies being read:** at most 1.5 times the largest `max_body_bytes` (overrides included) for 32 uploads, or for
+    `max_concurrent_bodies` if that is higher. The limit is never under 64 MiB, which is what the default settings give,
+    and otherwise at most a quarter of the server's memory or, in a 32-bit pool, of its address space.
+  - **With `max_body_bytes` at 16 MiB** that is 768 MiB, in an x64 pool on a server with more than 3 GB. An x86 pool has 2 or
+    4 GB of address space: with 2 GB the limit is 512 MiB, and fewer than 32 full uploads fit at once. A higher
+    `max_concurrent_bodies` raises it to at most 1 GiB in an x86 pool, and to a quarter of the server's memory in an x64
+    pool.
+  - **While AppSec is asked,** a crafted body can add up to about 18 times `max_body_bytes` (its copy and 8 readings, each
+    at most twice as large), for each of the `max_concurrent_bodies` requests inspected at once. That is not part of the
+    limit above. Copies that cannot be allocated make the request a detection.
+
+  Work this out before you raise `max_body_bytes`, above all for 32-bit app pools.
 - **Windows client editions (Windows 10/11) are for testing only.** Their IIS serves only a few requests at once, so a
   few stalled uploads make every other request wait, with or without this module.
 
@@ -172,7 +196,7 @@ Run with `log_only: true` first: event 1001 shows them. For the ones you need, a
 | SOAP with MTOM or attachments, OData `$batch` (`multipart/related`, `multipart/mixed`), and the multipart senders below | `allow=multipart` |
 | cXML and other XML with a `<!DOCTYPE`, JSON with a UTF-8 byte-order mark, and the JSON and XML senders below | `allow=structured` |
 | UTF-16 XML or text | `allow=charset` (and `structured` for XML) |
-| A body over its [copy limit](how-it-works.md#copy-limit), or XML under an unlisted type whose DOCTYPE uses a parameter entity | `allow=form_copy` |
+| A body over its [copy limit](how-it-works.md#copy-limit), XML under an unlisted type whose DOCTYPE uses a parameter entity, or JSON under one with over 8000 values that cannot [share an argument](how-it-works.md#json-or-xml-under-another-type) (for example, in 64 KB, different strings under 6 characters that mix letters with spaces or hold quotes) | `allow=form_copy` |
 
 `log_only=true` or `off=true` for the path also work, but give up more. Newline-delimited JSON is allowed.
 

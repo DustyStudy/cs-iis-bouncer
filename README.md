@@ -255,7 +255,7 @@ see [Deployment and trust](docs/limits.md#deployment-and-trust) for its permissi
 | `appsec_timeout_ms` | `200` | The deadline (10-60000) of an AppSec call: waiting for a place, connect, sending, and the answer. An ordinary request takes one call. Some take more, and a few of these [get a new deadline](docs/how-it-works.md#calls-and-deadlines). A request that times out is blocked, so [size it for `max_body_bytes`](docs/limits.md#timeouts-and-body-size). |
 | `appsec_failure_action` | `ban` | What happens when AppSec fails and `log_only` is off: `ban` blocks, `passthrough` lets small requests through uninspected. Timeouts and failures of requests over 16 KiB block either way. Up to v0.4.0 the default was `passthrough`; a config that names a value keeps it. |
 | `log_only` | `true` | `true` logs verdicts only; `false` blocks. |
-| `max_body_bytes` | `65536` | How much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this. |
+| `max_body_bytes` | `65536` | How much of each request body is inspected (0-16777216; 0 = none). Above 10 MiB, raise AppSec's `max_body_size` to at least this. Larger values also [cost memory](docs/limits.md#concurrency-and-memory), which matters most for 32-bit app pools. |
 | `body_limit_action` | `log` | A body longer than `max_body_bytes` whose inspected part is clean: `pass`, `log` (event 1006) or `block`. Padding hides a payload past the limit, so set `block` when you set `log_only: false`, and allow larger uploads for their path with an override (a larger `max_body_bytes` needs a higher `appsec_timeout_ms` too). A new config written with `install.ps1 -Enforce` has `block`; an existing config is not changed. |
 | `log_query` | `names` | Query strings in events: `full`, `names` (values shown as `...`) or `none`. |
 | `trusted_proxies` | (none) | Comma-separated addresses or CIDR ranges of your load balancers. Only requests from these get their client IP from `client_ip_header`. |
@@ -352,8 +352,8 @@ The most important ones; [docs/limits.md](docs/limits.md) has all of them.
 .\build.cmd
 ```
 
-Builds the x64 and x86 DLLs into `out\` and runs the unit tests. Script checks, binary hardening
-checks, fuzzing, CI and live test results are in [docs/testing.md](docs/testing.md).
+Builds the x64 and x86 DLLs into `out\` and runs the unit tests; `.\build.cmd x64` or `.\build.cmd x86` does only that
+one. Script checks, binary hardening checks, fuzzing, CI and live test results are in [docs/testing.md](docs/testing.md).
 
 `bash scripts/check.sh` runs the fast portable checks (actionlint and shellcheck); it needs both on
 `PATH`. In Claude Code cloud sessions a Stop hook (`.claude/settings.json`) runs it before Claude ends

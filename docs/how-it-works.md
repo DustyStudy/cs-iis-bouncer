@@ -34,8 +34,8 @@ and are never used. An entry that is not an IP address ends the search at the pr
 
 The body is read asynchronously, so a client that stalls holds no IIS thread and no inspection slot. A read ends 10
 to 10.5 s after it started. The part that arrived is then inspected as usual (a 403 blocks); if it passes, the client
-gets 408 (with `log_only: true` the request continues). The buffer starts at 16 KiB and doubles as data arrives, so a
-large `Content-Length` alone costs nothing. A request that sends AppSec more than 16 KiB of body takes a slot
+gets 408 (with `log_only: true` the request continues). The buffer starts at 16 to 32 KiB and doubles as data arrives, so
+a large `Content-Length` alone costs little. A request that sends AppSec more than 16 KiB of body takes a slot
 (`max_concurrent_bodies`) once its body is complete, and keeps it until AppSec has answered. As slots run out, a
 client's share shrinks: it may take another while it holds less than half of the free ones, and once half are taken an
 IPv6 /48 gets at most twice the per-client number. [What this does not cover](limits.md#concurrency-and-memory).
@@ -59,7 +59,7 @@ An ordinary request takes one AppSec call. The most for one URL is:
 
 1. The request as sent, then with each other path: up to 5. A path with more is a detection (event reason `path`).
 2. Each other *reading* of the query and body, with each of these paths: up to 8 readings. A reading is what an
-   application can make of the same bytes in another way: more names than fit into one call, or a body of
+   application can make of the same bytes in another way: more names or cookies than fit into one call, or a body of
    [another type](#json-or-xml-under-another-type) than declared. More than 8 is a detection (reason `form_copy`).
 
 The calls run one after the other. Those under 1 share one deadline of `appsec_timeout_ms`; each reading gets a new one,
@@ -161,7 +161,7 @@ Get-WinEvent -LogName 'CrowdSec IIS Bouncer'
 |---|---|
 | 1000 | Blocked. |
 | 1001 | Detected in `log_only` mode, not blocked. |
-| 1002 | A failure, at most once a minute for each kind: AppSec failed or timed out; no place in AppSec was free in time (`waited for AppSec, other requests in progress`); the module failed (no memory, internal error, init failed); no inspection slot was left (503); a body read timed out or was ended because too many were open (408; `body=read-timeout-at-N-bytes`, `body=read-evicted-at-N-bytes`); the body could not be put back (500, also with `log_only`). |
+| 1002 | A failure, at most once a minute for each kind: AppSec failed or timed out; no place in AppSec was free in time (`waited for AppSec, other requests in progress`); the module failed (no memory, internal error, init failed); no inspection slot was left (503); a body read timed out, or was ended because too many were open or they held too much memory (408; `body=read-timeout-at-N-bytes`, `body=read-evicted-at-N-bytes`); the body could not be put back (500, also with `log_only`). |
 | 1003 | Config problem. Errors: a line that was ignored or a key set twice; the config file cannot be used (with the Windows error code, and whether the [copy](#config-file-and-its-copy) is used); the module is disabled or init failed. Warnings at each start: `appsec_url` uses a host name, or plain http to another machine; `appsec_routines` is not set. |
 | 1004 | Module started, see below. |
 | 1005 | From the daily hub task, not the module. Information: CrowdSec runs the upgraded rules. Warning: any user could change CrowdSec's folder until now, and it was locked (a reinstalled CrowdSec, say); restart the server. Error: the update failed; CrowdSec's folder could not be locked, others own or can change files in it, or a link leads out of it (nothing is run then); `crowdsec -t` rejects the config (CrowdSec is not restarted); CrowdSec did not start again; or 60 s after a restart AppSec does not listen, or another process has its port. |
@@ -230,11 +230,24 @@ System.Web's `Request.Params["id"]` joins the query string, form and cookie valu
 name in more than one of them, or in more than one cookie, AppSec gets that joined pair too: in the form copy,
 or in the URI when there is no form body, also when the URL has no query string (cookie names and values
 `%XX`-encoded). Server variables, which `Request.Params` also holds, are not joined, and a cookie value with
-repeated subkeys goes as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
+repeated subkeys goes into that pair as sent (`a=1&b=2&a=3`; System.Web regroups it to `a=1&a=3&b=2`).
 
-Where classic ASP, PHP or System.Web runs, a name that only one cookie has can be read as a parameter too
-(`Request.Params["x"]`). AppSec then gets that cookie as an argument in the URI, except known session and tracking
-cookies. These scripts are recognised by a path segment (`.asp`, `.php`, the ASP.NET extensions), by the file name of
+Where classic ASP, PHP or System.Web runs, a cookie can be read as a parameter too (`Request.Params["x"]`, `$_REQUEST`),
+and `Request["x"]` takes only the first of a repeated name. So AppSec also gets each cookie alone as an argument in the
+URI, also when its name is repeated or is in the query too. Known session and tracking cookies are left out. The cookie
+goes as sent, not decoded, and each engine that may run adds its own reading:
+
+- System.Web: the values of a cookie `p=a=1&b=2` (`Cookies["p"]["a"]`) one by one under the cookie's name, those of a
+  repeated key joined.
+- PHP: the value `%XX`-decoded (`+` stays), under the name PHP registers; and once more with the name decoded first, as
+  PHP before 7.4.11 did.
+- Classic ASP: name and value decoded as in a query, and the values of `a=1&b=2` under the cookie's name.
+
+[Not all of this was tested on a real engine](limits.md#request-inspection). These arguments may take 384,000 bytes per
+request (8 calls of 48,000), repeats counted. Past that the request is a detection (reason `form_copy`): one cookie with a
+very long name and thousands of `a=1&b=2` keys, for example.
+
+These scripts are recognised by a path segment (`.asp`, `.php`, the ASP.NET extensions), by the file name of
 the handler IIS chose (`asp.dll`, `php*`, `aspnet_isapi.dll`), and System.Web also by being loaded in the worker
 process, so MVC and Web API URLs without an extension count.
 
@@ -252,10 +265,12 @@ classic ASP).
 
 ### More than 1000 names
 
-AppSec takes at most 1000 arguments in a query string or form. When the joined values, other names and cookies do not
-fit, or would take the copy over its limit, they go in more calls ([readings](#calls-and-deadlines)): the whole list
-once more for each way to read its names, so a rule on two arguments sees both. Nothing is left out silently: more than
-8 such lists, or one over the copy limit, is a detection (reason `form_copy`).
+AppSec takes at most 1000 arguments in a query string or form. The URI goes to it in a header line, and WinHTTP refuses
+one over 64 KB. When the joined values, other names and cookies do not fit, or would take the query over 48,000 bytes
+(as sent: a raw non-ASCII byte counts as three) or the copy of a form over its limit, they go in more calls
+([readings](#calls-and-deadlines)): the whole list once more for each way to read its names, so a rule on two arguments
+sees both. Nothing is left out silently: more than 8 such lists, or one over the copy limit, is a detection (reason
+`form_copy`).
 
 ### Copy limit
 
@@ -387,13 +402,30 @@ declared:
 - Strict JSON with at most 1000 values, and XML AppSec can read, go as they are under `application/json` or
   `application/xml`. A UTF-8 byte-order mark is skipped.
 - Other JSON (single quotes, comments, cut at `max_body_bytes`, over 1000 values) goes as flat strict JSON:
-  `{"a.b.0":"v"}`, which gives a rule the same `json.a.b.0` as the original. At most 1000 values per call.
-- Other XML goes as a new document of its values: attributes, texts joined over comments, CDATA sections and child
-  elements, and the DOCTYPE with its internal entities expanded.
+  `{"a.b.0":"v"}`, which gives a rule the same `json.a.b.0` as the original. At most 1000 values per call. To make long
+  lists fit, some values share one argument, joined with commas, when their paths differ only in array indexes:
+  - always: numbers, `true`, `false` and `null`;
+  - after 4000 values, or when less than 8 times the body's size is left of the limit below: words, numbers and lists of
+    numbers under 8 bytes in arrays (`admin`, `12,34`).
 
-Reason `form_copy` when the values pass 8 times the body's size (at least 4096 bytes), need more than 8 calls or are
-nested over 1000 levels, when entities are nested over 16 levels, or when a DOCTYPE uses a parameter entity (`%name;`),
-which could declare anything. Text that only looks like JSON (`[INFO] ...`) is left alone.
+  After the first 1000 values, a string under 16 bytes that an array repeats goes once.
+- JSON in UTF-16 without a byte-order mark (exactly one of its first two bytes is NUL) is converted to UTF-8 and then
+  treated in the same way.
+- Other XML goes as a new document of its values, with internal entities expanded: attributes, texts joined over comments,
+  CDATA sections and child elements, and the quoted values of the DOCTYPE (ids, entity values, attribute defaults). A
+  value over the [copy limit](#copy-limit) goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not
+  UTF-8 as `?`).
+
+Reason `form_copy` when:
+
+- the values need more than 8 calls;
+- JSON values with their paths pass 16 times the body's size (or the copy limit, when that is larger), or are nested over
+  1000 levels;
+- XML values pass 8 times the body's size (at least 4096 bytes), counted with `&`, `<` and `>` escaped, or one is still
+  over the copy limit in its CDATA section, because entities made it longer, for example;
+- entities are nested over 16 levels, or a DOCTYPE uses a parameter entity (`%name;`), which could declare anything.
+
+Text that only looks like JSON (`[INFO] ...`) is left alone.
 [What this does not cover](limits.md#request-inspection).
 
 ## Content-Type normalization
@@ -517,7 +549,7 @@ whole file is read first, then every matching line is applied in order.
 | `encoding` | Compressed bodies | The body of any request that carries such a `Content-Encoding` header, compressed or not, gets no useful inspection. |
 | `body_type` | Types classic ASP.NET and ASP.NET Core read differently | AppSec reads the body one way only. |
 | `structured` | [JSON and XML AppSec cannot parse](#json-and-xml-bodies) | JSON and XML rules may see nothing. |
-| `form_copy` | [Copies over their limit](#copy-limit) and more than 8 readings | Those bodies go to AppSec as sent: joined values, added names and other readings of them are not inspected. |
+| `form_copy` | [Copies over their limit](#copy-limit), cookies with too many arguments, more than 8 readings, and [values that pass their limits](#json-or-xml-under-another-type) | Those bodies go to AppSec as sent: joined values, added names and other readings of them, and the cookie arguments over the limit, are not inspected. |
 | `header` | Client-sent `X-Crowdsec-Appsec-*` headers | The application sees them; AppSec never does. |
 
 ## Config file and its copy
