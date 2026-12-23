@@ -53,9 +53,9 @@ function Test-Port([string]$HostName, [int]$Port) {
 }
 
 try {
-    # 1. IIS with ASP.NET 4.x, WCF HTTP Activation, the console and the scripting tools (WebAdministration, Microsoft.Web.Administration).
+    # 1. IIS with ASP.NET 4.x, classic ASP, CGI (FastCGI for PHP, row 40e), WCF HTTP Activation, the console and the scripting tools (WebAdministration, Microsoft.Web.Administration).
     Write-Step 'Install IIS features'
-    $r = Install-WindowsFeature Web-Server, Web-Asp-Net45, NET-WCF-HTTP-Activation45, Web-Mgmt-Console, Web-Scripting-Tools
+    $r = Install-WindowsFeature Web-Server, Web-Asp-Net45, Web-ASP, Web-CGI, NET-WCF-HTTP-Activation45, Web-Mgmt-Console, Web-Scripting-Tools
     if (-not $r.Success) { throw "Install-WindowsFeature failed: $($r.ExitCode)" }
     if ($r.RestartNeeded -eq 'Yes') { Write-Warning 'Feature install asks for a restart; continuing.' }
     Import-Module WebAdministration
@@ -132,7 +132,8 @@ try {
     $csCfg = Join-Path $env:ProgramData 'CrowdSec\config'
     foreach ($kind in 'appsec-rules', 'appsec-configs') { Copy-Item "$apps\appsec\$kind\*.yaml" (Join-Path $csCfg $kind) -Force }
 
-    # Windows does not load acquis.d unless config.yaml names it, so append to acquis.yaml.
+    # Windows does not load acquis.d unless config.yaml names it, so append to acquis.yaml. routines: install.ps1 reads it
+    # and writes appsec_routines, which the module shares among the clients (event 1003 at start without it).
     $acquis = Join-Path $csCfg 'acquis.yaml'
     if (-not (Select-String -Path $acquis -Pattern '^\s*source:\s*appsec' -Quiet)) {
         Write-Step "Add AppSec acquisition to $acquis"
@@ -141,6 +142,7 @@ try {
 ---
 source: appsec
 listen_addr: 127.0.0.1:7422
+routines: 8
 appsec_configs:
   - crowdsecurity/appsec-default
   - crowdsecurity/crs-inband

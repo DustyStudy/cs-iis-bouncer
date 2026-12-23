@@ -11,20 +11,25 @@
 .\build.cmd
 ```
 
-Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs:
+Builds `out\x64` and `out\x86` (`/MT`, `/guard:cf`) and, for each architecture, runs the tests below. `build.cmd x64` or
+`build.cmd x86` does only that one, so the two can run at the same time.
 
-- `test_logic.exe`: config parsing, overrides, client IP, event text, AppSec header building, the form and
-  multipart copies, every local check, verdict mapping.
+- `test_logic.exe`: config parsing, overrides, client IP, event text, AppSec header building, the copies and other
+  readings of query and body, every local check, verdict mapping.
 - `test_appsec.exe`: the AppSec call against local stand-ins that read slowly, answer late, drip
   the answer, refuse or never answer. Each call must end by its deadline plus 250 ms and keep its
-  error.
+  error, also when it is given up while AppSec still works on it. Also the parts of module.cpp that need no IIS
+  (`src/module_logic.h`): body reads and their limits, body slots, order and deadlines of several calls, when a
+  rewritten URL is asked about, the config copy, the event 1006 budget, method spelling, and the sharing of AppSec: a
+  stand-in engine with 8 runners on 2 CPUs is attacked from several addresses.
 
 ```powershell
 .\tests\check-scripts.ps1
 ```
 
-Checks that the install scripts parse and that `install.ps1` passes appcmd its arguments intact
-(needs `python` on PATH as a stand-in for appcmd); `-Lint` adds PSScriptAnalyzer.
+Checks the install scripts without admin rights, IIS or CrowdSec: they parse, `install.ps1` passes appcmd its arguments
+intact (needs `python` on PATH as a stand-in for appcmd), and functions of both scripts and the hub script run against
+stand-ins; `-Lint` adds PSScriptAnalyzer.
 
 ```powershell
 .\tests\check-binary.ps1
@@ -57,7 +62,7 @@ actions current, waiting 7 days after each release.
 |---|---|
 | `ci.yml` | Build + unit tests (x64, x86); 5-minute libFuzzer run; hardening and version check on the uploaded DLLs; SHA256SUMS; the release zip and SBOM; PSScriptAnalyzer and script checks under PowerShell 7 and 5.1; gitleaks over the full history; build provenance attestation on `main` and `v*` tags; GitHub Release for `v*` tags, after the live test and the fuzz run, only for a tag on `main` whose version matches README, `src/version.h` and SECURITY.md. |
 | `codeql.yml` | CodeQL `security-extended` for C/C++ and for the workflows, results in code scanning. |
-| `live-test.yml` | Live test on `windows-2022` and `windows-2025` runners: IIS + ASP.NET, CrowdSec 1.8.3 with AppSec, `install.ps1 -Enforce`, the [proof/aws-windows](../proof/aws-windows) test apps and `run-tests.ps1` (any FAIL fails the job; tests 27/CSK, a CrowdSec-side service-stop hang, only warn), install-path hardening (SYSTEM hub task, System32-only PATH, locked ACLs, Event Log access), config trust (a writable or linked config is refused), module lock against a folder `web.config`, then `uninstall.ps1` with and without `-RemoveConfig` leaving nothing behind. On manual dispatch, on pull requests that change code, scripts or the test kit (on others `Live test result` passes without it), and from `ci.yml` for `v*` tags (the release waits for it). |
+| `live-test.yml` | Live test on `windows-2022` and `windows-2025` runners: IIS + ASP.NET, CrowdSec 1.8.3 with AppSec, `install.ps1 -Enforce`, the [proof/aws-windows](../proof/aws-windows) test apps and `run-tests.ps1` (any FAIL fails the job; tests 27/CSK, a CrowdSec-side service-stop hang, only warn), install-path hardening (SYSTEM hub task, System32-only PATH, locked ACLs, Event Log access; a file others can change in CrowdSec's config folder stops the hub task, install.ps1 and `uninstall.ps1 -RemoveConfig`), config trust (a writable or linked config is refused), module lock against a folder `web.config`, then `uninstall.ps1` with and without `-RemoveConfig` leaving nothing behind. On manual dispatch, on pull requests that change code, scripts or the test kit (on others `Live test result` passes without it), and from `ci.yml` for `v*` tags (the release waits for it). |
 | `load-test.yml` | [`load-test.ps1`](../proof/aws-windows/load-test.ps1) on a `windows-2025` runner, weekly, on manual dispatch and when the test itself changes: 8 and 64 clients at once (no attack may pass, the worker must not restart; reports the added latency), CrowdSec frozen for 80 s (every request blocked at the deadline, event 1008 after about 60 s, recovery), and a soak run (60 minutes, 5 on pull requests) that fails when the worker's memory or handles keep growing. Not a release gate. Clients, IIS and CrowdSec share one machine, so the latency is no production figure. |
 | `workflow-lint.yml` | actionlint (with shellcheck) and zizmor on every pull request, and on workflow, `.claude` and `check.sh` changes on `main`. |
 | `scorecard.yml` | OpenSSF Scorecard on pushes to main, branch-protection changes, weekly and on demand; results published to scorecard.dev, not to code scanning. |
@@ -66,6 +71,44 @@ Integration tests (IIS + CrowdSec) run in `live-test.yml` on GitHub's Windows Se
 by hand on the AWS proof stack. Results of the manual runs are below.
 
 ## Live test results
+
+### v0.5.0 on Windows Server 2022 and 2025 runners (2026-12-23)
+
+[`live-test.yml`](../.github/workflows/live-test.yml) on GitHub-hosted runners with 4 CPUs, CrowdSec 1.8.3 and the CRS
+([PR 46](https://github.com/DustyStudy/cs-iis-bouncer/pull/46) links the runs). A version is released only after the same
+test passes on its tag. Shown on both servers:
+
+- **Body reads:** 200 stalled bodies end after 10 s without more IIS threads, 32 uploads of 16 MiB at once arrive whole,
+  and a paused upload finishes beside three slow clients.
+- **Changed URLs:** AppSec sees the target of `RewritePath`, a default document, and a raw non-ASCII query as sent.
+- **Other readings:** cookies as classic ASP and PHP read them, JSON, XML and SOAP under other types, and no block for the
+  ordinary forms, JSON, XML, SAML and cookies in block 39.
+- **Installer:** the registry copy of the config applies when the file is not trusted, the port guard keeps an
+  administrator off CrowdSec's port, the locked folders still take rule updates, a long path or a link that leads out
+  stops the installer and the hub task, and uninstall removes all of it.
+- **One client that floods AppSec** (12 connections with slow 60 KB forms, 3 runs for each figure): with 8 routines, five
+  other visitors waited 6 ms (median) and 182 to 190 ms (95th percentile). Without `appsec_routines` they waited about
+  520 ms and some were refused.
+
+Not measured: the URL Rewrite module and ARR themselves (not on the runners), PHP before 7.4.11, 2 CPUs or fewer, more
+than 4 CPUs, a remote AppSec, and several worker processes under load.
+
+With the default `appsec_timeout_ms` of 200, a harmless 60 KB JSON body as `text/plain` was refused in some runs, because
+AppSec took 240 to 260 ms on these runners. Run with `log_only: true` first and
+[set the timeout](limits.md#timeouts-and-body-size) for your server.
+
+
+### Port guard probe on Windows Server 2022 and 2025
+
+A test program ran the guard's own code against real Windows filters, as a user, an administrator and SYSTEM:
+
+- Without the guard, all 9 ways to listen on the port worked for a user and for an administrator. With it, all 9 were
+  refused for both, and for another program that runs as SYSTEM.
+- The permitted program, as SYSTEM, listened on `127.0.0.1`, `0.0.0.0` and `::1`, and a user got its answer. UDP and the
+  next port were not affected.
+- A user could not remove the guard. After its removal everything was as before.
+- A socket bound to the port before the guard could still listen. On Server 2022 it got no connection, and while it was
+  open the permitted program could not take the port. Neither was measured on 2025.
 
 ### v0.4.0 on Windows Server 2022 and 2025 runners (2026-12-17)
 

@@ -7,6 +7,13 @@ var app = builder.Build();
 app.MapControllers();
 app.MapGet("/", () => "core ok");
 app.MapPost("/min", (Model m) => "token=" + m.VMwareSSOToken);
+// The body as the application gets it, as "<length> <SHA-256>" (block 38).
+app.MapPost("/hash", async (HttpRequest r) =>
+{
+    using var body = new MemoryStream();
+    await r.Body.CopyToAsync(body);
+    return body.Length + " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(body.ToArray())).ToLowerInvariant();
+});
 app.Run();
 
 public class Model

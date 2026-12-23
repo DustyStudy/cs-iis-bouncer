@@ -2,7 +2,10 @@ name: custom/cs-proof
 default_remediation: ban
 inband_rules:
   - custom/t-*
-# run-tests.ps1 switches this line to "partial" for test 19 and back afterwards.
+# run-tests.ps1 switches SetBodySizeExceededAction to "partial" for test 19 and back afterwards.
 on_load:
   - apply:
       - SetBodySizeExceededAction("drop")
+      # The hub's CRS refuses content types outside a short list, text/plain and text/html too: with that rule a test
+      # that sends an attack under them passes without AppSec having read the body.
+      - RemoveInBandRuleByID(920420)

@@ -1,3 +1,6 @@
 LIBRARY crowdsec-iis-bouncer
 EXPORTS
     RegisterModule
+    AddPortGuard
+    GetPortGuard
+    RemovePortGuard

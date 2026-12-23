@@ -1,0 +1,4 @@
+text/plain
+
+
+<!DOCTYPE r [<!ENTITY a 'sam'><!ENTITY b "<x y='1'>&a;</x>"><!ATTLIST r z CDATA '&a;'>]><r>&b; &a;<br>l2</r>
