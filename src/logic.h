@@ -157,6 +157,29 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 // False when the copy would be over limit.
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out);
 
+// One more AppSec call for a request, besides the primary one.
+struct Reading {
+    std::string query;       // replaces the request's query, without '?'; empty: the original
+    std::string body, type;  // replace the body and its Content-Type; type empty: the primary call's
+};
+constexpr size_t kMaxReadings = 8;  // per request
+
+// The copy of an XML body AppSec inspects, when UnsafeStructuredBody is false for it. InnerText and XElement.Value join an
+// element's text across its child elements ("<q>un<x/>ion</q>" is "union"), while AppSec keeps each piece apart: the joined
+// texts go in front of the body, as "<t>...</t>" (in front, as a cut body can end inside a comment), or into rest when the
+// copy would be longer than limit. A start tag at the end of a cut body is completed, else AppSec drops its attributes.
+// *out stays empty when there is nothing to change. False when the texts pass 8x the body or kMaxReadings.
+bool XmlCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out,
+             std::vector<Reading>* rest);
+
+// The calls that show AppSec what the primary one cannot, for the body as the client sent it (headers has its
+// Content-Type): a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy; any other body that starts as
+// XML under a type AppSec does not parse, cut or a form too, as a document of all its values, with internal entities
+// expanded and text joined as .NET's readers do. False, and no call, when that passes 8x the body or kMaxReadings, or its
+// DOCTYPE uses a parameter entity: a detection (form_copy).
+bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
+                   std::vector<Reading>* out);
+
 // The FormCopy limit: 2x max_body_bytes, so the joins of an ordinary form fit while a crafted body cannot
 // make AppSec work much more than for a max_body_bytes body (its time grows with the bytes, ~1-5 ms per KB
 // with CRS), and at most AppSec's default 10 MiB body limit unless max_body_bytes is above that.
@@ -249,9 +272,8 @@ bool UnsafeStructuredBody(const std::string& contentType, std::string_view body,
 // raw stream parses it anyway, and AppSec should too. Also JSON under an XML type, which no XML reader takes. Else "":
 // AppSec is asked about the body as sent only. Never a detection. body: the whole body (one cut short is not complete
 // JSON); loses its UTF-8 byte-order mark when recognised.
-// shortcut: whatever UnsafeStructuredBody refuses under its own type (lenient JSON, deep arrays, malformed XML, but also a
-// DOCTYPE, text split by a comment, a <br> or <param> with an end tag), over 1000 values, a cut body, and JSON declared
-// as a form stay raw text to AppSec, without an event, detect them if a client uses it.
+// shortcut: JSON that UnsafeStructuredBody refuses (lenient, deep arrays), over 1000 values, cut or declared as a form stays
+// raw text to AppSec, without an event, detect it if a client uses it. Such XML: see ExtraReadings.
 std::string SniffBodyType(const std::string& contentType, std::string_view* body);
 
 // The length of a cut body without a trailing incomplete UTF-8 character (a lead byte C2-F4 followed by fewer

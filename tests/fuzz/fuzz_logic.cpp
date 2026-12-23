@@ -22,7 +22,8 @@ enum Target {
     kUnsafeBodyCharset, kUnsafeDevcapCharset, kUnsafeBodyEncoding, kUnsafeContentEncoding,
     kSpoofedAppsecHeader, kUnsafeMultipart, kPercentEncodePath, kNeedsCookedCheck, kAmbiguousBodyType,
     kRepeatedArgs, kParamsArgs, kFormCopy, kUnsafeStructuredBody, kPathSpellings,
-    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType, kTargets
+    kMultipartCopy, kClientIp, kPolicyFor, kLogText, kUnsafeAscii, kJsonCopy, kSniffBodyType,
+    kXmlCopy, kExtraReadings, kTargets
 };
 
 // Splits s at the first byte found in delims: (before, after). No delimiter: (s, "").
@@ -43,6 +44,13 @@ Headers ParseHeaders(std::string_view s) {
         s.remove_prefix(nl + 1);
     }
     return h;
+}
+
+// Whatever the client sent, AppSec's parser reads each document written for it.
+void CheckReadings(const std::vector<Reading>& readings, size_t limit) {
+    if (readings.size() > kMaxReadings) abort();
+    for (const Reading& r : readings)
+        if (r.type.empty() || r.body.empty() || r.body.size() > limit || UnsafeStructuredBody(r.type, r.body, false)) abort();
 }
 
 void Run(uint8_t sel, std::string_view d) {
@@ -180,6 +188,27 @@ void Run(uint8_t sel, std::string_view d) {
         const std::string type = SniffBodyType(std::string(ct), &body);
         // AppSec's parser reads what it is sent as that type.
         if (!type.empty() && UnsafeStructuredBody(type, body, false)) abort();
+        break;
+    }
+    case kXmlCopy: {  // body; bit 0x80: truncated
+        std::string out;
+        std::vector<Reading> rest;
+        const bool cut = (sel & 0x80) != 0, unsafe = UnsafeStructuredBody("text/xml", d, cut);
+        const size_t limit = FormCopyLimit(static_cast<unsigned>(d.size()));
+        if (!XmlCopy("text/xml", d, cut, limit, &out, &rest)) break;
+        if (unsafe && (!out.empty() || !rest.empty())) abort();
+        // AppSec reads the copy, a cut tag completed, and the application's bytes are all in it.
+        if (!out.empty() && (UnsafeStructuredBody("text/xml", out, cut) || out.find(d) == std::string::npos)) abort();
+        if (out.size() > limit + 3) abort();  // 3: the completed tag
+        CheckReadings(rest, limit);
+        break;
+    }
+    case kExtraReadings: {  // Content-Type LF body; bit 0x80: cut
+        auto [ct, body] = Split(d, "\n");
+        std::vector<Reading> out;
+        const size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
+        if (!ExtraReadings(RequestInfo(), {{"Content-Type", std::string(ct)}}, body, (sel & 0x80) != 0, limit, &out) && !out.empty()) abort();
+        CheckReadings(out, limit);
         break;
     }
     case kLogText: {

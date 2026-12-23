@@ -1355,6 +1355,185 @@ int main() {
         CHECK(HasLine(asSent, "Content-Type: ${jndi:ldap://x/a}") && !HasLine(BuildAppsecHeaders(ri, {}, "k"), "Content-Type:"));
     }
 
+    // XmlCopy: the text InnerText and XElement.Value join across child elements, in front of the body AppSec gets.
+    constexpr size_t big = 1 << 20;
+    auto xcopy = [&](const std::string& body, bool cut = false) {
+        std::string out;
+        std::vector<Reading> rest;
+        CHECK(!UnsafeStructuredBody("text/xml", body, cut));
+        CHECK(XmlCopy("text/xml", body, cut, big, &out, &rest) && rest.empty());
+        CHECK(out.empty() || !UnsafeStructuredBody("application/xml", out, cut));
+        return out;
+    };
+    {
+        auto joins = [&](const std::string& body, const std::string& values) { return xcopy(body) == values + body; };
+        CHECK(joins("<q>un<x/>ion</q>", "<t>union</t>") && joins("<q>un<x>ion</x></q>", "<t>union</t>"));
+        CHECK(joins("<q><a>1' union </a><b>select</b></q>", "<t>1' union select</t>"));
+        // Whitespace between elements: XmlDocument drops it, PreserveWhitespace and XmlReader keep it.
+        CHECK(joins("<q>union<x/>\r\n  <y/>select</q>", "<t>unionselect</t><t>union select</t>"));
+        // Whitespace .NET always keeps (each case run with XmlDocument): in CDATA, as a reference, under xml:space.
+        CHECK(joins("<q>uni<x/> <x/>on<x/><![CDATA[ ]]><x/>select</q>", "<t>union select</t><t>uni on select</t>"));
+        CHECK(joins("<q>uni<x/> <x/>on<x/>&#32;<x/>select</q>", "<t>union&#32;select</t><t>uni on&#32;select</t><t>unionselect</t><t>uni on select</t>"));
+        CHECK(joins("<q>uni<x/> <x/>on<y xml:space='preserve'> </y>select</q>", "<t>union select</t><t>uni on select</t>"));
+        CHECK(joins("<q>a<x xml:space='&#112;reserve'><y xml:space=\"default\"> </y> </x>b</q>", "<t>a b</t><t>a  b</t>"));
+        // An element's own value too: joined with the text before it, "union" has no word boundary.
+        CHECK(joins("<r><p>abc</p><q><a>un</a><b>ion select</b></q></r>", "<t>union select</t><t>abcunion select</t>"));
+        CHECK(joins("<r><q><a><b><c>sam</c><d>l2</d></b></a></q></r>", "<t>saml2</t>"));  // once for a chain of wrappers
+        // What two pieces make together must not break the copy: "]]>", a reference.
+        CHECK(joins("<q>]]<x/>>saml2</q>", "<t>]]&gt;saml2</t>") && joins("<q>&<x/>#0;</q>", "<t>&amp;#0;</t>"));
+        CHECK(joins("<q>&lt;a &amp;<x/>&#x3c;&quot;&apos;&#39;&eacute;&#xe9;\xC3\xA9</q>", "<t>&lt;a &amp;&lt;&quot;''&amp;eacute;&#233;\xC3\xA9</t>"));
+        CHECK(joins("<?xml version=\"1.0\"?><q a='>'>sam<x b=\"/>\"/>l2</q>", "<t>saml2</t>"));
+        // One piece of text: nothing to add. Another type, or a body AppSec cannot parse: no copy.
+        CHECK(xcopy("<a><b x='1'>text</b>\n</a>").empty() && xcopy("<a/>").empty() && xcopy("<a>x<!--c--></a>\n").empty());
+        std::string out;
+        std::vector<Reading> rest;
+        for (const char* ct : {"text/plain", "application/json", "application/x-www-form-urlencoded", ""})
+            CHECK(XmlCopy(ct, "<q>un<x/>ion</q>", false, big, &out, &rest) && out.empty() && rest.empty());
+        CHECK(XmlCopy("text/xml", "<q>un<x/>ion</p>", false, big, &out, &rest) && out.empty() && rest.empty());
+
+        // Over 2 KB an element sends its edges, cut between characters and references; the body's own value is whole.
+        const std::string word = "\xC3\xA9&lt;x";
+        std::string text;
+        while (text.size() < 5000) text += word;
+        const std::string longBody = "<r><p>abc</p><q>un<x/>ion" + text + "se<x/>lect</q></r>";
+        const std::string copy = xcopy(longBody);
+        CHECK(copy.compare(0, 10, "<t>union\xC3\xA9") == 0 && Has(copy, "select</t><t>abcunion") && Has(copy, text + "select</t>" + longBody));
+        CHECK(copy.size() < longBody.size() + text.size() + 2200);
+
+        // No room in front: the texts go to calls of their own, whole, and the body stays as it is.
+        std::string rows = "<r>";
+        for (int k = 0; k < 300; ++k) rows += "<i><n>name" + std::to_string(k) + "</n><q>1</q></i>";
+        rows += "</r>";
+        std::string all;
+        CHECK(XmlCopy("text/xml", rows, false, big, &all, &rest) && rest.empty() && all.size() > rows.size());
+        CHECK(XmlCopy("text/xml", rows, false, rows.size() + 10, &out, &rest) && out.empty() && !rest.empty());
+        std::string sent;
+        for (const Reading& x : rest) {
+            CHECK(x.type == "application/xml" && x.query.empty() && x.body.size() <= rows.size() + 10 && !UnsafeStructuredBody(x.type, x.body, false));
+            sent += x.body;
+        }
+        CHECK(sent + rows == all);
+        rest.clear();
+        CHECK(!XmlCopy("text/xml", rows, false, 600, &out, &rest));  // over kMaxReadings
+
+        // Linear time and bounded size, whatever the nesting.
+        std::string flat, deepXml, blanks;
+        while (flat.size() < (16 << 20)) flat += "<a>x</a>";
+        for (int k = 0; k < 8000; ++k) deepXml += "<a>x";
+        while (blanks.size() < (1 << 20)) blanks += "<a> ";
+        rest.clear();
+        CHECK(Seconds([&] { XmlCopy("text/xml", flat, false, 32 << 20, &out, &rest); }) < 5);
+        CHECK(out.size() == 16 * flat.size() / 16 + flat.size() / 8 + 7);
+        CHECK(Seconds([&] { CHECK(!XmlCopy("text/xml", deepXml, true, big, &out, &rest)); }) < 5);
+        CHECK(Seconds([&] { CHECK(XmlCopy("text/xml", blanks, false, big, &out, &rest)); }) < 5);
+    }
+
+    // XmlCopy: a start tag cut at max_body_bytes is completed, as Go drops the attributes of one that is not.
+    {
+        auto tail = [&](const std::string& body) {
+            const std::string out = xcopy(body, true);
+            CHECK(out.empty() || out.compare(0, body.size(), body) == 0);
+            return out.empty() ? out : out.substr(body.size());
+        };
+        CHECK(tail("<r><a x=\"pay") == "\"/>" && tail("<r><a x='pay") == "'/>" && tail("<r><a x='pay' y=") == "\"\"/>");
+        CHECK(tail("<r><a x='pay' y= ") == "\"\"/>" && tail("<r><a x='pay'") == "/>" && tail("<r><a x='pay' ") == "/>");
+        CHECK(tail("<r><a x='pay' na") == "/>" && tail("<r><a x='pay' a:") == "/>" && tail("<r><a x='pay' y=ab") == "/>" && tail("<r><a x='pay'/") == ">");
+        CHECK(tail("<r><br class=\"x") == "\"/>" && tail("<r><a x='&#") == "'/>" && tail("<r><a x='&am") == "'/>");
+        for (const char* none : {"<r><", "<r></", "<r><a", "<r></r", "<r></r ", "<r>x", "<r><!-- a='", "<r><?p a='", "<r><a x='pay'>", "<r><![CD"})
+            CHECK(tail(none).empty());
+        // The start of a name no reader takes: completed, it would cost AppSec the whole document.
+        CHECK(UnsafeStructuredBody("text/xml", "<r><q>saml2</q><a x='1' 1b", true) && UnsafeStructuredBody("text/xml", "<r><a b:c:d", true));
+        // One ordinary document cut at every byte: a tag it ends in is always completed.
+        const std::string doc = "<?xml version='1.0'?><e xmlns:s=\"u\"><!-- a='b' --><s:b c = 'd' e=\"&lt;1\"  f='>'/>\n<br g='h'/><i j='k'>x &gt; y</i ></e>";
+        for (size_t n = 1; n < doc.size(); ++n) {
+            const std::string cut = doc.substr(0, n);
+            if (UnsafeStructuredBody("text/xml", cut, true)) continue;  // inside "&gt;" in text
+            std::string out;
+            std::vector<Reading> rest;
+            CHECK(XmlCopy("text/xml", cut, true, big, &out, &rest) && rest.empty());
+            CHECK(out.empty() || !UnsafeStructuredBody("text/xml", out, false));
+            const size_t lt = doc.rfind('<', n - 1), gt = doc.find('>', lt == doc.find("<s:b") ? doc.find("/>", lt) : lt);
+            const size_t name = doc.find_first_of(" />?", lt + 2);
+            const bool inTag = lt != std::string::npos && doc[lt + 1] != '/' && doc[lt + 1] != '!' && doc[lt + 1] != '?' && n <= gt && n > name;
+            CHECK(inTag == !out.empty());
+        }
+    }
+
+    // ExtraReadings: XML under a type AppSec does not parse, as a document of its values.
+    {
+        auto extra = [](const std::string& ct, const std::string& body, bool cut = false) {
+            std::vector<Reading> out;
+            CHECK(ExtraReadings(RequestInfo(), {{"Accept", "*/*"}, {"content-type", ct}}, body, cut, 1 << 20, &out) && out.size() <= 1);
+            if (out.empty()) return std::string();
+            CHECK(out[0].query.empty() && !UnsafeStructuredBody(out[0].type, out[0].body, false));
+            return out[0].body;
+        };
+        for (const char* ct : {"", "text/plain", "application/octet-stream", "application/x-www-form-urlencoded; charset=utf-8"}) {
+            for (const char* split : {"<a>sam<!--x-->l2</a>", "<a>sam<![CDATA[l2]]></a>", "<a>sam<?x y?>l2</a>", "\xEF\xBB\xBF\r\n<a>sam<![CDATA[]]>l2</a>",
+                                      "<!DOCTYPE r [<!ENTITY a \"sam\"><!ENTITY b 'l2'>]><r>&a;&b;</r>", "<!DOCTYPE r [<!ENTITY a '&#38;#115;am&b;'><!ENTITY b 'l2'>]><r>&a;</r>"})
+                CHECK(Has(extra(ct, split), "<t>saml2</t>"));
+            CHECK(Has(extra(ct, "<r><br></br><x>saml2</x></r>"), "<t>saml2</t>") && Has(extra(ct, "<r><param>1</param><x>saml2</x></r>"), "<t>saml2</t>"));
+            CHECK(Has(extra(ct, "<r><!-- \" --><x>saml2</x></r>"), ">saml2</") && Has(extra(ct, "<r><?p ' ?><x>saml2</x></p></r></r>"), ">saml2</"));
+            CHECK(Has(extra(ct, "<x>saml2</x><r a='pay", true), "<t v=\"pay\"/>") && Has(extra(ct, "<r><x>saml", true), "<t>saml</t>"));
+        }
+        const std::string p = "text/plain";
+        CHECK(extra(p, "<a b='1&quot;' c=d>x</b>") == "<t v=\"1&quot;\"/><t v=\"d\"/><t>x</t>");
+        // Nothing a body holds is copied as it is: "]]>" over a comment, forbidden characters, broken UTF-8.
+        CHECK(extra(p, "<a>]]<!--x-->>saml2</a>") == "<t>]]&gt;saml2</t>");
+        CHECK(extra(p, "<a b='\x01&#0;'>&#xFFFE;\xE9s</b>") == "<t v=\"\xEF\xBF\xBD\xEF\xBF\xBD\"/><t>\xEF\xBF\xBD\xEF\xBF\xBDs</t>");
+        CHECK(extra(p, "<a>&x; & &lt;</b>") == "<t>&amp;x; &amp; &lt;</t>");
+        // Entities: markup in one, a quote that ends no attribute, the first declaration, the blank between two.
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ENTITY a '<x y=\"pay\">sam</x>'>]><r>&a;l2</r>"), "<t v=\"pay\"/>"));
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ENTITY a '\" '>]><r x=\"&a;saml2\"/>"), "<t v=\"&quot; saml2\"/>"));
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ENTITY a 'l2'><!ENTITY a 'no'>]><r>sam&a;</r>"), "<t>saml2</t>"));
+        const std::string two = extra(p, "<!DOCTYPE r [<!ENTITY a 'un'><!ENTITY b 'ion'>]><r>&a; &b;<x/> <x/>s</r>");
+        CHECK(Has(two, "<t>unions</t>") && Has(two, "<t>un ion s</t>") && Has(two, "<t>un ions</t>"));
+        // The document type itself: the URL of an external one, the default of an attribute.
+        CHECK(Has(extra(p, "<!DOCTYPE cXML SYSTEM \"http://h/c.dtd\"><cXML/>"), "<t>&lt;!DOCTYPE cXML SYSTEM &quot;http://h/c.dtd&quot;&gt;</t>"));
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!-- ]> ' --><!ENTITY a 'l2'><!ATTLIST r x CDATA 'sam&a;'>]><r/>"), "<t v=\"saml2\"/>"));
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST y xml:space (default|preserve) 'preserve'>]><r>uni<x/> <x/>on<y> </y>select</r>"), "<t>union select</t>"));
+        // Adobe Illustrator's SVG, and declarations of external entities, pass.
+        CHECK(Has(extra("application/octet-stream", "<?xml version=\"1.0\"?><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/svg11.dtd\" [\r\n"
+                        "<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">\r\n<!ENTITY % x \"y\"><!ENTITY e SYSTEM 'f'>]>\r\n<svg xmlns=\"&ns_svg;\"><g/>&e;</svg>"),
+                  "<t v=\"http://www.w3.org/2000/svg\"/>"));
+        // Not XML, or a type whose bodies AppSec parses or UnsafeStructuredBody judges: no call.
+        for (const char* other : {"", " ", "hello <b>x</b>", "a=1&b=<x>", "<3 you", "< a", "{'a':1}", "12"}) CHECK(extra(p, other).empty());
+        for (const char* ct : {"text/xml", "text/html", "application/json", "multipart/form-data; boundary=b"}) CHECK(extra(ct, "<a>x<!--c-->y</a>").empty());
+        // What SniffBodyType recognises goes as it is, with its copy's additions.
+        CHECK(extra(p, "{\"a\":1}") == "{\"a\":1}" && extra(p, "{\"p\":{\"$ne\":{}}}") == "{\"p\":{\"$ne\":\"\",\"$ne\":{}}}" && extra("text/xml", "[1]") == "[1]");
+        CHECK(extra(p, "<a>x</a>") == "<a>x</a>" && extra(p, "<a>x<b/>y</a>") == "<t>xy</t><a>x<b/>y</a>" && extra(p, "{\"a\":1}", true).empty());
+
+        // HTML as browsers write it: unclosed elements are not nested ever deeper, which would pass the size limit.
+        std::string page = "<!DOCTYPE html><html><body>";
+        for (int k = 0; k < 500; ++k) page += "<p class='c'>Line <b>" + std::to_string(k) + "</b><br>with <a href=\"/x?a=1&b=2\">a link</a>&nbsp;<li>x</p>\n";
+        CHECK(Has(extra(p, page + "</body></html>"), "<t>Line 7with a link&amp;nbsp;x</t>") && !extra(p, page, true).empty());
+
+        // Entities that cannot be followed or grow without end: a detection, in bounded time.
+        auto refused = [](const std::string& body) {
+            std::vector<Reading> out;
+            return !ExtraReadings(RequestInfo(), {}, body, false, 1 << 20, &out) && out.empty();
+        };
+        CHECK(refused("<!DOCTYPE r [<!ENTITY % p \"<!ENTITY a 'saml2'>\">%p;]><r>&a;</r>") && refused("<!DOCTYPE r [<!ENTITY a 'x&a;'>]><r>&a;</r>"));
+        for (const char* use : {"<r>&e9;</r>", "<r a='&e9;'/>"})
+            for (const char* seed : {"lol", ""}) {
+                std::string bomb = "<!DOCTYPE r [<!ENTITY e0 '" + std::string(seed) + "'>";
+                for (int k = 1; k < 10; ++k) {
+                    bomb += "<!ENTITY e" + std::to_string(k) + " '";
+                    for (int m = 0; m < 10; ++m) bomb += "&e" + std::to_string(k - 1) + ";";
+                    bomb += "'>";
+                }
+                CHECK(Seconds([&] { CHECK(refused(bomb + "]>" + use)); }) < 5);
+            }
+        std::vector<Reading> out;
+        CHECK(!ExtraReadings(RequestInfo(), {}, "<a>" + std::string(3000, 'x') + "</b>", false, 2048, &out) && out.empty());  // one value over the limit
+        // Linear time on what a scan could read again and again.
+        for (const char* unit : {"<", "<a>", "<a b=", "<!--", "<![CDATA[", "<!DOCTYPE [", "<!DOCTYPE r [<!ENTITY a '", "&", "<a>&a", "&#1", "</a>", "<a>x"}) {
+            std::string many = "<a>";
+            while (many.size() < (1 << 20)) many += unit;
+            CHECK(Seconds([&] { ExtraReadings(RequestInfo(), {}, many, false, 2 << 20, &out); }) < 5);
+        }
+    }
+
     // Utf8CutLength: only a trailing incomplete character is dropped.
     CHECK(Utf8CutLength("") == 0 && Utf8CutLength("abc") == 3 && Utf8CutLength("a\xC3") == 1);
     CHECK(Utf8CutLength("a\xE4\xB8") == 1 && Utf8CutLength("a\xF0\x9F\x98") == 1 && Utf8CutLength("a\xF0\x9F\x98\x80") == 5);

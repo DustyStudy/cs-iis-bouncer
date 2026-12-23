@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <random>
 #include <set>
 #include <sstream>
@@ -2141,10 +2142,25 @@ std::string_view GoProcInst(std::string_view s, std::string_view param) {
     }
 }
 
+// Past the character reference at s[i] ("&#"), 0 when it is none; cp: its code point, capped at 0x110000.
+size_t SkipCharRef(std::string_view s, size_t i, unsigned long* cp) {
+    const size_t n = s.size();
+    size_t j = i + 2;
+    const bool hex = j < n && s[j] == 'x';
+    j += hex;
+    const size_t d = j;
+    unsigned long v = 0;
+    for (; j < n && (hex ? HexVal(s[j]) >= 0 : s[j] >= '0' && s[j] <= '9'); ++j)
+        v = (std::min)(v * (hex ? 16 : 10) + HexVal(s[j]), 0x110000ul);
+    *cp = v;
+    return j > d && j < n && s[j] == ';' ? j + 1 : 0;
+}
+
 // Coraza reads XML with Go's encoding/xml (Strict off, HTML auto-close and entities) and, on any error, fills no
 // XML field at all; it also keeps each text or CDATA piece as its own value, where .NET's readers join the text of
 // an element across comments, processing instructions and CDATA.
-bool UnsafeXml(std::string_view s, bool truncated) {
+// tail: what completes the start tag a cut body ends in, else untouched. Go drops that tag's attributes, .NET's readers do not.
+bool UnsafeXml(std::string_view s, bool truncated, std::string* tail = nullptr) {
     const size_t n = s.size(), npos = std::string_view::npos;
     // UTF-8 as Go decodes it (no overlong form, surrogate or code point over U+10FFFF), XML characters only.
     bool midChar = false;  // truncated inside a character: Go fails on it anywhere but in a comment or a PI
@@ -2159,14 +2175,8 @@ bool UnsafeXml(std::string_view s, bool truncated) {
         i += len;
     }
     for (size_t a = s.find("&#"); a != npos; a = s.find("&#", a + 2)) {
-        size_t j = a + 2;
-        bool hex = j < n && s[j] == 'x';
-        j += hex;
         unsigned long v = 0;
-        size_t d = j;
-        for (; j < n && (hex ? HexVal(s[j]) >= 0 : s[j] >= '0' && s[j] <= '9'); ++j)
-            v = (std::min)(v * (hex ? 16 : 10) + HexVal(s[j]), 0x110000ul);
-        if (j > d && j < n && s[j] == ';' && !XmlChar(v)) return true;  // Go fails; .NET's readers take it
+        if (SkipCharRef(s, a, &v) && !XmlChar(v)) return true;  // Go fails; .NET's readers take it
     }
     static const char* const kAutoClose[] = {"basefont", "br",  "area",    "link", "img",  "param", "hr",
                                              "input",    "col", "frame",   "isindex", "base", "meta"};
@@ -2237,7 +2247,12 @@ bool UnsafeXml(std::string_view s, bool truncated) {
             return j == n;
         };
         if (j == kBad) return true;
-        if (j == kCut || blank()) return midChar;
+        if (j == kCut) return midChar;
+        auto cut = [&](const char* close) {  // self-closed, as Go's HTML mode needs for <br> and the like
+            if (tail && !end) *tail = close;
+            return midChar;
+        };
+        if (blank()) return cut("/>");
         if (end) {
             if (s[j] != '>') return true;
             // Not Strict, an end tag also closes the open elements inside the one it names; Go fails when it names
@@ -2254,28 +2269,33 @@ bool UnsafeXml(std::string_view s, bool truncated) {
         bool empty = false, ns = false;
         while (s[j] != '>') {
             if (s[j] == '/') {
-                if (++j == n) return midChar;
+                if (++j == n) return cut(">");
                 if (s[j] != '>') return true;
                 empty = true;
                 break;
             }
             std::string_view attrPrefix, attr;
+            const size_t at = j;
             j = SkipXmlQName(s, j, &attrPrefix, &attr);
+            if (j == kCut && !midChar) {  // the start of a name Go refuses would fail the completed tag
+                const std::string whole = std::string(s.substr(at)) + '/';
+                if (SkipXmlQName(whole, 0, &attrPrefix, &attr) == kBad) return true;
+            }
             if (j == kBad) return true;
-            if (j == kCut || blank()) return midChar;
+            if (j == kCut || blank()) return cut("/>");
             ns |= attrPrefix == "xmlns" || (attrPrefix.empty() && attr == "xmlns");
             if (s[j] != '=') continue;  // no value: Go takes the name
             ++j;
-            if (blank()) return midChar;
+            if (blank()) return cut("\"\"/>");
             if (s[j] == '"' || s[j] == '\'') {
                 const char q = s[j++];
                 while (j < n && s[j] != q && s[j] != '<') ++j;
-                if (j < n && s[j] == '<') return true;
-                j += j < n;
+                if (j == n) return cut(q == '"' ? "\"/>" : "'/>");
+                if (s[j++] == '<') return true;
             } else {  // unquoted: these bytes, maybe none
                 while (j < n && (IsAlnum(s[j]) || s[j] == '_' || s[j] == ':' || s[j] == '-')) ++j;
             }
-            if (blank()) return midChar;
+            if (blank()) return cut("/>");
         }
         if (!empty) {
             // Go's HTML mode closes these as soon as they open: an end tag after content then fails the document.
@@ -2292,6 +2312,401 @@ bool UnsafeXml(std::string_view s, bool truncated) {
     }
     return midChar;
 }
+
+// True when s[i], a '<', starts markup rather than text ("a < b", "<3").
+bool XmlMarkup(std::string_view s, size_t i) {
+    const char c = i + 1 < s.size() ? s[i + 1] : '\0';
+    return c == '/' || c == '!' || c == '?' || c == '_' || c == ':' || static_cast<unsigned char>(c) >= 0x80 || (IsAlnum(c) && c > '9');
+}
+
+// Writes the values an application reads from an XML body, well-formed or not, as "<t>text</t>" and "<t v="attribute"/>":
+// element names do not matter to Coraza. Every value is decoded and escaped again, never copied, so no input makes the
+// document one Go's reader fails on (it would then have no value at all).
+// Text is joined as InnerText, XElement.Value and the readers join it: of the whole body, and of each element with two or
+// more pieces of text, so that a rule on a value's start, end or word boundary sees it. Over 2 KB only its first and last
+// 1 KB: what is further inside has the same neighbours in the body's own value. Each join goes out twice when the two
+// differ: without the whitespace-only pieces (XmlDocument's default) and with each run of them as one space.
+class XmlValues {
+public:
+    // all: also the attributes, each piece of text and the DOCTYPE with its entities expanded, for a body AppSec's reader
+    // would fail on; else the joins only, to go with the body. cut: the elements still open at the end go on in what the
+    // application reads. shortcut: a cut page of over 100 unclosed <p> or <li> passes the size limit, leave those out if
+    // HTML is posted under a type AppSec does not parse.
+    XmlValues(std::string_view body, bool all, bool cut) : all_(all), cut_(cut), cap_((std::max)(body.size() * 8, size_t{4096})) {
+        if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);
+        body_ = body;
+    }
+
+    // False when the values pass 8x the body (Coraza's own factor for JSON; at least 4096 bytes), or its entities do, nest
+    // over 16 deep, or can come from a parameter entity.
+    bool Write(std::string* out) {
+        for (;;) {
+            if (!Walk(body_, 0)) return false;
+            EndNode();
+            if (!Segment()) return false;
+            for (; !open_.empty(); Pop())
+                if (cut_ && !Close()) return false;
+            if (runs_ >= (all_ ? 1u : 2u)) {
+                if (from_ == 0 && to_ == dense_.size()) values_.resize(at_);  // the root's, maybe only its edges
+                Text(dense_);
+                if (spaced_.size() != dense_.size()) Text(spaced_);
+            }
+            if (!Fits()) return false;
+            // XmlDocument drops the blank in "&a; &b;" and keeps "&#32;" alone between two tags (mostly: not after an entity),
+            // XElement does the opposite: once more its way, and with entities once with neither kept.
+            if (!again_ || pass_++ == (entities_.empty() ? 1 : 2)) break;
+            dense_.clear(), spaced_.clear();
+            runs_ = segRuns_ = segDense_ = segSpaced_ = work_ = 0;
+            gap_ = false;
+            from_ = to_ = std::string::npos;
+        }
+        *out = loose_ + values_;
+        return true;
+    }
+
+private:
+    enum class Kind { Text, Attribute, Literal };  // Literal: no references in it
+    struct Open {
+        unsigned dense, spaced, runs;  // where its text starts, and the pieces before it
+        bool preserve;                 // xml:space="preserve"
+        unsigned* name;                // its count in names_
+    };
+
+    static bool Ws(unsigned long c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+    bool Fits() const { return loose_.size() + values_.size() + dense_.size() <= cap_; }
+    void Text(std::string_view escaped) { values_.append("<t>").append(escaped).append("</t>"); }
+
+    // Appends s to *to, decoded and escaped. In text a known entity's replacement is walked as markup.
+    bool Decode(std::string_view s, Kind kind, int depth, std::string* to) {
+        for (size_t i = 0; i < s.size();) {
+            unsigned long cp = 0;
+            size_t end = 0;  // past a reference
+            if (s[i] == '&' && kind != Kind::Literal) {
+                if (s.substr(i, 2) == "&#") {
+                    end = SkipCharRef(s, i, &cp);
+                } else {
+                    size_t e = i + 1;
+                    while (e < s.size() && (static_cast<unsigned char>(s[e]) >= 0x80 || IsAlnum(s[e]) || s[e] == '_' ||
+                                            s[e] == ':' || s[e] == '.' || s[e] == '-'))
+                        ++e;
+                    const std::string_view name = s.substr(i + 1, e - i - 1);
+                    if (e < s.size() && s[e] == ';') {
+                        cp = name == "lt" ? '<' : name == "gt" ? '>' : name == "amp" ? '&' : name == "quot" ? '"' : name == "apos" ? '\'' : 0;
+                        const auto it = cp ? entities_.end() : entities_.find(name);
+                        if (cp) end = e + 1;
+                        if (it != entities_.end()) {
+                            work_ += it->second.size() + 1;
+                            if (depth >= 16 || work_ > cap_) return false;
+                            if (kind == Kind::Attribute) {
+                                if (!Decode(it->second, kind, depth + 1, to)) return false;
+                            } else {
+                                again_ = true;
+                                Piece(to, false);
+                                if (pass_ != 1) EndNode();
+                                if (!Walk(it->second, depth + 1)) return false;
+                                if (pass_ != 1) EndNode();
+                            }
+                            i = e + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            const size_t len = end ? end - i : Utf8Char(s, i, &cp);
+            if (!len || !XmlChar(cp)) *to += "\xEF\xBF\xBD";
+            else if (cp == '&') *to += "&amp;";
+            else if (cp == '<') *to += "&lt;";
+            else if (cp == '>') *to += "&gt;";
+            else if (cp == '"') *to += "&quot;";
+            else if (end && (cp >= 0x80 || (Ws(cp) && !pass_))) *to += "&#" + std::to_string(cp) + ";";
+            else if (end) *to += static_cast<char>(cp);
+            else to->append(s.substr(i, len));
+            i += len ? len : 1;
+        }
+        return true;
+    }
+
+    // Moves a piece of text, escaped, into the text node being read.
+    void Piece(std::string* text, bool cdata) {
+        if (text->empty()) return;
+        const bool preserve = !open_.empty() && open_.back().preserve;
+        if (!cdata && !node_ && !preserve && text->find_first_not_of(" \t\r\n") == std::string::npos) {
+            blank_ = true;
+        } else {
+            again_ |= !node_ && text->find_first_not_of(" \t\r\n&#;01239") == std::string::npos && text->find("&#") != std::string::npos;
+            if (gap_) spaced_ += ' ';
+            if (blank_) dense_ += ' ', spaced_ += ' ';
+            runs_ += !node_;
+            gap_ = blank_ = false;
+            node_ = true;
+            dense_ += *text;
+            spaced_ += *text;
+        }
+        text->clear();
+    }
+
+    void EndNode() {
+        gap_ |= blank_;
+        blank_ = node_ = false;
+    }
+
+    // The offset i, or the nearest one before it that splits neither a character nor a reference.
+    static size_t Boundary(const std::string& s, size_t i) {
+        while ((s[i] & 0xC0) == 0x80) --i;
+        for (size_t k = 1; k < 10 && s[i - k] != ';'; ++k)  // the longest is "&#1114111;"
+            if (s[i - k] == '&') return i - k;
+        return i;
+    }
+
+    void Edges(const std::string& s, size_t from) {
+        const std::string_view all = s;
+        if (s.size() - from <= 2048) return Text(all.substr(from));
+        Text(all.substr(from, Boundary(s, from + 1024) - from));
+        Text(all.substr(Boundary(s, s.size() - 1024)));
+    }
+
+    // The text since these offsets, unless it is what went out last (an element whose text is all in one child).
+    bool Emit(size_t dense, size_t spaced) {
+        if (dense == from_ && dense_.size() == to_) return true;
+        from_ = dense, to_ = dense_.size(), at_ = values_.size();
+        Edges(dense_, dense);
+        if (spaced_.size() - spaced != dense_.size() - dense) Edges(spaced_, spaced);
+        return Fits();
+    }
+    bool Close() { return runs_ - open_.back().runs < 2 || Emit(open_.back().dense, open_.back().spaced); }
+    void Pop() {
+        --*open_.back().name;
+        open_.pop_back();
+    }
+    // The text between two tags: one value to a reader, whatever comments and CDATA sections it is made of.
+    bool Segment() { return !all_ || runs_ == segRuns_ || Emit(segDense_, segSpaced_); }
+
+    bool Attribute(std::string_view v) {
+        if (pass_) return true;  // sent by the first
+        std::string text;
+        if (!Decode(v, Kind::Attribute, 0, &text)) return false;
+        if (!text.empty()) loose_.append("<t v=\"").append(text).append("\"/>");
+        return Fits();
+    }
+
+    bool Walk(std::string_view s, int depth) {
+        const size_t n = s.size();
+        auto past = [&s, n](std::string_view end, size_t i) {
+            i = s.find(end, i);
+            return i == std::string_view::npos ? n : i + end.size();
+        };
+        std::string text;
+        for (size_t i = 0; i < n;) {
+            if (s[i] != '<' || !XmlMarkup(s, i)) {
+                if (s[i] == '<' && i + 1 == n) return true;  // cut before its name
+                const size_t e = (std::min)(s.find('<', i + 1), n);
+                if (!Decode(s.substr(i, e - i), Kind::Text, depth, &text)) return false;
+                Piece(&text, false);
+                i = e;
+                continue;
+            }
+            if (s[i + 1] != '!' && s[i + 1] != '?') {
+                if (!Tag(s, &i)) return false;
+                continue;
+            }
+            EndNode();
+            if (s[i + 1] == '?') {
+                i = past("?>", i + 2);
+            } else if (s.substr(i, 4) == "<!--") {
+                i = past("-->", i + 4);
+            } else if (s.substr(i, 9) == "<![CDATA[") {
+                const size_t b = i + 9, e = (std::min)(s.find("]]>", b), n);
+                Decode(s.substr(b, e - b), Kind::Literal, depth, &text);
+                Piece(&text, true);
+                EndNode();
+                i = (std::min)(e + 3, n);
+            } else if (depth || s.substr(i, 9) != "<!DOCTYPE") {
+                i = past(">", i);
+            } else if (!Doctype(s, &i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool Tag(std::string_view s, size_t* at) {
+        const size_t n = s.size();
+        const bool end = s[*at + 1] == '/';
+        size_t j = *at + 1 + end;
+        auto name = [&] {
+            const size_t b = j;
+            while (j < n && !Ws(s[j]) && s[j] != '/' && s[j] != '>' && s[j] != '=') ++j;
+            return s.substr(b, j - b);
+        };
+        auto blank = [&] {
+            while (j < n && Ws(s[j])) ++j;
+            return j == n;
+        };
+        EndNode();
+        if (!Segment()) return false;
+        if (end) {
+            // Elements it closes besides its own (HTML's "<p>a<br>b</p>") are no value to an XML reader, which stops there.
+            const auto it = names_.find(name());
+            if (it != names_.end() && it->second) {
+                while (open_.back().name != &it->second) Pop();
+                if (!Close()) return false;
+                Pop();
+            }
+            j = (std::min)(s.find('>', j), n);
+        } else {
+            const std::string_view element = name();
+            bool preserve = preserved_.count(element) || (!open_.empty() && open_.back().preserve);
+            for (;;) {
+                while (j < n && (Ws(s[j]) || s[j] == '/')) ++j;
+                if (j == n || s[j] == '>') break;
+                const std::string_view attr = name();
+                if (blank()) break;
+                if (s[j] != '=') continue;
+                ++j;
+                if (blank()) break;
+                const size_t b = j;
+                std::string_view v;
+                if (s[j] == '"' || s[j] == '\'') {
+                    j = (std::min)(s.find(s[b], b + 1), n);
+                    v = s.substr(b + 1, j - b - 1);
+                    j += j < n;
+                } else {
+                    while (j < n && !Ws(s[j]) && s[j] != '>') ++j;
+                    v = s.substr(b, j - b);
+                }
+                if (attr == "xml:space") {
+                    std::string text;
+                    if (!Decode(v, Kind::Attribute, 0, &text)) return false;
+                    preserve = text == "preserve";
+                }
+                if (all_ && !Attribute(v)) return false;
+            }
+            if (s[j - 1] != '/') {
+                unsigned* count = &names_[element];
+                ++*count;
+                open_.push_back({static_cast<unsigned>(dense_.size()), static_cast<unsigned>(spaced_.size() + gap_),
+                                 static_cast<unsigned>(runs_), preserve, count});
+            }
+        }
+        segDense_ = dense_.size(), segSpaced_ = spaced_.size() + gap_, segRuns_ = runs_;
+        *at = (std::min)(j + 1, n);
+        return true;
+    }
+
+    // Past the DOCTYPE at s[*at], its internal subset read as far as it gives the document text: entities and default
+    // attribute values. shortcut: what an external DTD or entity adds is not read (the client chose that URL), rules see
+    // the URL only, let the application refuse DTDs.
+    bool Doctype(std::string_view s, size_t* at) {
+        const size_t n = s.size(), start = *at;
+        size_t i = start + 9;
+        std::vector<std::string_view> defaults;
+        auto literal = [&] {  // the quoted value at s[i]
+            const size_t b = i + 1, e = (std::min)(s.find(s[i], b), n);
+            i = (std::min)(e + 1, n);
+            return s.substr(b, e - b);
+        };
+        auto quote = [&] { return i < n && (s[i] == '"' || s[i] == '\''); };
+        auto token = [&] {
+            while (i < n && Ws(s[i])) ++i;
+            const size_t b = i;
+            while (i < n && !Ws(s[i]) && s[i] != '>' && !quote()) ++i;
+            return s.substr(b, i - b);
+        };
+        for (bool subset = false; i < n && (subset || s[i] != '>');) {
+            if (!subset) {
+                if (quote()) literal();
+                else subset = s[i++] == '[';
+            } else if (s[i] == ']') {
+                subset = false;
+                ++i;
+            } else if (s[i] == '%') {  // a parameter entity: it can declare anything
+                return false;
+            } else if (s[i] != '<') {
+                ++i;
+            } else if (s.substr(i, 4) == "<!--" || s.substr(i, 2) == "<?") {
+                const bool comment = s[i + 1] == '!';
+                const size_t e = s.find(comment ? "-->" : "?>", i + (comment ? 4 : 2));
+                i = e == std::string_view::npos ? n : e + (comment ? 3 : 2);
+            } else {
+                const bool entity = s.substr(i, 8) == "<!ENTITY", attlist = s.substr(i, 9) == "<!ATTLIST";
+                i += entity ? 8 : attlist ? 9 : 1;
+                const std::string_view name = token();
+                if (entity && token().empty() && quote())  // a value: neither external nor "% name"
+                    entities_.emplace(name, Replacement(literal()));
+                while (i < n && s[i] != '>') {
+                    if (!quote()) {
+                        ++i;
+                        continue;
+                    }
+                    const std::string_view v = literal();
+                    if (!attlist) continue;
+                    defaults.push_back(v);
+                    if (v == "preserve") preserved_.insert(name);  // xml:space, or an attribute that only looks like it
+                }
+                i += i < n;
+            }
+        }
+        *at = i = (std::min)(i + 1, n);
+        if (!all_ || pass_) return true;
+        std::string text;
+        Decode(s.substr(start, i - start), Kind::Literal, 0, &text);
+        loose_.append("<t>").append(text).append("</t>");
+        for (std::string_view v : defaults)
+            if (!Attribute(v)) return false;
+        return Fits();
+    }
+
+    // An entity's replacement text: character references are read once in its declaration, and what they give is read again
+    // where the entity is used ("&#38;#108;" is "l"). One over U+007F means the same either way.
+    static std::string Replacement(std::string_view v) {
+        std::string out;
+        for (size_t i = 0; i < v.size();) {
+            unsigned long cp = 0;
+            size_t e = v.substr(i, 2) == "&#" ? SkipCharRef(v, i, &cp) : 0;
+            if (e && cp < 0x80) {
+                out += static_cast<char>(cp);
+            } else {
+                if (!e) e = i + 1;
+                out += v.substr(i, e - i);
+            }
+            i = e;
+        }
+        return out;
+    }
+
+    const bool all_, cut_;
+    const size_t cap_;
+    std::string_view body_;
+    std::map<std::string_view, std::string> entities_;  // general, internal; the first declaration counts
+    std::set<std::string_view> preserved_;              // the elements whose xml:space defaults to "preserve"
+    std::map<std::string_view, unsigned> names_;        // how many elements of a name are open
+    std::vector<Open> open_;
+    std::string loose_;                                      // the DOCTYPE and the attributes
+    std::string values_;                                     // the texts
+    std::string dense_, spaced_;                             // the body's text so far, escaped, in both readings
+    size_t runs_ = 0;                                        // the pieces of text in it
+    size_t segDense_ = 0, segSpaced_ = 0, segRuns_ = 0;      // where the text since the last tag starts
+    size_t from_ = std::string::npos, to_ = from_, at_ = 0;  // the last text sent: its place in dense_ and in values_
+    size_t work_ = 0;                                        // bytes of entity text read
+    bool gap_ = false;                                       // a blank node since the last piece: a space to spaced_ only
+    bool blank_ = false, node_ = false;                      // the text node so far is whitespace only, is in the text
+    int pass_ = 0;                                           // 1, 2: another reading of blanks; again_: it can differ
+    bool again_ = false;
+};
+
+// Cuts a values document into XML readings of at most limit bytes, between two values. False when that takes more than
+// kMaxReadings, or one value is longer.
+bool XmlReadings(std::string_view values, size_t limit, std::vector<Reading>* out) {
+    while (!values.empty()) {
+        const size_t n = values.size() <= limit ? values.size() : values.rfind("<t", limit);  // a '<' only starts a tag
+        if (n == 0 || n == std::string_view::npos || out->size() == kMaxReadings) return false;
+        out->push_back({"", std::string(values.substr(0, n)), "application/xml"});
+        values.remove_prefix(n);
+    }
+    return true;
+}
+
+bool IsXmlType(const std::string& sent) { return StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml"); }
 }  // namespace
 
 size_t Utf8CutLength(std::string_view s) {
@@ -2337,18 +2752,31 @@ bool JsonCopy(const std::string& contentType, std::string_view body, bool trunca
     return true;
 }
 
+bool XmlCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out,
+             std::vector<Reading>* rest) {
+    std::string values, tail;
+    if (!IsXmlType(Trim(AppsecContentType(Trim(contentType)))) || UnsafeXml(body, truncated, &tail)) return true;
+    if (!XmlValues(body, false, truncated).Write(&values)) return false;
+    if (values.size() > limit - (std::min)(limit, body.size() + tail.size())) {
+        if (!XmlReadings(values, limit, rest)) return false;
+        values.clear();
+    }
+    if (!values.empty() || !tail.empty()) out->assign(values).append(body).append(tail);
+    return true;
+}
+
 bool UnsafeStructuredBody(const std::string& contentType, std::string_view body, bool truncated) {
     if (body.empty()) return false;
     std::string sent = Trim(AppsecContentType(Trim(contentType)));
     if (StartsWithI(sent, "application/json")) return UnsafeJson(body, truncated);
-    if (StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml")) return UnsafeXml(body, truncated);
+    if (IsXmlType(sent)) return UnsafeXml(body, truncated);
     return false;
 }
 
 std::string SniffBodyType(const std::string& contentType, std::string_view* inspected) {
     const std::string sent = Trim(AppsecContentType(Trim(contentType)));
     if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart") || IsFormUrlencoded(contentType)) return "";
-    const bool xml = StartsWithI(sent, "application/xml") || StartsWithI(sent, "text/xml");
+    const bool xml = IsXmlType(sent);
     std::string_view body = *inspected;
     if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);  // .NET's readers skip it, AppSec's JSON parser fails on it
     std::string type;
@@ -2363,6 +2791,35 @@ std::string SniffBodyType(const std::string& contentType, std::string_view* insp
     }
     if (!type.empty()) *inspected = body;
     return type;
+}
+
+bool ExtraReadings(const RequestInfo&, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
+                   std::vector<Reading>* out) {
+    std::string contentType;
+    for (const auto& h : headers)
+        if (Lower(h.first) == "content-type") contentType = h.second;
+    out->clear();
+    bool ok = true;
+    std::string_view typed = body;
+    const std::string type = bodyCut ? std::string() : SniffBodyType(contentType, &typed);
+    if (!type.empty()) {
+        out->push_back({"", "", type});
+        std::string copy;
+        ok = JsonCopy(type, typed, false, limit, &copy) && XmlCopy(type, typed, false, limit, &copy, out);
+        if (copy.empty()) copy = typed;
+        out->front().body = std::move(copy);
+    } else {
+        const std::string sent = Trim(AppsecContentType(Trim(contentType)));
+        if (typed.substr(0, 3) == "\xEF\xBB\xBF") typed.remove_prefix(3);
+        const size_t i = typed.find_first_not_of(" \t\r\n");
+        if (i == std::string_view::npos || typed[i] != '<' || !XmlMarkup(typed, i) || IsXmlType(sent) ||
+            StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart"))
+            return true;
+        std::string values;
+        ok = XmlValues(typed, true, bodyCut).Write(&values) && XmlReadings(values, limit, out);
+    }
+    if (!ok) out->clear();
+    return ok;
 }
 
 bool PrematureEof(unsigned long contentLength, bool chunked, unsigned long bodyLen) {
