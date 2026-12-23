@@ -6,12 +6,21 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <list>
+#include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
+
+#include "logic.h"
+
+class IHttpContext;
 
 namespace csb {
 
@@ -39,6 +48,173 @@ inline std::string SlotKey(const std::string& ip, unsigned bytes) {
     inet_ntop(AF_INET6, &a, buf, sizeof(buf));
     return std::string(buf) + "/" + std::to_string(bytes * 8);
 }
+
+// The body of one request while it is read asynchronously (Pump in module.cpp): the first max_body_bytes, or one byte
+// more for a body of unknown length (chunked, or HTTP/2 without Content-Length), which tells a body of exactly
+// max_body_bytes from a longer one. Shared by the request, BodyReads and the timer, so it outlives a request that
+// ends while another thread still releases `lock`.
+struct BodyRead {
+    static constexpr DWORD kStart = 16 * 1024;   // first buffer
+    static constexpr ULONGLONG kMaxMs = 10000;   // wall-clock budget for reading one body
+    static constexpr ULONGLONG kResetMs = 2000;  // a cancelled read still pending after this: reset the connection
+    enum class Stop { None, Deadline, Evicted };
+    enum class Cancel { Nothing, Io, Connection };
+
+    // Only for the thread that runs the request's notification, and while nothing is pending.
+    const unsigned long contentLength;
+    const bool chunked;
+    const bool known;  // the length
+    const DWORD cap;
+    std::unique_ptr<BYTE[]> buf;
+    DWORD size = 0, len = 0;
+    bool ended = false;             // EOF
+    Stop stopped = Stop::None;      // cut short by the deadline or an eviction: inspect what arrived, then 408
+    const char* failure = nullptr;  // cannot be read in full: inspect what arrived, then the failure action
+    unsigned long hr = 0;
+
+    // Guarded by lock. Another thread may use ctx only under it and while pending is true: the notification cannot
+    // end before its completion got the lock.
+    SRWLOCK lock = SRWLOCK_INIT;
+    IHttpContext* ctx = nullptr;
+    bool pending = false;
+    bool mayReset = false;  // enforce mode and HTTP/1.x: an HTTP/2 connection carries other streams
+    Stop stop = Stop::None;
+    ULONGLONG stopAt = 0;
+    const ULONGLONG deadline;
+
+    // Owned by BodyReads.
+    struct Holder {
+        size_t reads = 0, bytes = 0;
+    };
+    std::string client;
+    Holder* holder = nullptr;  // null: not counted (evicted)
+    size_t held = 0;           // bytes
+    std::list<std::shared_ptr<BodyRead>>::iterator self;
+
+    BodyRead(unsigned long length, bool isChunked, unsigned maxBody, ULONGLONG now)
+        : contentLength(length), chunked(isChunked), known(length > 0 && !isChunked),
+          cap(known ? (std::min)(static_cast<unsigned long>(maxBody), length) : maxBody + 1), deadline(now + kMaxMs) {}
+
+    bool Done() const { return ended || failure || stopped != Stop::None || len >= cap; }
+
+    // The buffer starts small and doubles as bytes arrive, so a request that claims (Content-Length) or may send a
+    // large body but sends nothing does not cost max_body_bytes. It never moves while a read is pending.
+    DWORD NextSize() const {
+        if (!size) return cap < kStart ? cap : kStart;
+        return size > cap / 2 ? cap : size * 2;
+    }
+    void Grow(DWORD bigger) {
+        std::unique_ptr<BYTE[]> grown(new (std::nothrow) BYTE[bigger]);
+        if (!grown) {  // the URI and headers are still inspected
+            failure = size ? "cannot grow the body buffer" : "cannot allocate the body buffer";
+            return;
+        }
+        if (len) memcpy(grown.get(), buf.get(), len);
+        buf = std::move(grown);
+        size = bigger;
+    }
+
+    // The result of one read, finished at once or later. Under lock.
+    void Took(HRESULT result, DWORD got) {
+        const bool eof = result == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+        if (stop != Stop::None && !eof && (FAILED(result) || got == 0)) {
+            stopped = stop;  // the cancelled read: never an EOF, which would pass a part of a body as all of it
+        } else if (eof || (result == S_OK && got == 0)) {
+            // A part of a body must not be inspected as if it were all of it.
+            if (PrematureEof(contentLength, chunked, len)) failure = "request body ended before Content-Length";
+            ended = true;
+        } else if (FAILED(result) || got == 0) {  // another success code with no bytes is not a known EOF
+            failure = FAILED(result) ? "cannot read the request body" : "unexpected empty body read";
+            hr = static_cast<unsigned long>(result);
+        } else {
+            len += got;
+        }
+    }
+
+    // Ends the read for `why` (the first reason counts); called again until it is over. Under lock. Returns what to do
+    // with ctx now. CancelIo sometimes does not end a read (Microsoft's WebSocket handler resets the connection then).
+    Cancel StopRead(Stop why, ULONGLONG now) {
+        if (stop == Stop::None) {
+            stop = why;
+            stopAt = now;
+        }
+        if (!pending) return Cancel::Nothing;  // the request's own thread sees stop before its next read
+        if (!mayReset || now - stopAt < kResetMs) return Cancel::Io;
+        mayReset = false;
+        return Cancel::Connection;
+    }
+};
+
+// Every body being read. A stalled one holds no thread and no slot, but memory and one of the application's concurrent
+// requests (appConcurrentRequestLimit, 5000 by default), so both are limited, by ending the oldest read of the client
+// that holds the most: a newcomer is never refused.
+// shortcut: over kMaxReads clients stalling at once can end an honest slow upload, limit them in front of IIS if it happens.
+class BodyReads {
+public:
+    static constexpr size_t kMaxReads = 1000;
+    static constexpr size_t kMaxBytes = 64 * 1024 * 1024;  // of buffers; one body of 16 MiB, the largest, needs 24
+
+    void Add(const std::shared_ptr<BodyRead>& r) {
+        std::list<std::shared_ptr<BodyRead>> node(1, r);  // this and the next line may throw; nothing is counted then
+        r->holder = &holders_[r->client];
+        r->self = node.begin();
+        list_.splice(list_.end(), node);
+        ++r->holder->reads;
+        ++reads_;
+    }
+
+    void Remove(BodyRead& r) {
+        Uncount(r);
+        list_.erase(r.self);
+    }
+
+    // The buffer bytes r holds now (old and new while it grows).
+    void Hold(BodyRead& r, size_t bytes) {
+        if (r.holder) {
+            r.holder->bytes += bytes - r.held;
+            bytes_ += bytes - r.held;
+        }
+        r.held = bytes;
+    }
+
+    // Over a limit: the read to end, no longer counted (its memory goes when the cancelled read completes). Else null.
+    std::shared_ptr<BodyRead> Evict() {
+        const bool many = reads_ > kMaxReads;
+        if (!many && bytes_ <= kMaxBytes) return nullptr;
+        auto share = [many](const BodyRead::Holder& h) { return many ? h.reads : h.bytes; };
+        size_t most = 0;
+        for (const auto& h : holders_) most = (std::max)(most, share(h.second));
+        for (const auto& r : list_) {
+            if (!r->holder || share(*r->holder) != most || (!many && !r->held)) continue;
+            Uncount(*r);
+            return r;
+        }
+        return nullptr;
+    }
+
+    // The reads the timer must end: past their deadline, or evicted.
+    void Due(ULONGLONG now, std::vector<std::shared_ptr<BodyRead>>* out) const {
+        for (const auto& r : list_)
+            if (!r->holder || now >= r->deadline) out->push_back(r);
+    }
+
+    bool Empty() const { return list_.empty(); }
+    size_t Clients() const { return holders_.size(); }
+
+private:
+    void Uncount(BodyRead& r) {
+        if (!r.holder) return;
+        --reads_;
+        bytes_ -= r.held;
+        r.holder->bytes -= r.held;
+        if (--r.holder->reads == 0) holders_.erase(r.client);
+        r.holder = nullptr;
+    }
+
+    std::list<std::shared_ptr<BodyRead>> list_;  // oldest first
+    std::unordered_map<std::string, BodyRead::Holder> holders_;
+    size_t reads_ = 0, bytes_ = 0;
+};
 
 // The body slots: `total` at once, at most `cap` for one client (key). Once half of them are taken, at most 2 * cap
 // for an IPv6 /48 (wide; equal to key for IPv4): one host may hold a whole /48, or many customers share it. As slots

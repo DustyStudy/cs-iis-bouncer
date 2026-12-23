@@ -306,6 +306,168 @@ static void TestBodySlots() {
     }
 }
 
+static void TestBodyRead() {
+    using Stop = csb::BodyRead::Stop;
+    using Cancel = csb::BodyRead::Cancel;
+    const HRESULT eof = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF), aborted = HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+    const unsigned kMax = 64 * 1024;
+    {
+        // Content-Length: only the first max_body_bytes, in a buffer that doubles and keeps what is there.
+        csb::BodyRead r(1000000, false, kMax, 0);
+        std::string sizes;
+        while (!r.Done()) {
+            if (r.len == r.size) {
+                r.Grow(r.NextSize());
+                sizes += std::to_string(r.size / 1024) + " ";
+            }
+            const DWORD n = r.size - r.len < 5000 ? r.size - r.len : 5000;
+            for (DWORD i = 0; i < n; ++i) r.buf[r.len + i] = static_cast<BYTE>((r.len + i) * 7);
+            r.Took(S_OK, n);
+        }
+        bool same = true;
+        for (DWORD i = 0; i < r.len; ++i) same &= r.buf[i] == static_cast<BYTE>(i * 7);
+        CHECK(sizes == "16 32 64 " && r.len == kMax && same && !r.failure && r.stopped == Stop::None);
+    }
+    {
+        csb::BodyRead r(5, false, kMax, 0);  // a small body: no more than its length is allocated
+        CHECK(r.NextSize() == 5);
+        r.Took(S_OK, 5);
+        CHECK(r.Done() && !r.failure);
+        csb::BodyRead cut(10, false, kMax, 0);
+        cut.Took(S_OK, 4);
+        CHECK(!cut.Done());
+        cut.Took(eof, 0);
+        CHECK(cut.Done() && cut.failure && cut.len == 4);  // ended before Content-Length
+    }
+    for (HRESULT end : {eof, S_OK}) {  // unknown length: one byte more than max_body_bytes tells a longer body
+        csb::BodyRead r(0, false, 10, 0);
+        CHECK(r.cap == 11 && !r.known);
+        r.Took(S_OK, 10);
+        CHECK(!r.Done());
+        r.Took(end, 0);
+        CHECK(r.Done() && !r.failure && r.stopped == Stop::None);
+        csb::BodyRead both(5, true, 10, 0);  // chunked wins over Content-Length
+        CHECK(!both.known && both.cap == 11);
+    }
+    {
+        csb::BodyRead gone(10, false, kMax, 0);  // the client left: not a stop
+        gone.Took(aborted, 0);
+        CHECK(gone.Done() && gone.failure && gone.hr && gone.stopped == Stop::None);
+        csb::BodyRead odd(10, false, kMax, 0);
+        odd.Took(S_FALSE, 0);
+        CHECK(odd.Done() && odd.failure);
+    }
+    {
+        // The deadline: cancel, keep cancelling, then reset the connection once.
+        csb::BodyRead r(10, false, kMax, 0);
+        r.pending = r.mayReset = true;
+        CHECK(r.StopRead(Stop::Deadline, 10000) == Cancel::Io && r.StopRead(Stop::Evicted, 10500) == Cancel::Io);
+        CHECK(r.StopRead(Stop::Deadline, 12000) == Cancel::Connection && r.StopRead(Stop::Deadline, 12500) == Cancel::Io);
+        r.pending = false;
+        CHECK(r.StopRead(Stop::Deadline, 13000) == Cancel::Nothing);  // completed: ctx may be gone
+        r.Took(aborted, 0);
+        CHECK(r.Done() && r.stopped == Stop::Deadline && !r.failure);
+        // log_only and HTTP/2: never a reset.
+        csb::BodyRead kept(10, false, kMax, 0);
+        kept.pending = true;
+        CHECK(kept.StopRead(Stop::Evicted, 1) == Cancel::Io && kept.StopRead(Stop::Evicted, 100000) == Cancel::Io);
+    }
+    {
+        // Races with the cancel. A chunked body whose cancelled read reports success without bytes is not complete.
+        csb::BodyRead r(0, true, kMax, 0);
+        r.Took(S_OK, 3);
+        r.StopRead(Stop::Evicted, 1);
+        r.Took(S_OK, 0);
+        CHECK(r.stopped == Stop::Evicted && r.len == 3);
+        // Its real end counts, as do the last bytes of a body with a length.
+        csb::BodyRead whole(0, true, kMax, 0);
+        whole.StopRead(Stop::Deadline, 1);
+        whole.Took(eof, 0);
+        CHECK(whole.Done() && whole.stopped == Stop::None && !whole.failure);
+        csb::BodyRead last(3, false, kMax, 0);
+        last.StopRead(Stop::Deadline, 1);
+        last.Took(S_OK, 3);
+        CHECK(last.Done() && last.stopped == Stop::None && last.len == 3);
+    }
+}
+
+static void TestBodyReads() {
+    using Reads = csb::BodyReads;
+    std::vector<std::shared_ptr<csb::BodyRead>> all;
+    auto add = [&all](Reads* reads, const std::string& ip, size_t bytes, ULONGLONG now = 0) {
+        auto r = std::make_shared<csb::BodyRead>(1000, false, 1000, now);
+        r->client = csb::SlotKey(ip, 6);
+        reads->Add(r);
+        reads->Hold(*r, bytes);
+        all.push_back(r);
+        return r;
+    };
+    auto clear = [&all](Reads* reads) {
+        for (auto& r : all) reads->Remove(*r);
+        all.clear();
+        CHECK(reads->Empty() && reads->Clients() == 0 && !reads->Evict());
+    };
+    Reads reads;
+    {
+        // One client opening stalled posts without end: only its own oldest are ended, others are always admitted.
+        auto honest = add(&reads, "198.51.100.1", 16384);
+        for (size_t i = 0; i < Reads::kMaxReads - 1; ++i) add(&reads, "192.0.2.1", 1);
+        CHECK(!reads.Evict());  // at the limit, not over it
+        for (int i = 0; i < 100; ++i) {
+            add(&reads, i % 2 ? "192.0.2.1" : "198.51.100." + std::to_string(i + 2), 1);
+            CHECK(reads.Evict() == all[1 + i] && !reads.Evict());
+        }
+        CHECK(honest->holder);
+        std::vector<std::shared_ptr<csb::BodyRead>> due;
+        reads.Due(0, &due);  // evicted ones stay due until their request ends them
+        CHECK(due.size() == 100 && due[0] == all[1]);
+        clear(&reads);
+    }
+    {
+        // The /64s of one IPv6 /48 count together.
+        add(&reads, "192.0.2.1", 1);
+        for (size_t i = 0; i < Reads::kMaxReads; ++i) add(&reads, "2001:db8:1:" + std::to_string(i % 9999) + "::1", 1);
+        CHECK(reads.Clients() == 2 && reads.Evict() == all[1]);
+        clear(&reads);
+    }
+    {
+        // Every client stalls once: the oldest goes.
+        for (size_t i = 0; i <= Reads::kMaxReads; ++i) add(&reads, "10.0." + std::to_string(i / 256) + "." + std::to_string(i % 256), 1);
+        CHECK(reads.Evict() == all[0] && !reads.Evict());
+        clear(&reads);
+    }
+    {
+        // Memory: the client that holds the most bytes, whatever its number of reads.
+        const size_t mb = 1024 * 1024;
+        for (int i = 0; i < 100; ++i) add(&reads, "198.51.100.1", 16384);
+        for (int i = 0; i < 4; ++i) add(&reads, "192.0.2.1", 15 * mb);
+        CHECK(!reads.Evict());
+        auto newcomer = add(&reads, "203.0.113.1", 0);
+        reads.Hold(*newcomer, 6 * mb);
+        CHECK(reads.Evict() == all[100] && !reads.Evict());
+        reads.Hold(*all[100], 0);  // an evicted read's memory is counted once only
+        reads.Hold(*newcomer, 24 * mb);
+        CHECK(reads.Evict() == all[101] && !reads.Evict());
+        clear(&reads);
+        // One request over the whole limit ends itself; the largest legal body, while its buffer grows, does not.
+        add(&reads, "192.0.2.1", Reads::kMaxBytes + 1);
+        CHECK(reads.Evict() == all[0] && !reads.Evict());
+        clear(&reads);
+        csb::BodyRead largest(0, true, 16 * 1024 * 1024, 0);
+        CHECK(largest.cap + size_t{largest.cap} / 2 <= Reads::kMaxBytes);
+    }
+    {
+        std::vector<std::shared_ptr<csb::BodyRead>> due;
+        add(&reads, "192.0.2.1", 1, 1000);
+        add(&reads, "192.0.2.1", 1, 2000);
+        reads.Due(1000 + csb::BodyRead::kMaxMs - 1, &due);
+        CHECK(due.empty());
+        reads.Due(1000 + csb::BodyRead::kMaxMs, &due);
+        CHECK(due.size() == 1 && due[0] == all[0]);
+        clear(&reads);
+    }
+}
+
 static void TestBodyLimitLog() {
     const int64_t t0 = 1000000;
     long dropped = 0;
@@ -349,6 +511,8 @@ int main() {
     TestRequestReading();
     TestEmptyHeaders();
     TestBodySlots();
+    TestBodyRead();
+    TestBodyReads();
     TestBodyLimitLog();
     {
         Server sv;

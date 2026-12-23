@@ -54,12 +54,17 @@ volatile LONG64 g_failingSince = 0;     // tick of the first failure since AppSe
 volatile LONG64 g_lastFailure = 0;
 const LONG64 kUnprotectedMs = 60000;    // no verdict for this long, whatever the failure: protection is lost
 const LONG64 kFailureGapMs = 30000;     // failures further apart than this are separate incidents
-// Requests with a body being read or inspected; each holds an IIS thread and AppSec's time, so they are capped
-// process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
+// Requests with a body over kFailClosedBytes being inspected; each holds an IIS thread and AppSec's time, so they are
+// capped process-wide and per client (one client must not take every slot): max_concurrent_bodies(_per_client).
 SRWLOCK g_slotLock = SRWLOCK_INIT;
 csb::BodySlots g_slots;  // guarded by g_slotLock
-const DWORD kBodyStart = 16 * 1024;     // first buffer for bodies of unknown length
-const ULONGLONG kBodyReadMs = 10000;    // wall-clock budget for reading one body
+// Bodies being read. g_readsLock and a BodyRead's own lock are never held together: CancelIo under the second one may
+// take a while, and every request with a body needs the first.
+SRWLOCK g_readsLock = SRWLOCK_INIT;
+csb::BodyReads g_reads;           // guarded by g_readsLock, as is g_readTimerOn
+PTP_TIMER g_readTimer = nullptr;  // runs while g_reads is not empty: ends reads that are due
+bool g_readTimerOn = false;
+const DWORD kReadTimerMs = 500;
 
 // 64-bit globals: a plain read can tear on x86.
 LONG64 Load64(volatile LONG64* p) { return InterlockedCompareExchange64(p, 0, 0); }
@@ -74,8 +79,8 @@ LogLimit g_verdictLog;  // events 1000/1001 on an AppSec verdict
 LogLimit g_localLog;    // events 1000/1001 on a local check: cheap to trigger, so they must not hide the others
 LogLimit g_passedLog;   // failures where the request went on uninspected
 LogLimit g_failedLog;   // failures where it was blocked: must not hide the ones that passed
-LogLimit g_busyLog;     // too many concurrent body reads
-LogLimit g_slowBodyLog; // body read deadline reached and the request not blocked
+LogLimit g_busyLog;     // no body slot left
+LogLimit g_slowBodyLog; // body read ended at its deadline or evicted, and the request not blocked
 LogLimit g_bodyLostLog; // InsertEntityBody failed, request answered 500
 SRWLOCK g_bodyLimitLock = SRWLOCK_INIT;
 csb::BodyLimitLog g_bodyLimitLog;  // body longer than max_body_bytes, allowed; guarded by g_bodyLimitLock
@@ -131,6 +136,50 @@ struct BodyReadSlot {
     BodyReadSlot(const BodyReadSlot&) = delete;
     BodyReadSlot& operator=(const BodyReadSlot&) = delete;
 };
+
+// Ends a body read that is late or evicted: with it pending, its completion then resumes the request.
+void EndRead(csb::BodyRead& r, csb::BodyRead::Stop why) {
+    SrwExclusive guard(&r.lock);
+    switch (r.StopRead(why, GetTickCount64())) {
+    case csb::BodyRead::Cancel::Io:
+        r.ctx->CancelIo();  // an error (nothing left to cancel) means the completion is on its way
+        break;
+    case csb::BodyRead::Cancel::Connection:
+        r.ctx->GetResponse()->ResetConnection();
+        break;
+    default:
+        break;
+    }
+}
+
+void CALLBACK OnReadTimer(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER timer) {
+    try {
+        std::vector<std::shared_ptr<csb::BodyRead>> due;
+        {
+            SrwExclusive guard(&g_readsLock);
+            g_reads.Due(GetTickCount64(), &due);
+            if (g_reads.Empty()) {
+                SetThreadpoolTimer(timer, nullptr, 0, 0);
+                g_readTimerOn = false;
+            }
+        }
+        for (const auto& r : due) EndRead(*r, csb::BodyRead::Stop::Deadline);
+    } catch (...) {  // no memory: the next tick tries again
+    }
+}
+
+// Counts the buffer bytes of a read and, over a limit, ends other reads (or this one).
+void HoldBytes(csb::BodyRead& r, size_t bytes) {
+    std::shared_ptr<csb::BodyRead> victim;
+    do {
+        {
+            SrwExclusive guard(&g_readsLock);
+            g_reads.Hold(r, bytes);
+            victim = g_reads.Evict();
+        }
+        if (victim) EndRead(*victim, csb::BodyRead::Stop::Evicted);
+    } while (victim);
+}
 
 bool ShouldLogBodyLimit(const std::string& ip, const std::string& path, LONG64 now, LONG* suppressed) {
     const std::string key = csb::SlotKey(ip, 6);  // one IPv6 host may hold many /64s
@@ -291,6 +340,13 @@ void Init() {
     g_path = path[0] ? path : L"/";
     g_secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
 
+    g_readTimer = CreateThreadpoolTimer(OnReadTimer, nullptr, nullptr);
+    if (!g_readTimer) {  // body reads would have no deadline
+        g_initFailed = true;
+        Log(EVENTLOG_ERROR_TYPE, kEvConfig,
+            "cannot create a timer (" + std::to_string(GetLastError()) + "); appsec_failure_action applies to every request");
+        return;
+    }
     // Asynchronous, so appsec_timeout_ms can be one deadline for the whole call (see appsec_client.cpp).
     g_session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
                             WINHTTP_FLAG_ASYNC);
@@ -349,6 +405,12 @@ void Shutdown() {
         } catch (...) {
         }
     }
+    if (g_readTimer) {
+        SetThreadpoolTimer(g_readTimer, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(g_readTimer, TRUE);
+        CloseThreadpoolTimer(g_readTimer);
+        g_readTimer = nullptr;
+    }
     if (g_connect) WinHttpCloseHandle(g_connect);
     if (g_session) WinHttpCloseHandle(g_session);
     if (g_eventSource) DeregisterEventSource(g_eventSource);
@@ -383,6 +445,32 @@ std::string Known(const HTTP_REQUEST* raw, HTTP_HEADER_ID id) {
     const HTTP_KNOWN_HEADER& h = raw->Headers.KnownHeaders[id];
     return h.pRawValue ? std::string(h.pRawValue, h.RawValueLength) : std::string();
 }
+
+csb::Headers RequestHeaders(const HTTP_REQUEST* raw) {
+    csb::Headers headers;
+    for (int i = 0; i < HttpHeaderRequestMaximum; ++i) {
+        const HTTP_KNOWN_HEADER& kh = raw->Headers.KnownHeaders[i];
+        if (kh.pRawValue) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
+    }
+    for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i) {
+        const HTTP_UNKNOWN_HEADER& uh = raw->Headers.pUnknownHeaders[i];
+        if (uh.pName)  // pRawValue can be null for an empty value; the application still finds the header
+            headers.emplace_back(std::string(uh.pName, uh.NameLength),
+                                 uh.pRawValue ? std::string(uh.pRawValue, uh.RawValueLength) : std::string());
+    }
+    return headers;
+}
+
+struct BodyInfo {
+    unsigned long contentLength;
+    bool chunked, present;
+    explicit BodyInfo(const HTTP_REQUEST* raw)
+        : contentLength(strtoul(Known(raw, HttpHeaderContentLength).c_str(), nullptr, 10)),
+          chunked(!Known(raw, HttpHeaderTransferEncoding).empty()),
+          // HTTP/2 bodies may come without Content-Length; http.sys flags requests that still have a body to read.
+          present(contentLength > 0 || chunked || raw->EntityChunkCount > 0 ||
+                  (raw->Flags & HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS) != 0) {}
+};
 
 // The IIS site name in UTF-8, as it is in the config file.
 std::string SiteName(IHttpContext* ctx) {
@@ -510,8 +598,10 @@ void LogFailure(bool block, const char* what, const std::string& detail) {
 }
 
 // Answers with a short plain-text status and ends the request. id: the event's request_id, shown to the client.
+// dropRest: the client still owes a part of its body: close the connection instead of waiting for it (http.sys would,
+// for up to 120 s). HTTP/1.x only: on HTTP/2 it may end the connection's other streams.
 REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const char* reason, const char* body,
-                                       const std::string& id = std::string()) {
+                                       const std::string& id = std::string(), bool dropRest = false) {
     if (code == 403 || code == 503) InterlockedIncrement64(&g_count.blocked);
     if (!id.empty()) {  // request memory: IIS may still read the chunk after this returns
         const size_t n = strlen(body) + id.size() + 32;
@@ -520,6 +610,7 @@ REQUEST_NOTIFICATION_STATUS SendStatus(IHttpContext* ctx, USHORT code, const cha
     }
     IHttpResponse* resp = ctx->GetResponse();
     resp->Clear();
+    if (dropRest && ctx->GetRequest()->GetRawHttpRequest()->Version.MajorVersion < 2) resp->SetNeedDisconnect();
     resp->SetStatus(code, reason);
     resp->SetHeader(HttpHeaderContentType, "text/plain", 10, TRUE);
     HTTP_DATA_CHUNK chunk;
@@ -575,11 +666,37 @@ public:
             } catch (...) {
             }
         }
+        return Run(ctx, nullptr);
+    }
+
+    REQUEST_NOTIFICATION_STATUS OnAsyncCompletion(IHttpContext* ctx, DWORD, BOOL, IHttpEventProvider*,
+                                                  IHttpCompletionInfo* info) override {
+        return Run(ctx, info);
+    }
+
+private:
+    std::shared_ptr<csb::BodyRead> read_;  // set once, before the first read; null: no body to read
+
+    // The request from its start (info null) or from the end of an asynchronous read. After a PENDING result another
+    // thread may already have ended the request and deleted this object: nothing of either may be used then.
+    REQUEST_NOTIFICATION_STATUS Run(IHttpContext* ctx, IHttpCompletionInfo* info) {
         bool bodyHeld = false;  // body bytes read but not yet put back
         size_t sentBytes = 0;   // what AppSec is (or would be) sent so far; SIZE_MAX after a timeout
         csb::Policy policy = g_cfg;  // until Check has resolved the site's and path's overrides
+        std::shared_ptr<csb::BodyRead> read;  // declared before any guard on its lock: the lock outlives its release
         try {
-            return Check(ctx, &policy, &bodyHeld, &sentBytes);
+            if (info) {
+                read = read_;
+                if (!read || !Completed(*read, info))
+                    return ApplyFailure(ctx, policy, "unexpected completion in the bouncer", std::string());
+            } else {
+                read = read_ = StartRead(ctx);
+            }
+            if (read) {
+                if (Pump(ctx, read.get())) return RQ_NOTIFICATION_PENDING;
+                bodyHeld = read->len != 0;
+            }
+            return Check(ctx, read.get(), &policy, &bodyHeld, &sentBytes);
         } catch (...) {  // the failure action, never an unhandled exception in the worker process
             // A request whose body was consumed must not go on without it, whatever the failure action.
             if (bodyHeld) return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n");
@@ -587,7 +704,68 @@ public:
         }
     }
 
-private:
+    // The body read of this request, counted in g_reads until Pump ends it; null when no body is inspected.
+    static std::shared_ptr<csb::BodyRead> StartRead(IHttpContext* ctx) {
+        const HTTP_REQUEST* raw = ctx->GetRequest()->GetRawHttpRequest();
+        const BodyInfo info(raw);
+        if (!info.present) return nullptr;
+        const csb::Policy pol = PolicyOf(ctx);
+        if (pol.off || !pol.max_body_bytes) return nullptr;
+        auto read = std::make_shared<csb::BodyRead>(info.contentLength, info.chunked, pol.max_body_bytes, GetTickCount64());
+        read->ctx = ctx;
+        read->mayReset = !pol.log_only && raw->Version.MajorVersion < 2;
+        read->client = csb::SlotKey(csb::ClientIp(FormatIp(ctx->GetRequest()->GetRemoteAddress()), g_cfg, RequestHeaders(raw)), 6);
+        SrwExclusive guard(&g_readsLock);
+        g_reads.Add(read);
+        if (!g_readTimerOn) {
+            LARGE_INTEGER first;
+            first.QuadPart = -10000LL * kReadTimerMs;  // relative, in 100 ns
+            FILETIME due = {first.LowPart, static_cast<DWORD>(first.HighPart)};
+            SetThreadpoolTimer(g_readTimer, &due, kReadTimerMs, 100);
+            g_readTimerOn = true;
+        }
+        return read;
+    }
+
+    // Reads the body into read->buf. True: a read is pending and its completion resumes the request. False: it is over,
+    // and nothing else uses ctx any more. Never throws.
+    static bool Pump(IHttpContext* ctx, csb::BodyRead* read) {
+        while (!read->Done()) {
+            if (read->len == read->size) {
+                const DWORD bigger = read->NextSize();
+                HoldBytes(*read, size_t{read->size} + bigger);
+                read->Grow(bigger);
+                HoldBytes(*read, read->size);
+                if (read->failure) break;
+            }
+            SrwExclusive guard(&read->lock);
+            if (read->stop != csb::BodyRead::Stop::None) {
+                read->stopped = read->stop;
+                break;
+            }
+            DWORD got = 0;
+            BOOL pending = FALSE;
+            HRESULT hr = ctx->GetRequest()->ReadEntityBody(read->buf.get() + read->len, read->size - read->len, TRUE, &got, &pending);
+            if (pending) {  // the completion waits for the lock
+                read->pending = true;
+                return true;
+            }
+            read->Took(hr, got);
+        }
+        SrwExclusive guard(&g_readsLock);
+        g_reads.Remove(*read);
+        return false;
+    }
+
+    // False: no read was pending.
+    static bool Completed(csb::BodyRead& read, IHttpCompletionInfo* info) {
+        SrwExclusive guard(&read.lock);
+        if (!read.pending) return false;
+        read.pending = false;
+        read.Took(info->GetCompletionStatus(), info->GetCompletionBytes());
+        return true;
+    }
+
     // The settings for this request's site and path.
     static csb::Policy PolicyOf(IHttpContext* ctx) {
         if (g_cfg.overrides.empty()) return g_cfg;
@@ -599,7 +777,8 @@ private:
         return csb::PolicyFor(g_cfg, SiteName(ctx), cooked, elsewhere, readings);
     }
 
-    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, csb::Policy* policy, bool* bodyHeld, size_t* sentBytes) {
+    static REQUEST_NOTIFICATION_STATUS Check(IHttpContext* ctx, csb::BodyRead* read, csb::Policy* policy, bool* bodyHeld,
+                                             size_t* sentBytes) {
         IHttpRequest* req = ctx->GetRequest();
         const HTTP_REQUEST* raw = req->GetRawHttpRequest();
         // For the catch-all (FailureBlocks), counted before anything can throw: URL and header bytes.
@@ -607,7 +786,20 @@ private:
         for (int i = 0; i < HttpHeaderRequestMaximum; ++i) rawBytes += raw->Headers.KnownHeaders[i].RawValueLength;
         for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i)
             rawBytes += raw->Headers.pUnknownHeaders[i].NameLength + raw->Headers.pUnknownHeaders[i].RawValueLength;
-        *sentBytes = rawBytes;
+        // The first max_body_bytes of the body (de-chunked by IIS) were read; they go to AppSec and back to the request;
+        // any remainder stays queued in http.sys for the application to read. Put them back before anything that can
+        // throw or answer, so a request that continues keeps its body.
+        // InsertEntityBody keeps the pointer until the request ends, so the bytes move to request memory.
+        void* body = nullptr;
+        DWORD bodyLen = read ? read->len : 0;
+        *sentBytes = rawBytes + bodyLen;
+        if (bodyLen) {
+            body = ctx->AllocateRequestMemory(bodyLen);
+            if (body) memcpy(body, read->buf.get(), bodyLen);
+        }
+        if (read) read->buf.reset();
+        const bool bodyLost = bodyLen && (!body || FAILED(req->InsertEntityBody(body, bodyLen)));
+        if (!bodyLost) *bodyHeld = false;
 
         csb::RequestInfo ri;
         const std::string peer = FormatIp(req->GetRemoteAddress());
@@ -624,18 +816,7 @@ private:
         ri.user_agent = Known(raw, HttpHeaderUserAgent);
         ri.http_version = raw->Version.MajorVersion * 10 + raw->Version.MinorVersion;
 
-        csb::Headers headers;
-        for (int i = 0; i < HttpHeaderRequestMaximum; ++i) {
-            const HTTP_KNOWN_HEADER& kh = raw->Headers.KnownHeaders[i];
-            if (kh.pRawValue) headers.emplace_back(kKnownHeaders[i], std::string(kh.pRawValue, kh.RawValueLength));
-        }
-        for (USHORT i = 0; i < raw->Headers.UnknownHeaderCount; ++i) {
-            const HTTP_UNKNOWN_HEADER& uh = raw->Headers.pUnknownHeaders[i];
-            if (uh.pName)  // pRawValue can be null for an empty value; the application still finds the header
-                headers.emplace_back(std::string(uh.pName, uh.NameLength),
-                                     uh.pRawValue ? std::string(uh.pRawValue, uh.RawValueLength) : std::string());
-        }
-
+        const csb::Headers headers = RequestHeaders(raw);
         ri.ip = csb::ClientIp(peer, g_cfg, headers);
         const std::string id = NewRequestId();
         // Trusted fields first; every client-controlled value is quoted (LogValue), so none can forge a field.
@@ -645,122 +826,67 @@ private:
                    " uri=" + csb::LogValue(csb::LogUri(ri.uri, g_cfg.log_query));
         };
 
-        // Body: the first max_body_bytes (de-chunked by IIS) are read, sent to AppSec, and put back with
-        // InsertEntityBody; any remainder stays queued in http.sys for the application to read.
-        // shortcut: the read is synchronous, so a client trickling a body holds an IIS thread (at most
-        // max_concurrent_bodies of them, a share of those per client, see csb::BodySlots, for at most
-        // kBodyReadMs plus one ReadEntityBody call, which can block until IIS/http.sys entity-body timeout).
-        void* body = nullptr;
-        DWORD bodyLen = 0;
-        std::string bodyNote;
-        bool readTimedOut = false;
-        bool bodyCut = true;  // only a prefix (maybe none) of the body was read: a multipart close may be missing
-        const char* readFailure = nullptr;  // the body could not be read in full: inspect what arrived
-        std::string cl = Known(raw, HttpHeaderContentLength);
-        unsigned long contentLength = cl.empty() ? 0 : strtoul(cl.c_str(), nullptr, 10);
-        bool chunked = !Known(raw, HttpHeaderTransferEncoding).empty();
-        // HTTP/2 bodies may come without Content-Length; http.sys flags requests that still have a body to read.
-        bool hasBody = contentLength > 0 || chunked || raw->EntityChunkCount > 0 ||
-                       (raw->Flags & HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS) != 0;
+        if (bodyLost) {
+            // The application would get a truncated body, so end the request even in log_only.
+            LONG dropped = 0;
+            try {  // the 500 must happen even if building the log line fails
+                if (ShouldLog(&g_bodyLostLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
+                    Log(EVENTLOG_ERROR_TYPE, kEvFailure,
+                        "cannot put the request body back; request body lost, request answered 500" + Suppressed(dropped) + where());
+            } catch (...) {
+            }
+            return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n", id);
+        }
+        using Stop = csb::BodyRead::Stop;
+        const BodyInfo info(raw);
+        const unsigned long contentLength = info.contentLength;
+        const bool hasBody = read || info.present;
         bool capped = hasBody;  // more body than AppSec is shown (all of it with max_body_bytes 0)
-        // Held through the AppSec calls for a body large enough to make them slow (they queue up in AppSec too).
-        std::optional<BodyReadSlot> slot;
-        if (pol.max_body_bytes && hasBody) {
-            slot.emplace(ri.ip);
-            if (!slot->taken) {
-                // Never let the request skip inspection: that would be a bypass anyone can trigger.
-                LONG dropped = 0;
-                bool logIt = ShouldLog(&g_busyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped);
-                if (pol.log_only) InterlockedIncrement64(&g_count.uninspected);
-                try {  // the 503 must happen even if building the log line fails
-                    std::string what = pol.log_only ? "passed (log_only)" : "answered 503";
-                    if (logIt)
-                        Log(EVENTLOG_WARNING_TYPE, kEvFailure,
-                            std::string("inspection skipped: too many concurrent requests with a body") +
-                                (slot->ipFull ? " from this IP" : "") + "; request " + what + Suppressed(dropped) +
-                                where());
-                } catch (...) {
-                }
-                if (pol.log_only) return RQ_NOTIFICATION_CONTINUE;
-                return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n", id);
-            }
-            // A body of unknown length (chunked, or HTTP/2 without Content-Length): one byte more than AppSec is
-            // shown, which tells a body of exactly max_body_bytes from a longer one.
-            const bool known = contentLength > 0 && !chunked;
-            const DWORD cap = known ? (std::min)(pol.max_body_bytes, static_cast<unsigned>(contentLength)) : pol.max_body_bytes + 1;
-            // Start small and double as bytes arrive, so a request that claims (Content-Length) or may send
-            // a large body but sends nothing does not cost max_body_bytes. The buffer is on the heap and
-            // freed here: request memory would keep every outgrown buffer until the request ends.
-            DWORD size = cap < kBodyStart ? cap : kBodyStart;
-            std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[size]);
-            if (!buf) readFailure = "cannot allocate the body buffer";  // URI and headers are still inspected
-            unsigned long readHr = 0;
-            ULONGLONG deadline = GetTickCount64() + kBodyReadMs;
-            while (buf && bodyLen < cap) {
-                if (GetTickCount64() > deadline) {  // a trickled body must not hold a slot for ever
-                    readTimedOut = true;  // inspect what arrived; see the 408 below
-                    break;
-                }
-                if (bodyLen == size) {
-                    DWORD bigger = size > cap / 2 ? cap : size * 2;
-                    std::unique_ptr<BYTE[]> grown(new (std::nothrow) BYTE[bigger]);
-                    if (!grown) {
-                        readFailure = "cannot grow the body buffer";
-                        break;
-                    }
-                    memcpy(grown.get(), buf.get(), bodyLen);
-                    buf = std::move(grown);
-                    size = bigger;
-                }
-                DWORD got = 0;
-                BOOL pending = FALSE;
-                HRESULT hr = req->ReadEntityBody(buf.get() + bodyLen, size - bodyLen, FALSE, &got, &pending);
-                if (hr == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) || (hr == S_OK && got == 0)) {
-                    // A part of a body must not be inspected as if it were all of it.
-                    if (csb::PrematureEof(contentLength, chunked, bodyLen)) readFailure = "request body ended before Content-Length";
-                    break;
-                }
-                if (FAILED(hr) || got == 0) {  // another success code with no bytes is not a known EOF
-                    readFailure = FAILED(hr) ? "cannot read the request body" : "unexpected empty body read";
-                    readHr = static_cast<unsigned long>(hr);
-                    break;
-                }
-                bodyLen += got;
-                *sentBytes = rawBytes + bodyLen;
-                *bodyHeld = true;  // only once bytes were really consumed
-            }
-            // Put the bytes back before anything that can throw, so a request that continues keeps its body.
-            // InsertEntityBody keeps the pointer until the request ends, so the bytes move to request memory.
-            if (bodyLen) {
-                body = ctx->AllocateRequestMemory(bodyLen);
-                if (body) memcpy(body, buf.get(), bodyLen);
-            }
-            buf.reset();
-            if (bodyLen && (!body || FAILED(req->InsertEntityBody(body, bodyLen)))) {
-                // The application would get a truncated body, so end the request even in log_only.
-                LONG dropped = 0;
-                try {  // the 500 must happen even if building the log line fails
-                    if (ShouldLog(&g_bodyLostLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
-                        Log(EVENTLOG_ERROR_TYPE, kEvFailure,
-                            "cannot put the request body back; request body lost, request answered 500" + Suppressed(dropped) +
-                                where());
-                } catch (...) {
-                }
-                return SendStatus(ctx, 500, "Internal Server Error", "Internal Server Error\r\n", id);
-            }
-            *bodyHeld = false;
-            capped = bodyLen > pol.max_body_bytes || (known && contentLength > pol.max_body_bytes && bodyLen == cap);
+        bool bodyCut = true;    // only a prefix (maybe none) of the body was read: a multipart close may be missing
+        const Stop readStop = read ? read->stopped : Stop::None;  // the client was too slow, or the read was evicted
+        const char* readFailure = read ? read->failure : nullptr;
+        std::string bodyNote;
+        if (read) {
+            capped = bodyLen > pol.max_body_bytes || (read->known && contentLength > pol.max_body_bytes && bodyLen == read->cap);
             bodyLen = (std::min)(bodyLen, static_cast<DWORD>(pol.max_body_bytes));  // from here: what is inspected
             if (capped) bodyNote = " body=truncated-to-max_body_bytes";
-            // A timed-out or failed read was cut short too (it gets 408 or the failure action anyway).
-            bodyCut = capped || readTimedOut || readFailure != nullptr;
-            if (readTimedOut) bodyNote = " body=read-timeout-at-" + std::to_string(bodyLen) + "-bytes";
+            // A stopped or failed read was cut short too (it gets 408 or the failure action anyway).
+            bodyCut = capped || readStop != Stop::None || readFailure != nullptr;
+            if (readStop != Stop::None)
+                bodyNote = (readStop == Stop::Evicted ? " body=read-evicted-at-" : " body=read-timeout-at-") + std::to_string(bodyLen) + "-bytes";
             // Returning here would skip the URI and headers too, a bypass any client can trigger by
             // cutting its body short: inspect what arrived; a 403 blocks, anything else is the failure action.
             if (readFailure)
                 bodyNote = " body=read-stopped-at-" + std::to_string(bodyLen) + "-bytes" +
-                           (readHr ? " hr=" + std::to_string(readHr) : std::string());
+                           (read->hr ? " hr=" + std::to_string(read->hr) : std::string());
         }
+        // Held through the AppSec calls of a request that sends enough body to make them slow (they queue up in AppSec
+        // too). Never while a body is read: a client that stalls has none.
+        std::optional<BodyReadSlot> slot;
+        // False when there is none: the request must then end with `noSlot`.
+        auto takeSlot = [&]() {
+            if (slot) return true;
+            slot.emplace(ri.ip);
+            if (slot->taken) return true;
+            // Never let the request skip inspection: that would be a bypass anyone can trigger.
+            LONG dropped = 0;
+            bool logIt = ShouldLog(&g_busyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped);
+            if (pol.log_only) InterlockedIncrement64(&g_count.uninspected);
+            try {  // the 503 must happen even if building the log line fails
+                std::string what = pol.log_only ? "passed (log_only)" : "answered 503";
+                if (logIt)
+                    Log(EVENTLOG_WARNING_TYPE, kEvFailure,
+                        std::string("inspection skipped: too many concurrent requests with a body") +
+                            (slot->ipFull ? " from this IP" : "") + "; request " + what + Suppressed(dropped) + where());
+            } catch (...) {
+            }
+            return false;
+        };
+        auto noSlot = [&]() {
+            if (pol.log_only) return RQ_NOTIFICATION_CONTINUE;
+            return SendStatus(ctx, 503, "Service Unavailable", "Service Unavailable\r\n", id, readStop != Stop::None);
+        };
+        if (bodyLen > csb::kFailClosedBytes && !takeSlot()) return noSlot();
 
         LARGE_INTEGER t0, t1, freq;
         QueryPerformanceCounter(&t0);
@@ -782,8 +908,9 @@ private:
         // AppSec reads raw bytes and would see nothing, so a charset it cannot read is a detection.
         // A body that carries its own charset (UTF-16/32 byte-order mark, XML encoding) is the same case.
         const HTTP_KNOWN_HEADER* kh = raw->Headers.KnownHeaders;
-        const bool charsetApplies = hasBody || csb::SystemWebHasBody(kh[HttpHeaderContentLength].pRawValue != nullptr, cl,
-                                                                     kh[HttpHeaderTransferEncoding].pRawValue != nullptr);
+        const bool charsetApplies =
+            hasBody || csb::SystemWebHasBody(kh[HttpHeaderContentLength].pRawValue != nullptr, Known(raw, HttpHeaderContentLength),
+                                             kh[HttpHeaderTransferEncoding].pRawValue != nullptr);
         bool badCharset = !allowed(csb::kCheckCharset) &&
                           ((charsetApplies && csb::UnsafeBodyCharset(ct)) || csb::UnsafeDevcapCharset(headers) ||
                            csb::UnsafeAscii(charsetApplies ? ct : std::string(), headers, text,
@@ -847,7 +974,7 @@ private:
         }
         const size_t sentLen = (std::max)({static_cast<size_t>(inspectLen), static_cast<size_t>(bodyLen), typed.size()});
         // By what AppSec gets: a 16 KB form can grow to 120 KB in the copy, and AppSec's time with it.
-        if (sentLen <= csb::kFailClosedBytes) slot.reset();
+        if (sentLen > csb::kFailClosedBytes && !takeSlot()) return noSlot();
         // In log_only a locally refused request goes on, so AppSec still sees it, as sent: its rules may match too.
         const bool ask = !localReject || pol.log_only;
         // A multipart copy leaves the query's and cookies' own joins to the URI (MultipartCopy).
@@ -922,7 +1049,7 @@ private:
                 } catch (...) {
                 }
             }
-            return Pass(ctx, pol, readTimedOut, where, bodyNote, id);
+            return Pass(ctx, pol, readStop, where, bodyNote, id);
         }
 
         // From here the verdict is decided: a failure to build a log line must not turn a 403 into a pass.
@@ -980,27 +1107,30 @@ private:
             } catch (...) {
             }
         }
-        if (!block) return Pass(ctx, pol, readTimedOut, where, bodyNote, id);
-        return SendStatus(ctx, 403, "Forbidden", "Forbidden\r\n", id);
+        if (!block) return Pass(ctx, pol, readStop, where, bodyNote, id);
+        return SendStatus(ctx, 403, "Forbidden", "Forbidden\r\n", id, readStop != Stop::None);
     }
 
     // Lets an uninspected-or-allowed request go on, except that in enforce mode a client that did not
-    // send its body within the read deadline gets 408 (its body was only partly inspected). A timed-out
-    // read is logged either way (event 1002, at most once a minute).
+    // send its body within the read deadline, or whose read was evicted, gets 408 (its body was only partly
+    // inspected). Such a read is logged either way (event 1002, at most once a minute).
     template <class Where>
-    static REQUEST_NOTIFICATION_STATUS Pass(IHttpContext* ctx, const csb::Policy& pol, bool readTimedOut, const Where& where,
+    static REQUEST_NOTIFICATION_STATUS Pass(IHttpContext* ctx, const csb::Policy& pol, csb::BodyRead::Stop readStop, const Where& where,
                                             const std::string& bodyNote, const std::string& id) {
-        if (!readTimedOut) return RQ_NOTIFICATION_CONTINUE;
+        if (readStop == csb::BodyRead::Stop::None) return RQ_NOTIFICATION_CONTINUE;
+        if (pol.log_only) InterlockedIncrement64(&g_count.bodyPartial);
         LONG dropped = 0;
         try {  // the 408 must happen even if building the log line fails
             if (ShouldLog(&g_slowBodyLog, static_cast<LONG64>(GetTickCount64()), 60000, 1, &dropped))
                 Log(EVENTLOG_WARNING_TYPE, kEvFailure,
-                    std::string("body read timed out; partial body inspected; request ") +
+                    std::string(readStop == csb::BodyRead::Stop::Evicted ? "body read ended early, too many bodies being read"
+                                                                         : "body read timed out") +
+                        "; partial body inspected; request " +
                         (pol.log_only ? "passed (log_only)" : "answered 408") + Suppressed(dropped) + where() + bodyNote);
         } catch (...) {
         }
         if (pol.log_only) return RQ_NOTIFICATION_CONTINUE;
-        return SendStatus(ctx, 408, "Request Timeout", "Request Timeout\r\n", id);
+        return SendStatus(ctx, 408, "Request Timeout", "Request Timeout\r\n", id, true);
     }
 };
 

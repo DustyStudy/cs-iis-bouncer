@@ -32,7 +32,7 @@ cl %CFLAGS% /LD "%ROOT%src\module.cpp" "%ROOT%src\logic.cpp" "%ROOT%src\appsec_c
 cl %CFLAGS% "%ROOT%tests\test_logic.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_logic.exe" || exit /b 1
 echo [%1] unit tests:
 "%OUT%\test_logic.exe" || exit /b 1
-cl %CFLAGS% "%ROOT%tests\test_appsec.cpp" "%ROOT%src\appsec_client.cpp" /Fe"%OUT%\test_appsec.exe" /link winhttp.lib ws2_32.lib || exit /b 1
+cl %CFLAGS% "%ROOT%tests\test_appsec.cpp" "%ROOT%src\appsec_client.cpp" "%ROOT%src\logic.cpp" /Fe"%OUT%\test_appsec.exe" /link winhttp.lib ws2_32.lib || exit /b 1
 echo [%1] AppSec client tests (local stand-ins: slow, stuck, refused, unreachable):
 "%OUT%\test_appsec.exe" || exit /b 1
 endlocal & exit /b 0
