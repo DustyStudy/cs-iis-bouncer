@@ -24,7 +24,7 @@
 #     -NoHubTask, the kept previous DLLs, the other-bouncers warning; the hub script, run against stand-ins.
 # 10. README's release checks run as written, with a stand-in gh.
 # 11. CrowdSec's folder is locked before it is scanned and before cscli runs, in all three scripts; who listens on the AppSec port is looked at
-#     before anything changes and before the key is sent; the registry copy of the config.
+#     before anything changes and before the key is sent; the registry copy of the config; appsec_routines.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -81,7 +81,7 @@ else {
 $fns = @{}
 foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
     'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor', 'Get-UntrustedItem',
-    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy') {
+    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-AppsecRoutine', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -746,11 +746,11 @@ $rulesAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.
 if (-not $rulesAst) { $fail++; 'FAIL install.ps1: $ConfigRules not found' }
 else {
     . ([scriptblock]::Create($rulesAst.Extent.Text))
-    $good = 'appsec_url: HTTPS://h/', 'APPSEC_TIMEOUT_MS: 60000', 'appsec_failure_action: Ban', "log_only: 'yes'  # c", 'max_body_bytes: 0', 'body_limit_action: block',
+    $good = 'appsec_routines: 0', 'appsec_routines: 1024', 'appsec_url: HTTPS://h/', 'APPSEC_TIMEOUT_MS: 60000', 'appsec_failure_action: Ban', "log_only: 'yes'  # c", 'max_body_bytes: 0', 'body_limit_action: block',
         'log_query: none', 'trusted_proxies: 10.0.0.0/8, 192.0.2.10,, 2001:db8::/32, ::1', 'trusted_proxies:', 'client_ip_header: X-Forwarded-For', 'max_concurrent_bodies: 1000',
         'max_concurrent_bodies_per_client: 1', 'override: site=Default Web Site; path=/api/upload; log_only=true', 'override: path=/a; off=1;', 'override: "SITE=a#b; allow=charset, form_copy"',
         'override: site=x; max_body_bytes=0; body_limit_action=pass; appsec_failure_action=passthrough', '  # comment', ''
-    $badLines = 'appsec_url: ftp://h/', 'appsec_url: http://h:99999/', 'appsec_url: http://[/', 'appsec_url: http:///', 'override: site=a; allow=; log_only=true', 'override: path=/a; log_only=true; allow=,', 'appsec_timeout_ms: 9', 'appsec_timeout_ms: 1e3', 'appsec_failure_action: block', 'log_only: on', 'log_only: "true', 'max_body_bytes: 16777217',
+    $badLines = 'appsec_routines: 1025', 'appsec_routines: -1', 'appsec_routines:', 'appsec_url: ftp://h/', 'appsec_url: http://h:99999/', 'appsec_url: http://[/', 'appsec_url: http:///', 'override: site=a; allow=; log_only=true', 'override: path=/a; log_only=true; allow=,', 'appsec_timeout_ms: 9', 'appsec_timeout_ms: 1e3', 'appsec_failure_action: block', 'log_only: on', 'log_only: "true', 'max_body_bytes: 16777217',
         'max_body_bytes: 0000000001', 'body_limit_action: ban', 'log_query: all', 'trusted_proxies: 10.1/16', 'trusted_proxies: 10.0.0.0/33', 'trusted_proxies: 010.0.0.1', 'trusted_proxies: 1.2.3.4.',
         'trusted_proxies: 10.0.0.1 10.0.0.2', 'trusted_proxies: ::1/129', 'trusted_proxies: [::1]', 'client_ip_header: X Real', 'client_ip_header:', 'max_concurrent_bodies: 0',
         'max_concurrent_bodies_per_client: 1001', 'override: log_only=true', 'override: site=a', 'override: site=a; off', 'override: site=; off=true', 'override: path=api; off=true',
@@ -768,13 +768,13 @@ else {
     $tpl = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst] -and $n.Value -match '(?m)^api_key: \$key' }, $true))
     $sets = @($top | Where-Object { $_.Extent.Text -match '^\$(logOnly|bodyLimit) = if ' } | ForEach-Object { $_.Extent.Text }) -join "`n"
     foreach ($c in @($false, 'true', 'log'), @($true, 'false', 'block')) {
-    $AppsecUrl = 'http://127.0.0.1:7422/'; $key = 'k1'; $Enforce = $c[0]; $logOnly = $bodyLimit = $null; . ([scriptblock]::Create($sets))
+    $AppsecUrl = 'http://127.0.0.1:7422/'; $key = 'k1'; $routines = 8; $Enforce = $c[0]; $logOnly = $bodyLimit = $null; . ([scriptblock]::Create($sets))
     $text = if ($tpl.Count -eq 1) { & ([scriptblock]::Create($tpl[0].Extent.Text)) }
     $examples = $text -replace '(?m)^# (trusted_proxies|client_ip_header|override):', '$1:'
-    $got = @(foreach ($k in 'appsec_url', 'api_key', 'appsec_timeout_ms', 'appsec_failure_action', 'log_only', 'max_body_bytes', 'body_limit_action', 'log_query', 'override') { @(Get-ConfigValue $text $k) -join ',' }) -join '|'
+    $got = @(foreach ($k in 'appsec_url', 'api_key', 'appsec_timeout_ms', 'appsec_failure_action', 'log_only', 'max_body_bytes', 'body_limit_action', 'log_query', 'appsec_routines', 'override') { @(Get-ConfigValue $text $k) -join ',' }) -join '|'
     $p = @(Get-ConfigProblem $text) + @(Get-ConfigProblem $examples)
     $ov = @(Get-ConfigValue $examples 'override') -join '|'
-    if ($got -ceq "http://127.0.0.1:7422/|k1|200|ban|$($c[1])|65536|$($c[2])|names|" -and -not $p -and $ov -match 'path=/[^|]*max_body_bytes=\d{6,}' -and $ov -match 'path=/[^|]*body_limit_action=log' -and
+    if ($got -ceq "http://127.0.0.1:7422/|k1|200|ban|$($c[1])|65536|$($c[2])|names|8|" -and -not $p -and $ov -match 'path=/[^|]*max_body_bytes=\d{6,}' -and $ov -match 'path=/[^|]*body_limit_action=log' -and
         $text -match '(?m)^#.*block when you set log_only: false' -and @(Get-ConfigValue $examples 'trusted_proxies').Count -eq 1) { "ok   install.ps1 config template (-Enforce:$Enforce) and its commented examples are valid" }
     else { $fail++; "FAIL install.ps1 config template (-Enforce:$Enforce): $got; $($p -join ' ;; ')" }
     }
@@ -1020,6 +1020,47 @@ if ($fns['Get-AppsecListener'] -and $fns['Get-LocalAddress']) {
     $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0); $l.Start(); $u = "http://127.0.0.1:$($l.LocalEndpoint.Port)/"
     $got = @(Get-AppsecListener $u); $l.Stop(); $none = @(Get-AppsecListener $u)
     if ($got.Count -eq 1 -and $got[0] -like "PID $PID (*\$env:USERNAME)" -and -not $none) { 'ok   Get-AppsecListener names a real listener with its account' } else { $fail++; "FAIL Get-AppsecListener on a real port: '$($got -join ',')', closed: '$($none -join ',')'" }
+}
+# appsec_routines comes from CrowdSec's acquisition files, which are only read; nothing when it cannot be told.
+if ($fns['Get-AppsecRoutine'] -and $fns['Get-CrowdsecSetting']) {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "aq-$([guid]::NewGuid())"
+    New-Item -ItemType Directory "$tmp\d" | Out-Null
+    $CrowdsecConfig = "$tmp\config.yaml"; $CrowdsecRoot = $tmp
+    $cfgText = "config_paths:`r`n  data_dir:  C:\Program Files\x\  # c`r`n  hub_dir: `"$($tmp.Replace('\', '\\'))\\hub\\`"`r`ncrowdsec_service:`r`n  acquisition_path:  $tmp\acquis.yaml`r`n  #acquisition_dir: x`r`ndb_config:`r`n  password: s3cr3t`r`n"
+    [IO.File]::WriteAllText($CrowdsecConfig, $cfgText)
+    $src = "---`r`nsource: appsec`r`nlisten_addr: 127.0.0.1:7422`r`nappsec_config: a`r`nlabels:`r`n  type: appsec`r`n"
+    $iis = "source: file`r`nfilenames:`r`n - c:\x.log`r`nroutines: 9`r`n"
+    $got = foreach ($c in @('none set', "$iis$src"), @('set', "$iis${src}routines: 16  # c`r`n"), @('LF, quoted, any address', ("source: `"appsec`"`nlisten_addr: '0.0.0.0:7422'`nroutines: 4`n")), @('zero', "${src}routines: 0"), @('too many', "${src}routines: 5000"),
+        @('default address', "source: appsec`r`nroutines: 3"), @('other port', $src.Replace(':7422', ':17422')), @('two', "$src$src"), @('two ports', "${src}routines: 5`r`n$($src.Replace('7422', '7423'))routines: 6"),
+        @('socket only', "source: appsec`r`nlisten_socket: x`r`nroutines: 3"), @('commented', $src.Replace('source:', '#source:')), @('not a number', "${src}routines: many"), @('no appsec', $iis), @('no file', $null)) {
+        if ($null -eq $c[1]) { Remove-Item "$tmp\acquis.yaml" } else { [IO.File]::WriteAllText("$tmp\acquis.yaml", $c[1]) }
+        "$($c[0])=$(Get-AppsecRoutine 7422)"
+    }
+    # config.yaml.local wins, and an acquisition folder counts too.
+    [IO.File]::WriteAllText("$CrowdsecConfig.local", "crowdsec_service:`n  acquisition_dir: $tmp/d/`n"); [IO.File]::WriteAllText("$tmp\d\a.yaml", "${src}routines: 12")
+    $got += "folder=$(Get-AppsecRoutine 7422)"
+    $mvIf = $top | Where-Object { $_.Extent.Text -match '^(\$moved = |if \(\$moved\))' }
+    $mv = foreach ($m in $mvIf) { . ([scriptblock]::Create($m.Extent.Text)) 3>&1 }
+    $mvOk = "$mv" -match 'outside .*: C:\\Program Files\\x \(data_dir\)\. '
+    $same = [IO.File]::ReadAllText($CrowdsecConfig) -ceq $cfgText
+    Remove-Item -LiteralPath $tmp -Recurse -Force
+    if (($got -join ',') -eq 'none set=1,set=16,LF, quoted, any address=4,zero=1,too many=1024,default address=3,other port=,two=,two ports=5,socket only=,commented=,not a number=,no appsec=,no file=,folder=12' -and $mvOk -and $same) { 'ok   install.ps1 reads the routines of the AppSec source, and names CrowdSec folders it does not check' }
+    else { $fail++; "FAIL Get-AppsecRoutine: $($got -join ','); moved folders: $mv" }
+    # Into a kept config only when it has none, a hand-set 0 stays, and -Enforce and routines are one write. Nothing to change: not written.
+    $edIf = $tx.Body.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '-not $text' -and $n.Extent.Text -match '\$edited' }, $true)
+    $got = foreach ($c in @($false, 8, "api_key: k`r`nlog_only: true"), @($false, 8, "api_key: k`r`nAppsec_Routines: 0`r`n"), @($false, 0, "api_key: k`r`n"), @($true, 8, "api_key: k`r`nlog_only: true`r`n"), @($true, 0, "api_key: k`r`nlog_only: true`r`n")) {
+        & { $Enforce = $c[0]; $routines = $c[1]; $prevText = $c[2]; $text = $null; $configTouched = $false; $utf8 = New-Object Text.UTF8Encoding $false; $script:wrote = 'not written'
+            function Write-ConfigFile([string]$Path, [byte[]]$Bytes) { $script:wrote = $utf8.GetString($Bytes) -replace '\r\n', '/' }
+            if ($edIf) { . ([scriptblock]::Create($edIf.Extent.Text)) }; "$script:wrote $configTouched" } }
+    if (($got -join ',') -ceq 'api_key: k/log_only: true/appsec_routines: 8/ True,not written False,not written False,api_key: k/log_only: false/appsec_routines: 8/ True,api_key: k/log_only: false/ True') { 'ok   install.ps1 adds appsec_routines to a kept config that has none' }
+    else { $fail++; "FAIL install.ps1 kept config edit: $($got -join ',')" }
+    $rtIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '-not $routines -and -not [int]$set' }
+    $rtSet = $top | Where-Object { $_.Extent.Text -match '^\$(set|want|raise) = ' } | ForEach-Object { $_.Extent.Text }
+    $got = foreach ($c in @('unknown', 0, 'appsec_routines: 0'), @('remote, set by hand', 0, 'appsec_routines: 16'), @('one', 1, 'appsec_routines: 1'), @('enough', 64, 'appsec_routines: 64'), @('config above', 8, 'appsec_routines: 64'), @('shared by pools', 64, 'appsec_routines: 16'), @('off by hand', 1, 'appsec_routines: 0')) {
+        $routines = $c[1]; $after = $c[2]
+        $o = . ([scriptblock]::Create((@($rtSet) + $rtIf.Extent.Text) -join "`n")) 3>&1 6>&1 | Out-String -Width 4096
+        "$($c[0])=$(if ($o -match 'is off') { 'off' } elseif ($o -match 'only \d+ routine\(s\)') { 'above' } elseif ($o -match 'only \d+ request') { 'low' } elseif ($o -match '4 app pools share') { 'shared' } else { $o.Trim() })" }
+    if (($got -join ',') -eq 'unknown=off,remote, set by hand=,one=low,enough=,config above=above,shared by pools=shared,off by hand=') { 'ok   install.ps1 warns when appsec_routines protects little or nothing' } else { $fail++; "FAIL install.ps1 routines warning: $($got -join ',')" }
 }
 # The registry copy of the config: exact bytes, its ACL from the first moment, the previous one back on rollback. HKCU stands in for HKLM.
 if ($fns['Set-ConfigCopy'] -and $fns['Get-ConfigCopy'] -and $fns['Get-CopySecurity']) {

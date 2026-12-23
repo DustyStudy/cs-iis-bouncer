@@ -170,7 +170,7 @@ The script:
 | `-ValidateConfig` | Only check the existing config; exits 0 or 1 and changes nothing. |
 
 An existing config is kept: `-Enforce` only sets `log_only: false` in it, and warns when it does not say
-`body_limit_action: block`. If
+`body_limit_action: block`. A config without `appsec_routines` gets it, read from CrowdSec's `acquis.yaml`. If
 `-ApiKeyFile` or an explicit `-AppsecUrl` differ from its values, or a line in it is invalid, the install stops. It also
 stops when accounts other than administrators own or can change files in CrowdSec's `config`, `hub`, `data` or `plugins`
 folder, and names each file with the command that fixes it ([why](docs/limits.md#deployment-and-trust)), and when a

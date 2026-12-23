@@ -121,7 +121,7 @@ $ConfigRules = @{
     appsec_failure_action = 'passthrough or ban'; log_only = 'true or false'; max_body_bytes = '0-16777216'
     body_limit_action = 'pass, log or block'; log_query = 'full, names or none'
     trusted_proxies = 'a comma-separated list of IP addresses or CIDR ranges'; client_ip_header = 'a header name'
-    max_concurrent_bodies = '1-1000'; max_concurrent_bodies_per_client = '1-1000'
+    max_concurrent_bodies = '1-1000'; max_concurrent_bodies_per_client = '1-1000'; appsec_routines = '0-1024'
     override = "'site=...; path=/...; setting=value' with at least a site or path and one setting, no name twice"
 }
 # Would the module (ParseConfig) take this value for this key?
@@ -132,6 +132,7 @@ function Test-ConfigSetting([string]$Key, [string]$Value) {
         'max_body_bytes' { 0, 16777216 }
         'max_concurrent_bodies' { 1, 1000 }
         'max_concurrent_bodies_per_client' { 1, 1000 }
+        'appsec_routines' { 0, 1024 }
     }
     if ($range) { return $v -cmatch '\A[0-9]{1,9}\z' -and [int]$v -ge $range[0] -and [int]$v -le $range[1] }
     switch ($Key) {
@@ -521,6 +522,26 @@ function Get-AppsecListener([string]$Url) {
         "PID $id ($(if ($id -eq 4) { 'an application that listens through http.sys, see netsh http show servicestate' } else { "$($p.Name), account $($o.Domain)\$($o.User)" }))"
     }
 }
+# How many requests AppSec takes at once: 'routines' of the one appsec source on this port (missing or 0 is 1, as in CrowdSec), at most what the
+# module takes. Nothing when that cannot be told. CrowdSec's files are only read.
+# shortcut: finds plain 'key: value' lines at the start of a line; use a YAML parser if installs write their sources another way.
+function Get-AppsecRoutine([int]$Port) {
+    $files = @(Get-CrowdsecSetting 'acquisition_path')
+    $dir = Get-CrowdsecSetting 'acquisition_dir'
+    if ($dir) { $files += @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.yaml', '.yml' } | ForEach-Object { $_.FullName }) }
+    $found = @(foreach ($f in $files | Select-Object -Unique) {
+        if (-not [IO.File]::Exists($f)) { continue }
+        foreach ($doc in [regex]::Split([IO.File]::ReadAllText($f), '(?m)^---.*$')) {
+            if ($doc -cnotmatch '(?m)^source[ \t]*:[ \t]*["'']?appsec["'']?[ \t]*(#.*)?\r?$') { continue }
+            $addr = [regex]::Match($doc, '(?m)^listen_addr[ \t]*:[ \t]*["'']?([^"''\s#]+)').Groups[1].Value
+            if (-not $addr -and $doc -cnotmatch '(?m)^listen_socket[ \t]*:') { $addr = '127.0.0.1:7422' }
+            if (-not $addr.EndsWith(":$Port", [StringComparison]::Ordinal)) { continue }
+            $n = if ($doc -cmatch '(?m)^routines[ \t]*:[ \t]*([^\s#]*)') { $Matches[1] } else { '1' }
+            if ($n -cmatch '\A[0-9]{1,9}\z') { [Math]::Min([Math]::Max([int]$n, 1), 1024) } else { 0 }
+        }
+    })
+    if ($found.Count -eq 1 -and $found[0]) { $found[0] }
+}
 $fileKey = $null
 if ($ApiKeyFile) {
     $fileKey = ([string](Get-Content -Raw -LiteralPath $ApiKeyFile)).Trim()
@@ -570,6 +591,7 @@ if ($foreign) {
         "If you do not know it, stop it, start CrowdSec and rerun. If it is your AppSec (Docker, WSL, a service wrapper), use https for appsec_url, or accept the risk with -AllowOtherAppsecProcess."
 }
 if ($AllowOtherAppsecProcess) { Write-Warning "-AllowOtherAppsecProcess: not checked who listens on $AppsecUrl. That process gets the API key and every request, and can allow them all." }
+$routines = if (Test-LoopbackUrl $AppsecUrl) { [int](Get-AppsecRoutine ([Uri]$AppsecUrl).Port) } else { 0 }  # 0: not known, and off in the module
 # The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
 # exist on it, not even one with only WRITE_DAC, and a file someone else created first makes this fail.
 function New-LockedFile([string]$Path, [byte[]]$Bytes) {
@@ -719,6 +741,9 @@ appsec_failure_action: ban
 log_only: $logOnly
 # the first max_body_bytes of each request body are inspected
 max_body_bytes: 65536
+# how many requests AppSec takes at once: 'routines' of its source in CrowdSec's acquis.yaml, change both together. One client then cannot
+# fill AppSec for everyone. 0 is off. With several app pools, divide it by their number: each counts for itself
+appsec_routines: $routines
 # pass | log | block : a longer body whose inspected part is clean. Set it to block when you set log_only: false, or padding
 # takes a payload past the inspected part. Allow larger uploads for one path with an override (last lines of this file):
 # a larger max_body_bytes, which also needs a higher appsec_timeout_ms above (for all paths, several seconds per MB: a
@@ -747,6 +772,8 @@ log_query: names
     if (-not $text) {
         # From $prevText (UTF-8, one BOM stripped, as ParseConfig), not ReadAllText, whose BOM sniffing may decode differently.
         $edited = if ($Enforce) { ConvertTo-LogOnlyFalse $prevText } else { $prevText }
+        # A kept config without the key gets it, like a new one: v0.4.0 did not write it. A value that is there, 0 too, stays.
+        if ($routines -and -not @(Get-ConfigValue $prevText 'appsec_routines')) { $edited = "$($edited.TrimEnd())`r`nappsec_routines: $routines`r`n" }
         if ($edited -cne $prevText) {
             $configTouched = $true
             Write-ConfigFile $ConfigPath $utf8.GetBytes($edited)
@@ -1091,6 +1118,15 @@ if ((-not $log -or $log[-1] -match '^(true|yes|1)$') -and (Test-Path $Cscli) -an
     $others = @(Get-OtherBouncer (& $CmdExe /c "`"$Cscli`" bouncers list -o raw 2>nul" | Out-String))
     if ($others) { Write-Warning "log_only is true here, but CrowdSec has other bouncers ($($others -join ', ')): AppSec hits made meanwhile can still create IP bans, which those bouncers enforce." }
 }
+
+# What the module's per-client share of AppSec rests on. CrowdSec's files are never edited here: more routines cost it memory and start time.
+$set = @(Get-ConfigValue $after 'appsec_routines')[-1]
+$want = [Math]::Max(8, [Math]::Min(4 * [Environment]::ProcessorCount, 32))
+$raise = "add or raise 'routines: $want' in the 'source: appsec' part of CrowdSec's acquis.yaml, restart CrowdSec, set appsec_routines to the same number in $ConfigPath and rerun this script. More routines cost CrowdSec memory and start time"
+if (-not $routines -and -not [int]$set) { Write-Warning "appsec_routines is off, so one client that sends slow requests can delay AppSec for everyone: the number of AppSec's routines could not be read from CrowdSec's files on this server. Set appsec_routines in $ConfigPath to the 'routines' of your AppSec source (1 if it has none) and rerun this script." }
+elseif ($routines -and [int]$set -and [int]$set -gt $routines) { Write-Warning "appsec_routines is $set in $ConfigPath, but AppSec has only $routines routine(s): requests of one client can still queue up in AppSec. Set it to $routines at most, or $raise." }
+elseif ($routines -and [int]$set -and [int]$set -lt $routines) { Write-Host "appsec_routines is $set in $ConfigPath and AppSec has $routines routines: right when about $([Math]::Ceiling($routines / [int]$set)) app pools share it, else requests wait for no reason (set it to $routines and rerun this script)." }
+elseif ($routines -and [int]$set -and $routines -lt $want) { Write-Warning "AppSec takes only $routines request(s) at once, so a few slow requests can still delay everyone. To change that, $raise." }
 
 # 6. Does AppSec answer, and accept the key? If not, every request gets appsec_failure_action, uninspected: never exit 0.
 # Again who listens, right before the key goes there.
