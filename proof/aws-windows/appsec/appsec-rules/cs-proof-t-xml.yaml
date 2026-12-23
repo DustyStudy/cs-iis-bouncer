@@ -1,8 +1,9 @@
 name: custom/t-xml
-description: "T-XML: live-test rule, any XML text or attribute contains saml2"
+description: "T-XML: live-test rule, any XML text or attribute contains saml2, or a text has union select"
 seclang_rules:
   - SecRule XML:/* "@contains saml2" "id:9001,phase:2,deny,status:403,log,msg:'T-XML'"
   - SecRule XML://@* "@contains saml2" "id:9003,phase:2,deny,status:403,log,msg:'T-XML-ATTR'"
+  - SecRule XML:/* "@rx (?i)union\s+select" "id:9014,phase:2,deny,status:403,log,msg:'T-XML-SQLI'"
 labels:
   type: exploit
   service: http

@@ -188,6 +188,10 @@ jobs:
           $task.SetSecurityDescriptor($task.GetSecurityDescriptor(4) + '(A;;FA;;;BG)', 0)
           Test-That ((Get-HubTask).GetSecurityDescriptor(4) -like '*;;;BG)*') 'control: Guests have rights on the hub task'
 
+          # cscli's own links lead from config into hub: the runs below, elevated here and as SYSTEM in the hub task, must accept them.
+          $links = @(Get-ChildItem -LiteralPath "$env:ProgramData\CrowdSec\config" -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+          Test-That ($links.Count -ge 1) "control: cscli made $($links.Count) links in CrowdSec's config folder (the first leads to '$(if ($links) { @($links[0].Target)[0] })')"
+
           # Re-run install.ps1 -Enforce over the install: exit 0. It exports the existing Event Log keys (the rollback's
           # registry backups) into the locked install folder and deletes them on commit: none may be left anywhere.
           $global:LASTEXITCODE = 0
@@ -258,6 +262,49 @@ jobs:
           $prob = @(Get-AclProblem $plant @('S-1-5-32-545', 'S-1-5-32-568'))
           Test-That ($fix -and -not $prob) "the command in the event fixes it ($fix) $($prob -join '; ')"
           Remove-Item -LiteralPath $plant
+
+          # The same for a file whose path is over 260 characters, with long paths off, and for an administrator's junction that
+          # leads out of CrowdSec's folders: the hub task and install.ps1 stop and name both.
+          $long = "\\?\$env:ProgramData\CrowdSec\config\$('z' * 240).yaml"
+          $junction = "$env:ProgramData\CrowdSec\hub\live-junction"
+          $outside = 'C:\cs-proof\outside'
+          $fs = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
+          $longOn = (Get-ItemProperty $fs).LongPathsEnabled
+          try {
+            Set-ItemProperty $fs LongPathsEnabled 0  # a process reads it at its start: this is for the hub task
+            [IO.File]::WriteAllText($long, 'x')
+            & icacls.exe $long /grant '*S-1-5-32-545:(M)' | Out-Null
+            New-Item -ItemType Directory -Force $outside | Out-Null
+            New-Item -ItemType Junction -Path $junction -Target $outside | Out-Null
+            & icacls.exe $junction /setowner '*S-1-5-32-544' /L | Out-Null
+            $owner = (Get-Acl -LiteralPath $junction).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            Test-That ($long.Length -gt 264 -and $owner -eq 'S-1-5-32-544') "control: a path of $($long.Length - 4) characters, and a junction owned by $owner"
+            $mark = (Get-WinEvent -LogName 'CrowdSec IIS Bouncer' -MaxEvents 1).RecordId
+            $res = Invoke-HubTask
+            $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'CrowdSec IIS Bouncer'; Id = 1005 } -ErrorAction SilentlyContinue | Where-Object { $_.RecordId -gt $mark })[0]
+            $text = if ($ev) { [string]$ev.Properties[0].Value }
+            Test-That ($res -eq 1) "hub task stops at a long path and a junction (result $res): $text"
+            $refused = try { & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\out -Enforce; "exit $LASTEXITCODE" } catch { "$_" }
+            foreach ($said in @('hub task', $text), @('install.ps1', "$refused")) {
+              Test-That ($said[1] -match [regex]::Escape("$long (") -and $said[1] -match [regex]::Escape("icacls '$long' ")) "$($said[0]) names the file with the long path, and its command"
+              Test-That ($said[1] -match [regex]::Escape("$junction (a link that leads to '$outside', out of the folders trusted here")) "$($said[0]) names the junction"
+            }
+          } finally {
+            if ($null -eq $longOn) { Remove-ItemProperty $fs LongPathsEnabled } else { Set-ItemProperty $fs LongPathsEnabled $longOn }
+            [IO.File]::Delete($long)
+            if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }  # the junction, not where it leads
+            Remove-Item -LiteralPath $outside -Force -ErrorAction SilentlyContinue
+          }
+
+          # With those gone it installs again, also from a shell at IIS:\, where \\?\ paths would be that drive's.
+          Import-Module WebAdministration
+          Push-Location IIS:\
+          try {
+            $global:LASTEXITCODE = 0
+            $said = @(try { & C:\cs-proof\scripts\install.ps1 -SourceDir C:\cs-proof\out -Enforce; "exit $LASTEXITCODE" } catch { "$_" })[-1]
+            $at = (Get-Location).Provider.Name
+          } finally { Pop-Location }
+          Test-That ($said -eq 'exit 0' -and $at -eq 'WebAdministration') "install.ps1 works from a shell at IIS:\ ($said, then at $at)"
 
           # An ordinary user: no file of theirs in CrowdSec's folders (cscli reads config.yaml.local as SYSTEM), no change to one,
           # and no look at the API key, in the config or in its copy.
