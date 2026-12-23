@@ -413,18 +413,19 @@ declared:
 - JSON in UTF-16 without a byte-order mark (exactly one of its first two bytes is NUL) is converted to UTF-8 and then
   treated in the same way.
 - Other XML goes as a new document of its values, with internal entities expanded: attributes, texts joined over comments,
-  CDATA sections and child elements, and the quoted values of the DOCTYPE (ids, entity values, attribute defaults). A
-  value over the [copy limit](#copy-limit) goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not
-  UTF-8 as `?`).
+  CDATA sections and child elements, and the quoted values of the DOCTYPE (entity values, attribute defaults, ids except
+  the W3C's four for XHTML 1.0 and 1.1, which the CRS takes for an attack). A value over the [copy limit](#copy-limit)
+  goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not UTF-8 as `?`).
 
 Reason `form_copy` when:
 
 - the values need more than 8 calls;
 - JSON values with their paths pass 16 times the body's size (or the copy limit, when that is larger), or are nested over
   1000 levels;
-- XML values pass 8 times the body's size (at least 4096 bytes), counted with `&`, `<` and `>` escaped, or one is still
+- XML values pass 16 times the body's size (at least 16 KB), counted with `&`, `<` and `>` escaped, or one is still
   over the copy limit in its CDATA section, because entities made it longer, for example;
-- entities are nested over 16 levels, or a DOCTYPE uses a parameter entity (`%name;`), which could declare anything.
+- entities are nested over 16 levels, or a DOCTYPE uses a parameter entity (`%name;`), which could declare anything;
+- more than one DOCTYPE has an internal subset (`[...]`): .NET takes that only with `DtdProcessing.Ignore`.
 
 Text that only looks like JSON (`[INFO] ...`) is left alone.
 [What this does not cover](limits.md#request-inspection).

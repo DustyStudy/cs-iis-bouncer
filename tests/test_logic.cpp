@@ -1547,7 +1547,32 @@ int main() {
             for (const char* tail : {"", "<!-- -->]><r/>", "<!-- ?>]><r/><!-- ' -->"})
                 CHECK(Has(extra(p, "<!DOCTYPE r [" + std::string(subset) + "<r a='&#112;ay'><t>sam&#108;2</t></r>" + tail), ">saml2</t>") &&
                       Has(extra(p, "<!DOCTYPE r SYSTEM \"[]\" [" + std::string(subset) + "<r a='&#112;ay'><t>sam&#108;2</t></r>" + tail), "<t v=\"pay\"/>"));
+        CHECK(Has(extra(p, "<!DOCTYPE r [<!ENTITY a '<c>x</c>'><!-- ]> -->]><r>&a;<b>y</b></r>"), "<t>xy</t>"));  // an element of an entity that is gone in the second walk
         CHECK(extra(p, "<!DOCTYPE r [<!-- a --><?p ' ?><!ENTITY a \"]>\">]><r>x</r>") == "<t>]&gt;</t><t>x</t>");
+        // XmlDocument drops a lone blank written in hexadecimal, not one in decimal.
+        for (const char* hex : {"&#x20;", "&#x020;", "&#xA;", " &#x9;"})
+            CHECK(Has(extra(p, "<r>1 un<i>" + std::string(hex) + "</i>ion<i>&#32;</i>sel<i>" + hex + "</i>ect</r>"), "<t>1 union&#32;select</t>"));
+        CHECK(Has(extra(p, "<r>un<i>&#x20;<!-- --></i>ion<i>&#x20;&#32;</i>select</r>"), "<t>union &#32;select</t>"));
+        // It takes "preserve" with blanks around it, and refuses every other value but "default".
+        for (const char* preserve : {" preserve ", "&#9;preserve", "preserve&#x20;", "\npreserve"}) {
+            CHECK(Has(extra(p, "<r>un<i> </i>ion<i xml:space=\"" + std::string(preserve) + "\"> </i>select</r>"), "<t>union select</t>"));
+            CHECK(Has(extra(p, "<!DOCTYPE r [<!ATTLIST j xml:space (default|preserve) \"" + std::string(preserve) + "\">]><r>un<i> </i>ion<j> </j>select</r>"), "<t>union select</t>"));
+        }
+        // The ids of the XHTML DOCTYPEs are an attack to the CRS (941130); anything else there is shown.
+        CHECK(extra(p, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://h/x.dtd\"><html/>") == "<t>http://h/x.dtd</t>");
+        CHECK(Has(extra(p, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN' x\" \"\"><html/>"), "<t>-//W3C//DTD XHTML 1.0 Strict//EN' x</t>"));
+        // An entity or a default "preserve" in a short manual, a table and a page: several joins of each text fit.
+        for (const char* list : {"", "<!ATTLIST pre xml:space (default|preserve) 'preserve'>"})
+            for (int rows : {3, 10, 200}) {
+                std::string manual = "<!DOCTYPE a [<!ENTITY p \"Acme\"><!ENTITY nbsp \"&#160;\">" + std::string(list) + "]><a><title>&p; manual</title>";
+                std::string table = manual, html = manual;
+                for (int k = 0; k < rows; ++k) {
+                    manual += "\n<para>Step " + std::to_string(k) + ": open <b>&p;</b> and press <i>OK</i>, then <i>Save</i>.</para>";
+                    table += "\n<r><c>" + std::to_string(k) + "</c><c>12.50 &p;</c><c>3</c></r>";
+                    html += "\n<p>Order <b>" + std::to_string(k) + "</b>:&nbsp;shipped on Monday, see <a href=\"/orders\">details</a>.</p>";
+                }
+                for (const std::string& body : {manual, table, html}) CHECK(Has(extra(p, body + "</a>"), "Acme manual"));
+            }
         // Adobe Illustrator's SVG, and declarations of external entities, pass.
         CHECK(Has(extra("application/octet-stream", "<?xml version=\"1.0\"?><!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/svg11.dtd\" [\r\n"
                         "<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">\r\n<!ENTITY % x \"y\"><!ENTITY e SYSTEM 'f'>]>\r\n<svg xmlns=\"&ns_svg;\"><g/>&e;</svg>"),
@@ -1572,6 +1597,9 @@ int main() {
             return !ExtraReadings(RequestInfo(), {}, body, false, 1 << 20, 0, &primary, &out) && out.empty() && primary.empty();
         };
         CHECK(refused("<!DOCTYPE r [<!ENTITY % p \"<!ENTITY a 'saml2'>\">%p;]><r>&a;</r>") && refused("<!DOCTYPE r [<!ENTITY a 'x&a;'>]><r>&a;</r>"));
+        // DtdProcessing.Ignore takes several DOCTYPEs, each of which can hide the rest from the usual reading.
+        CHECK(refused("<!DOCTYPE r [<!ENTITY a \"x\">]><!DOCTYPE r [<!x ]><r><t>sam&#108;2</t></r>") && refused("<!DOCTYPE r [<!x ]><!DOCTYPE r [<!y ]><r><t>sam&#108;2</t></r>"));
+        CHECK(Has(extra(p, "<!DOCTYPE r><!DOCTYPE r [<!x ]><r><t>sam&#108;2</t></r>"), ">saml2</t>") && Has(extra(p, "<!DOCTYPE html><p>a</p><!DOCTYPE html><p>b</p>"), "<t>b</t>"));
         for (const char* use : {"<r>&e9;</r>", "<r a='&e9;'/>"})
             for (const char* seed : {"lol", ""}) {
                 std::string bomb = "<!DOCTYPE r [<!ENTITY e0 '" + std::string(seed) + "'>";
@@ -1669,6 +1697,22 @@ int main() {
         CHECK(Has(flat(p, "{\"a\":1'or'1'='1}"), "\"a\":\"1'or'1'='1\"") && Has(flat(p, "[1\"\\u0077\"]"), "\"0\":\"1\\\"\\\\u0077\\\"\""));
         CHECK(Has(flat(p, "[]\"un\" 1ion"), ":\"un1ion\"") && Has(flat(p, "[1}\"\\u0077hoami\"]"), ":\"\\u0077hoami\"") && Has(flat(p, "{\"x\":{1\"\"},\"y\":\"\\u0077\"}"), "\"y\":\"\\u0077\"")
                && Has(flat(p, "[-}]\"cmd\":\"\\u0077hoami\""), "\"cmd\":\"\\u0077hoami\"") && ok);
+        // Such a number in place of a name, and a "New" that is not "new": Walk would take the rest for a comment.
+        for (const char* x : {"{1/*}", "{1//}", "{1:/*}", "{N:/*}", "{1:[/*}", "[New/*]"}) CHECK(Has(flat(p, "{\"x\":" + std::string(x) + rest), seen) && ok);
+        for (const char* x : {"[1}1'or'1'='1]", "[1}2,1'or'1'='1]"}) CHECK(Has(flat(p, x), "1'or'1'='1") && ok);
+        CHECK(flat(p, "{\"\\u0024ne\":N") == "{\"\\u0024ne\":\"N\"}");  // cut, but whole to that reader
+        // A comment of one word behind a number is no value of its own (CRS 942100 takes it for SQL), anything more in it is.
+        CHECK(flat(p, "{\"t\":30/*seconds*/,\"n\":\"x\"}") == "{\"n\":\"x\",\"t\":\"30,30\"}" && flat(p, "{\"t\": 30/* seconds */,\"n\":\"x\"}") == "{\"n\":\"x\",\"t\":\"30,30\"}");
+        CHECK(flat(p, "[1/*a*/,2/*b*/]").empty() && Has(flat(p, "[1/*'or'1'*/]"), "1/*'or'1'*/") && Has(flat(p, "[1/**/union/**/select/**/1]"), "1/**/union/**/select/**/1"));
+        // Matrices with ';' are no JSON; a statement behind one is a value.
+        CHECK(flat(p, "[12 345;67 -8.5e-3;NaN Inf]").empty() && Has(flat(p, "[1;SHUTDOWN]"), "1;SHUTDOWN"));
+        // Members without commas (Hjson): their paths do not grow. The same value behind one comment goes once.
+        std::string hjson = "{", noted = "{\"t\":5/*ms*/";
+        for (int k = 0; k < 400; ++k) hjson += "\n\"section" + std::to_string(k) + "\": " + (k % 2 ? "[\"a\"]" : "{\"title\": \"Item " + std::to_string(k) + "\"}");
+        for (int k = 0; k < 4200; ++k) noted += ",\"k" + std::to_string(k) + "\":\"v" + std::to_string(k) + "\"";
+        CHECK(Has(flat(p, hjson + "\n}", false, 131072), "\"section398.title\":\"Item 398\"") && ok);
+        CHECK(Has(flat(p, noted + "}", false, 131072), "\"k4199\":\"v4199\"") && ok);
+        for (const char* made : {"new (1)", "new D ('x')"}) CHECK(Has(flat(p, "{\"a\":" + std::string(made) + rest), seen) && ok);  // a constructor, to Newtonsoft without a name too
         // Newtonsoft with SupportMultipleContent: a comma between documents.
         CHECK(flat(p, "{\"a\":1},{\"cmd\":\"\\u0077hoami\"}") == "{\"cmd\":\"\\u0077hoami\",\"a\":\"1\"}" && Has(flat(p, "[1],,['x']"), ":\"x\""));
         // The names Coraza gives the original; one that only has {} or [] too, and empty names.
@@ -1691,7 +1735,7 @@ int main() {
                                  "[12:30:45.123] \"x\"", "[10/Dec/2026:10:00:00 +0000] \"GET /\"", "{ color: red; }", "[-] x 'y'"})
             CHECK(flat(p, text).empty() && ok);
         // Long text that starts as JSON to that reader too: a printed matrix, an INI file.
-        for (const char* unit : {"[1.2345678 2.3456789]\n", "[[1 2 3]\n [4 5 6]]\n", "-1 12345678 I/O,", "[Net]\nNAT=1\nI=\"v\"\n", "[-1e5]\tNaN\n"}) {
+        for (const char* unit : {"[1.2345678 2.3456789]\n", "[[1 2 3]\n [4 5 6]]\n", "-1 12345678 I/O,", "[Net]\nNAT=1\nI=\"v\"\n", "[-1e5]\tNaN\n", "12 345;67 NaN;"}) {
             std::string body = "[";
             while (body.size() < (1 << 20)) body += unit;
             flat(p, body, false, 2 << 20);

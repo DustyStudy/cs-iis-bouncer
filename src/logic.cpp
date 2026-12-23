@@ -2231,7 +2231,7 @@ public:
         if (i_ < s_.size() && (s_[i_] == '{' || s_[i_] == '[')) {
             Walk();
             if (i_ < s_.size()) parted_ = (std::min)(parted_, item_);
-            if (parted_ < s_.size()) WalkContract();
+            if (parted_< s_.size()) WalkContract();
         }
         if (!named_) docs_.clear(), shared_.clear();  // "[0].x=1", "[2026-12-22 10:00] GET /"
         for (const auto& s : shared_) Put(s.first, s.second);
@@ -2407,11 +2407,16 @@ private:
             if ((used >= 4 * kMaxArgs || left_ < s_.size() * 8) && Harmless(value)) return Share(value);
             if (!once_.emplace(plain_, value).second) return;
         }
-        if (Spend(path_.size() + value.size() + 6)) Put(path_, value);
+        if (!Spend(path_.size() + value.size() + 6)) return;
+        if (i_ > parted_ && !sent_.insert(path_ + '\n' + value).second) return;  // Walk and WalkContract both read that part
+        Put(path_, value);
     }
 
     void Walk() {
         std::vector<Level> open;
+        const auto part = [this](char c) {  // behind a number or a name that starts with c: "1/*", "1:/*", "New/*"
+            if (Number(c) && i_ < s_.size() && !NumberEnds(s_[i_])) parted_ = (std::min)(parted_, item_);
+        };
         while (ok_) {
             Skip();
             item_ = i_;
@@ -2444,6 +2449,7 @@ private:
                 if (top.close == '}') {
                     if (Quote()) name = String();
                     else if ((name = Bare()).empty()) return;
+                    part(s_[item_]);
                     Skip();
                     if (i_ == s_.size() || s_[i_] != ':') return;
                     ++i_;
@@ -2474,16 +2480,16 @@ private:
             } else {
                 const std::string word = Bare(), l = Lower(word);
                 if (word.empty()) return;
+                part(c);
                 if (l == "new") {
                     Skip();
-                    if (Bare().empty()) return;
+                    Bare();  // Newtonsoft takes "new (1)" too
                     Skip();
                     if (i_ == s_.size() || s_[i_] != '(') return;
                     ++i_;
                     close = ')';
                 } else if (strchr("+-.0123456789", l[0]) || l == "true" || l == "false" || l == "null" || l == "undefined" ||
-                           l == "nan" || l == "infinity") {
-                    if (Number(c) && i_ < s_.size() && !NumberEnds(s_[i_])) parted_ = (std::min)(parted_, item_);  // "1/*"
+                           l == "nan" || l == "infinity" || (Number(c) && i_ == s_.size())) {
                     Share(word);
                     continue;
                 } else {
@@ -2513,6 +2519,9 @@ private:
         bool field = false, type = false;  // text can follow, it is the value of "__type"
         bool odd = false, loose = false;  // a number that is none, text can follow the end
         const auto array = [&open] { return !open.empty() && open.back().array; };
+        const auto all = [](std::string_view v, const char* more) {
+            return std::all_of(v.begin(), v.end(), [more](char d) { return IsAlnum(d) || (d && strchr(more, d)); });
+        };
         const auto end = [&] {
             if (pieces > 1 && text) Text(joined, array());
             joined.clear();
@@ -2563,6 +2572,7 @@ private:
                 std::string value;
                 const size_t from = i_;
                 bool number = false;
+                size_t note = 0;  // where its comment starts
                 if (c == '"') {
                     if (pieces && !type) break;
                     value = String();
@@ -2572,11 +2582,11 @@ private:
                     named_ = true;
                     if (name) {
                         ++i_;
-                        if (pieces) {  // that reader takes the type hint with a comma behind it or none
-                            end();
-                            path_.resize(open.empty() ? 0 : open.back().path);
-                            plain_ = open.empty() ? 0 : open.back().plain;
-                        }
+                        // Behind the type hint or a container without a comma. That reader puts the name into the container,
+                        // but such paths would grow with each member of an Hjson file.
+                        end();
+                        path_.resize(open.empty() ? 0 : open.back().path);
+                        plain_ = open.empty() ? 0 : open.back().plain;
                         field = true;
                         type = value == "__type";
                         loose |= type || (!open.empty() && open.back().close == ']');  // [[1]"a":"b"] leaves the list open too
@@ -2588,12 +2598,17 @@ private:
                     while (i_ < s_.size() && !NumberEnds(s_[i_])) ++i_;
                     const std::string_view word = s_.substr(from, i_ - from);
                     if (!Number(c) && word != "true" && word != "false" && word != "null") break;
-                    number = std::all_of(word.begin(), word.end(), [](char d) { return IsAlnum(d) || (d && strchr("+-._:/", d)); });
+                    // One word as a comment ("30/*seconds*/") says nothing, and is SQL to the CRS (942100).
+                    note = (std::min)(word.find("/*"), word.size());
+                    std::string_view comment = word.substr((std::min)(note + 2, word.size()));
+                    if (comment.size() > 1 && comment.substr(comment.size() - 2) == "*/") comment.remove_suffix(2);
+                    number = (all(word.substr(0, note), "+-._:/") && all(comment, "+-._:/")) ||
+                             word.find_first_not_of("0123456789+-.;eENaInf") == std::string_view::npos;  // "[1 2;NaN 4]"
                     odd |= !number;
                     for (char d : word) Plain(&value, d);
                 }
                 if (i_ > parted_) {
-                    if (number) Share(value);
+                    if (number) Share(value.substr(0, note));
                     else Text(value, array());
                 }
                 joined += value;
@@ -2601,7 +2616,7 @@ private:
                 text |= !number;
             }
         }
-        named_ |= odd && field && i_ == s_.size();
+        named_ |= odd && (field || loose) && i_ == s_.size();
         end();
     }
 
@@ -2614,6 +2629,7 @@ private:
     std::vector<std::pair<std::string, std::string>> shared_;    // the first path, the values
     std::map<unsigned long long, size_t> at_;                    // by plain_: the place in shared_
     std::set<std::pair<unsigned long long, std::string>> once_;  // short values sent, by plain_
+    std::set<std::string> sent_;                                 // the paths and values sent of what follows parted_
     std::vector<std::string> docs_;
     size_t members_ = 0;  // of the last document
     bool ok_ = true, named_ = false;
@@ -2933,13 +2949,14 @@ public:
     // would fail on; else the joins only, to go with the body. cut: the elements still open at the end go on in what the
     // application reads. shortcut: a cut page of over 100 unclosed <p> or <li> passes the size limit, leave those out if
     // HTML is posted under a type AppSec does not parse.
-    XmlValues(std::string_view body, bool all, bool cut) : all_(all), cut_(cut), cap_((std::max)(body.size() * 8, size_t{4096})) {
+    XmlValues(std::string_view body, bool all, bool cut) : all_(all), cut_(cut), cap_((std::max)(body.size() * 16, size_t{16384})) {
         if (body.substr(0, 3) == "\xEF\xBB\xBF") body.remove_prefix(3);
         body_ = body;
     }
 
-    // False when the values pass 8x the body (Coraza's own factor for JSON; at least 4096 bytes), or its entities do, nest
-    // over 16 deep, or can come from a parameter entity.
+    // False when the values pass 16x the body (as in FlatJson; at least 16 KB: an entity makes three passes over a short page),
+    // or its entities do, nest over 16 deep, or can come from a parameter entity, or when two DOCTYPEs have an internal subset:
+    // only DtdProcessing.Ignore takes that, and each can hide the rest from Walk.
     bool Write(std::string* out) {
         for (;;) {
             if (!Walk(body_, 0)) return false;
@@ -2953,14 +2970,16 @@ public:
                 if (spaced_.size() != dense_.size()) Text(spaced_);
             }
             if (!Fits()) return false;
-            // XmlDocument drops the blank in "&a; &b;" and keeps "&#32;" alone between two tags (mostly: not after an entity),
+            // XmlDocument drops the blank in "&a; &b;" and keeps "&#32;" (not "&#x20;") alone between two tags (mostly: not after an entity),
             // XElement does the opposite: once more its way, and with entities once with neither kept.
             sent_ = true;
             if (again_ && pass_ < (entities_.empty() ? 1 : 2)) {
                 ++pass_;
+                doctype_ = false;
             } else if (ignored_ != std::string_view::npos) {
                 body_ = body_.substr(ignored_);
                 ignored_ = std::string_view::npos;
+                names_.clear();  // before entities_: a name can be in an entity's text
                 entities_.clear();
                 spaces_.clear();
                 sent_ = again_ = false;
@@ -2986,6 +3005,8 @@ private:
     };
 
     static bool Ws(unsigned long c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+    // An xml:space value: .NET takes blanks around it, and refuses the document for anything else but "default".
+    static bool Preserve(const std::string& text) { return text.find("preserve") != std::string::npos; }
     bool Fits() const { return loose_.size() + values_.size() + dense_.size() <= cap_; }
     void Text(std::string_view escaped) { values_.append("<t>").append(escaped).append("</t>"); }
 
@@ -3033,7 +3054,7 @@ private:
             else if (cp == '<') *to += "&lt;";
             else if (cp == '>') *to += "&gt;";
             else if (cp == '"' && kind == Kind::Attribute) *to += "&quot;";
-            else if (end && (cp >= 0x80 || (Ws(cp) && !pass_))) *to += "&#" + std::to_string(cp) + ";";
+            else if (end && (cp >= 0x80 || (Ws(cp) && !pass_ && s[i + 2] != 'x'))) *to += "&#" + std::to_string(cp) + ";";
             else if (end) *to += static_cast<char>(cp);
             else to->append(s.substr(i, len));
             i += len ? len : 1;
@@ -3188,7 +3209,7 @@ private:
                 if (attr == "xml:space") {
                     std::string text;
                     if (!Decode(v, Kind::Attribute, 0, &text)) return false;
-                    preserve = text == "preserve";
+                    preserve = Preserve(text);
                 }
                 if (all_ && !Attribute(v)) return false;
             }
@@ -3202,6 +3223,12 @@ private:
         segDense_ = dense_.size(), segSpaced_ = spaced_.size() + gap_, segRuns_ = runs_;
         *at = (std::min)(j + 1, n);
         return true;
+    }
+
+    // An attack to the CRS (941130) for the word in it.
+    static bool XhtmlId(std::string_view id) {
+        return id == "-//W3C//DTD XHTML 1.0 Strict//EN" || id == "-//W3C//DTD XHTML 1.0 Transitional//EN" ||
+               id == "-//W3C//DTD XHTML 1.0 Frameset//EN" || id == "-//W3C//DTD XHTML 1.1//EN";
     }
 
     // Past the DOCTYPE at s[*at], its internal subset read as far as it gives the document text: entities and default
@@ -3233,11 +3260,12 @@ private:
         for (bool subset = false; i < n && (subset || s[i] != '>');) {
             if (!subset) {
                 if (quote()) {
-                    show(literal());
+                    const std::string_view id = literal();
+                    if (!XhtmlId(id)) show(id);
                 } else if (s[i++] == '[') {
-                    subset = true;
-                    if (!doctype_) ignored_ = IgnoredSubset(s, i);
-                    doctype_ = true;
+                    if (doctype_) return false;
+                    subset = doctype_ = true;
+                    ignored_ = IgnoredSubset(s, i);
                 }
             } else if (s[i] == ']') {
                 subset = false;
@@ -3276,7 +3304,7 @@ private:
                     }
                     defaults.push_back(v);
                     std::string text;
-                    if (attr == "xml:space") spaces_.emplace(name, Decode(v, Kind::Attribute, 0, &text) && text == "preserve");
+                    if (attr == "xml:space") spaces_.emplace(name, Decode(v, Kind::Attribute, 0, &text) && Preserve(text));
                     attr = {};
                 }
                 i += i < n;
@@ -3358,7 +3386,7 @@ private:
     bool again_ = false;
     bool sent_ = false;                                      // loose_ is complete
     bool lossy_ = false, drop_ = false;                      // see Lossy: an entity is, leave it out
-    bool doctype_ = false;                                   // one was read
+    bool doctype_ = false;                                   // one with an internal subset was read
     size_t ignored_ = std::string_view::npos;                // where the document goes on to DtdProcessing.Ignore, if it can differ
 };
 
