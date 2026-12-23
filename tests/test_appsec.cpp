@@ -601,6 +601,35 @@ static void TestSecondLook() {
         CHECK(csb::ScriptOfProcessor(other) == 0);
 }
 
+static void TestConfigCopy() {
+    const std::wstring name = L"Software\\csb-test-" + std::to_wstring(GetCurrentProcessId());
+    HKEY root = nullptr, key = nullptr;
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, name.c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY, nullptr, &root,
+                          nullptr) == ERROR_SUCCESS);
+    std::string got = "unchanged";
+    CHECK(!csb::ReadConfigCopy(root, &got));  // no key
+    CHECK(RegCreateKeyExW(root, L"SOFTWARE\\CrowdSec IIS Bouncer", 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr,
+                          &key, nullptr) == ERROR_SUCCESS);
+    auto read = [&](DWORD type, const std::string& bytes) {
+        CHECK(RegSetValueExW(key, L"Config", 0, type, reinterpret_cast<const BYTE*>(bytes.data()), static_cast<DWORD>(bytes.size())) ==
+              ERROR_SUCCESS);
+        return csb::ReadConfigCopy(root, &got);
+    };
+    CHECK(!csb::ReadConfigCopy(root, &got));  // no value
+    CHECK(!read(REG_BINARY, ""));
+    CHECK(!read(REG_SZ, std::string("a\0b\0\0\0", 6)));
+    CHECK(!read(REG_BINARY, std::string(1024 * 1024, 'x')));
+    CHECK(got == "unchanged");
+    const std::string config("\xEF\xBB\xBF" "api_key: k\r\n# \0\xC3\xA9\n", 19);  // the exact bytes
+    CHECK(read(REG_BINARY, config) && got == config);
+    const std::string largest(1024 * 1024 - 1, 'x');
+    CHECK(read(REG_BINARY, largest) && got == largest);
+    RegCloseKey(key);
+    RegDeleteTreeW(root, nullptr);
+    RegCloseKey(root);
+    RegDeleteKeyExW(HKEY_CURRENT_USER, name.c_str(), KEY_WOW64_64KEY, 0);
+}
+
 using GateResult = csb::AppsecGate::Result;
 
 static GateResult Enter(csb::AppsecGate& gate, const std::string& ip, DWORD ms, std::unique_ptr<csb::AppsecPlace>* place) {
@@ -943,6 +972,7 @@ int main() {
     TestBodyReads();
     TestAskAll();
     TestSecondLook();
+    TestConfigCopy();
     TestBodyLimitLog();
     TestAppsecGate();
     TestAbandonedCalls();

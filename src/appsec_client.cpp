@@ -255,4 +255,17 @@ bool TrustedConfigFile(HANDLE f) {
     return trusted;
 }
 
+bool ReadConfigCopy(HKEY root, std::string* out) {
+    std::string copy(1024 * 1024 - 1, '\0');  // read in one call, so install.ps1 cannot change the size in between
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, L"SOFTWARE\\CrowdSec IIS Bouncer", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+        return false;
+    DWORD size = static_cast<DWORD>(copy.size());
+    const LSTATUS e = RegGetValueW(key, nullptr, L"Config", RRF_RT_REG_BINARY, nullptr, &copy[0], &size);
+    RegCloseKey(key);
+    if (e != ERROR_SUCCESS || !size) return false;
+    out->assign(copy, 0, size);
+    return true;
+}
+
 }  // namespace csb

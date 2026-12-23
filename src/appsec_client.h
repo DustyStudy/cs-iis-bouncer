@@ -38,4 +38,9 @@ inline bool NeverConnected(DWORD err) {
 // the module trusts (install.ps1 Assert-TrustedOwner and its protected ACL).
 bool TrustedConfigFile(HANDLE f);
 
+// The copy of the config file install.ps1 keeps in the registry, where nobody can lock it and only administrators can
+// write: `root`\SOFTWARE\CrowdSec IIS Bouncer, 64-bit view, REG_BINARY value Config. False when it is absent, empty, of
+// another type or 1 MiB or more (what the module refuses of the file too). root: HKEY_LOCAL_MACHINE outside the tests.
+bool ReadConfigCopy(HKEY root, std::string* out);
+
 }  // namespace csb

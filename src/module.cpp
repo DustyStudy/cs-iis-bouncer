@@ -316,24 +316,40 @@ void Init() {
         Sleep(100);
         read = ReadConfigFile(&text, &err);
     }
+    std::string copy;
+    const bool haveCopy = csb::ReadConfigCopy(HKEY_LOCAL_MACHINE, &copy);
     if (!read) {
-        // Only a missing file means "not configured". A file that is there but cannot be read (held open
-        // without sharing, access denied) is an init failure, logged per request (event 1002); its policy
-        // is unknown, so g_cfg's log_only default applies: requests pass.
+        // Only a missing file means "not configured". One that is there but cannot be used (held open without sharing,
+        // access denied, not trusted) must not switch inspection off: install.ps1's copy applies. Without a copy it is
+        // an init failure, logged per request (event 1002); the policy is unknown, so g_cfg's log_only default applies:
+        // requests pass.
         g_initFailed = err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+        const bool useCopy = g_initFailed && haveCopy;
         Log(EVENTLOG_ERROR_TYPE, kEvConfig,
             "cannot read config file (error " + std::to_string(err) + ")" +
                 (err == ERROR_INVALID_OWNER ? " - a link, or owned or writable by someone other than Administrators, SYSTEM or TrustedInstaller" : "") +
                 "; " +
-                (g_initFailed ? "bouncer init failed, policy unknown, all requests pass uninspected"
-                              : "bouncer disabled, all requests pass"));
-        return;
+                (useCopy ? "using the copy install.ps1 made, edits made since then do not apply; repair the file and rerun install.ps1"
+                 : g_initFailed ? "bouncer init failed, policy unknown, all requests pass uninspected; there is no copy of it, rerun install.ps1"
+                                : "bouncer disabled, all requests pass"));
+        if (!useCopy) return;
+        text = copy;
     }
+    // A copy whose key was revoked would refuse every request, one without a key would pass them silently: the policy
+    // is unknown then too.
+    auto copyUnusable = [](const char* why) {
+        g_cfg = csb::Config();
+        g_initFailed = true;
+        Log(EVENTLOG_ERROR_TYPE, kEvConfig,
+            std::string("config file cannot be used and the installed copy has ") + why +
+                "; bouncer init failed, policy unknown, all requests pass uninspected; rerun install.ps1");
+    };
     std::vector<std::string> errors;
     g_cfg = csb::ParseConfig(text, &errors);
     for (const auto& e : errors)
         Log(EVENTLOG_ERROR_TYPE, kEvConfig, "config " + csb::LogValue(e) + "; an invalid line is ignored: an earlier valid one or the default applies");
     if (g_cfg.api_key.empty()) {
+        if (!read) return copyUnusable("no api_key");
         Log(EVENTLOG_ERROR_TYPE, kEvConfig, "api_key is not set; bouncer disabled, all requests pass");
         return;
     }
@@ -405,6 +421,8 @@ void Init() {
     DWORD probeErr = 0;
     unsigned probeStatus = csb::CallAppsec(g_connect, g_path, g_secure, Widen(csb::BuildAppsecHeaders(probe, {}, g_cfg.api_key)),
                                            nullptr, 0, GetTickCount64() + 2000, &probeErr);
+    if (!read && probeStatus == 401) return copyUnusable("an api_key AppSec rejects");
+    g_initFailed = false;
     g_enabled = true;
     Log(EVENTLOG_INFORMATION_TYPE, kEvStarted,
         "started: version=" CSB_VERSION " appsec_url=" + g_cfg.appsec_url + " log_only=" + (g_cfg.log_only ? "true" : "false") +
@@ -415,6 +433,8 @@ void Init() {
             " overrides=" + std::to_string(g_cfg.overrides.size()) +
             " appsec_routines=" + std::to_string(routines) +
             " trusted_proxies=" + std::to_string(g_cfg.trusted_proxies.size()) +
+            " config=" + (read ? "file" : "copy") +
+            (!read || copy == text ? "" : haveCopy ? " fallback_copy=stale" : " fallback_copy=missing") +
             " config_errors=" + std::to_string(errors.size()) +
             " appsec_check=" + (Protecting(probeStatus) ? "ok" : "failed"));
     TrackProtection(probeStatus, probeErr);
@@ -1297,7 +1317,7 @@ HRESULT __stdcall RegisterModule(DWORD, IHttpModuleRegistrationInfo* info, IHttp
         Init();
     } catch (...) {  // e.g. out of memory: treat as an init failure, never pass silently once a policy was read
         if (!g_enabled) {
-            g_initFailed = !g_cfg.api_key.empty();
+            g_initFailed = g_initFailed || !g_cfg.api_key.empty();
             try {
                 Log(EVENTLOG_ERROR_TYPE, kEvConfig,
                     g_initFailed ? "unexpected error during init; appsec_failure_action applies to every request"
