@@ -398,7 +398,7 @@ its attributes up to the cut are inspected.
 ### JSON or XML under another type
 
 A handler that reads the raw body can parse JSON or XML whatever the `Content-Type` says. So when a body starts as JSON
-(`{` or `[`) or XML (`<`) but has no `Content-Type` or one AppSec does not parse that way (`text/plain`,
+(`{`, `[` or a string, after any commas, numbers and literals) or XML (`<`), after any blanks and byte-order marks, but has no `Content-Type` or one AppSec does not parse that way (`text/plain`,
 `application/octet-stream`, or a form, as `curl -d` declares it), AppSec is asked once more, besides the body as
 declared:
 
@@ -412,21 +412,24 @@ declared:
     numbers under 8 bytes in arrays (`admin`, `12,34`).
 
   After the first 1000 values, a string under 16 bytes that an array repeats goes once.
+- Of strings outside any object or list (`"a","b"`, as in a CSV file) the first goes as `json.0`, and later ones only when
+  they hold an escape (`\u0077`), joined with commas.
 - JSON in UTF-16 without a byte-order mark (exactly one of its first two bytes is NUL) is converted to UTF-8 and then
   treated in the same way.
 - Other XML goes as a new document of its values, with internal entities expanded: attributes, texts joined over comments,
-  CDATA sections and child elements, and the quoted values of the DOCTYPE (ids, entity values, attribute defaults). A
-  value over the [copy limit](#copy-limit) goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not
-  UTF-8 as `?`).
+  CDATA sections and child elements, and the quoted values of the DOCTYPE (entity values, attribute defaults, ids except
+  the W3C's four for XHTML 1.0 and 1.1, which the CRS takes for an attack). A value over the [copy limit](#copy-limit)
+  goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not UTF-8 as `?`).
 
 Reason `form_copy` when:
 
 - the values need more than 8 calls;
 - JSON values with their paths pass 16 times the body's size (or the copy limit, when that is larger), or are nested over
   1000 levels;
-- XML values pass 8 times the body's size (at least 4096 bytes), counted with `&`, `<` and `>` escaped, or one is still
+- XML values pass 16 times the body's size (at least 16 KB), counted with `&`, `<` and `>` escaped, or one is still
   over the copy limit in its CDATA section, because entities made it longer, for example;
-- entities are nested over 16 levels, or a DOCTYPE uses a parameter entity (`%name;`), which could declare anything.
+- entities are nested over 16 levels, or a DOCTYPE uses a parameter entity (`%name;`), which could declare anything;
+- more than one DOCTYPE has an internal subset (`[...]`): .NET takes that only with `DtdProcessing.Ignore`.
 
 Text that only looks like JSON (`[INFO] ...`) is left alone.
 [What this does not cover](limits.md#request-inspection).
