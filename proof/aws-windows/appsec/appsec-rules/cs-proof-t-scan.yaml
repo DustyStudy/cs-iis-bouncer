@@ -1,10 +1,13 @@
 name: custom/t-scan
-description: "T-SCAN: live-test rules for block 34: a header value, a header name, a JSON member name and a path"
+description: "T-SCAN: live-test rules for blocks 34 to 38: a header value, a header name, a JSON member name, a path, two fields of one list and a cookie read as an argument"
 seclang_rules:
   - SecRule REQUEST_HEADERS "@contains lane32" "id:9021,phase:2,deny,status:403,log,msg:'T-HEADER'"
   - SecRule REQUEST_HEADERS_NAMES "@rx (?i)^x-lane33$" "id:9022,phase:2,deny,status:403,log,msg:'T-HEADER-NAME'"
   - SecRule ARGS_NAMES "@contains $lane32" "id:9023,phase:2,deny,status:403,log,msg:'T-NAME'"
   - SecRule REQUEST_FILENAME "@endsWith /lane28.axd" "id:9024,phase:2,deny,status:403,log,msg:'T-PATH'"
+  - SecRule ARGS:lane36mode "@streq run" "id:9025,phase:2,deny,status:403,log,msg:'T-LIST',chain"
+  - SecRule ARGS:lane36cmd "@streq go"
+  - SecRule ARGS:lane36c "@streq go" "id:9026,phase:2,deny,status:403,log,msg:'T-COOKIE'"
 labels:
   type: exploit
   service: http

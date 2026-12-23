@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Runs the live tests (blocks 0-35) on the proof instance.
+  Runs the live tests (blocks 0-39) on the proof instance.
 .DESCRIPTION
   Sends every request to http://localhost (no laptop proxy in the way), reads the bouncer's events that each
   request produced, and prints one compact PASS/FAIL/OBSERVE/SKIP table (small enough for SSM's 24,000-char
@@ -74,13 +74,13 @@ function Invoke-Req([string]$Path, [string]$Method = 'GET', [string[]]$Headers =
     $hdr = Join-Path $Bodies 'headers.txt'
     [IO.File]::WriteAllText($hdr, ((@('Expect:') + $Headers) -join "`n") + "`n", (New-Object Text.ASCIIEncoding))
     $resp = Join-Path $Work 'resp.txt'
-    $a = @('-s', '-o', $resp, '-w', '%{http_code}', '--max-time', '180', '--path-as-is', '-X', $Method, '-H', "@$hdr")
+    $a = @('-s', '-o', $resp, '-w', '%{http_code} %{time_total}', '--max-time', '180', '--path-as-is', '--globoff', '-X', $Method, '-H', "@$hdr")
     if ($BodyFile) { $a += '--data-binary', "@$BodyFile" }
     $a += "$Base$Path"
-    $code = & curl.exe @a
+    $code, $sec = "$(& curl.exe @a)" -split ' '
     $exit = $LASTEXITCODE
     $body = if (Test-Path $resp) { [IO.File]::ReadAllText($resp) } else { '' }
-    @{ code = [string]$code; body = $body; exit = $exit }
+    @{ code = [string]$code; body = $body; exit = $exit; ms = [int](1000 * [double]::Parse("0$sec", [Globalization.CultureInfo]::InvariantCulture)) }
 }
 
 # Runs one request and records a row. Want: '403', '200|403', '!200' (anything but 200). Event: the event id
@@ -112,7 +112,7 @@ function Test-Req {
     $h = $Headers | ForEach-Object { if ($_.Length -gt 120) { $_.Substring(0, 120) + '...' } else { $_ } }
     Write-Detail "[$Id] $Name`n  $Method $Path  headers: $($h -join ' ; ')  body: $BodyFile`n  -> $($r.code) $result  response: $b"
     foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
-    $script:last = @{ code = $r.code; events = $ev; ms = $ms; exit = $r.exit; us = $us }
+    $script:last = @{ code = $r.code; events = $ev; ms = $ms; exit = $r.exit; us = $us; body = $r.body; curlMs = $r.ms }
 }
 function Get-AppsecDuration($e) { if ((Get-EventText $e) -match 'appsec_us=(\d+)') { [long]$Matches[1] } else { $null } }
 # Fails the last row (with a note) when a check made after Test-Req does not hold.
@@ -273,6 +273,167 @@ function Get-PoolPid([string]$Pool) {
     if ($p) { [int]$p.ProcessId } else { 0 }
 }
 
+# ---------- requests curl cannot make: stalled, paused, many at once ----------
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Tasks;
+
+public class LiveReply { public int Code; public int Ms; public string Body = ""; public string Error = ""; }
+
+public static class LiveClient
+{
+    public static int Port = 80;
+
+    // Ordinary text in which every line is different, so a lost, repeated or swapped piece changes the hash.
+    public static byte[] Text(int length)
+    {
+        var s = new StringBuilder(length + 40);
+        for (int i = 1; s.Length < length; i++) s.AppendFormat("line {0:D7} of an ordinary text\n", i);
+        return Encoding.ASCII.GetBytes(s.ToString(0, length));
+    }
+
+    // What /hash.ashx and /core/hash answer for these bytes.
+    public static string Hash(byte[] b)
+    {
+        using (var sha = SHA256.Create()) return b.Length + " " + BitConverter.ToString(sha.ComputeHash(b)).Replace("-", "").ToLowerInvariant();
+    }
+
+    public static byte[] Chunk(byte[] b, bool last)
+    {
+        var m = new MemoryStream();
+        for (int at = 0; at < b.Length; at += 8000)
+        {
+            int n = Math.Min(8000, b.Length - at);
+            byte[] size = Encoding.ASCII.GetBytes(n.ToString("x") + "\r\n");
+            m.Write(size, 0, size.Length); m.Write(b, at, n); m.WriteByte(13); m.WriteByte(10);
+        }
+        if (last) m.Write(Encoding.ASCII.GetBytes("0\r\n\r\n"), 0, 5);
+        return m.ToArray();
+    }
+
+    // One request on a connection of its own: head and first, then after pauseMs rest (null: nothing more, so the server
+    // has to end it). With "Expect: 100-continue" in head, rest goes out on the 100. Ms: from the end of first to the answer.
+    public static async Task<LiveReply> Send(string head, byte[] first, byte[] rest, int pauseMs, int limitMs)
+    {
+        var r = new LiveReply();
+        using (var c = new TcpClient())
+        {
+            Task work = Exchange(c, r, head, first, rest, pauseMs);
+            if (await Task.WhenAny(work, Task.Delay(limitMs)) != work) { r.Error = "no answer after " + limitMs + " ms"; c.Close(); }
+            try { await work; } catch (Exception e) { if (r.Error == "") r.Error = e.GetBaseException().Message; }
+        }
+        return r;
+    }
+
+    private static async Task Exchange(TcpClient c, LiveReply r, string head, byte[] first, byte[] rest, int pauseMs)
+    {
+        await c.ConnectAsync(IPAddress.Loopback, Port);
+        c.NoDelay = true;
+        NetworkStream s = c.GetStream();
+        byte[] h = Encoding.ASCII.GetBytes(head);
+        await s.WriteAsync(h, 0, h.Length);
+        if (first != null) await s.WriteAsync(first, 0, first.Length);
+        var clock = Stopwatch.StartNew();
+        var got = new MemoryStream();
+        Task read = Read(s, got, r, clock);
+        if (rest != null)
+        {
+            if (head.Contains("100-continue")) while (!read.IsCompleted && !Seen(got).StartsWith("HTTP/1.1 100")) await Task.Delay(10);
+            else await Task.WhenAny(read, Task.Delay(pauseMs));
+            clock.Restart();
+            // An answer before the end of the body closes the connection: the answer counts, not this write.
+            if (!read.IsCompleted) try { await s.WriteAsync(rest, 0, rest.Length); } catch (IOException) { }
+        }
+        await read;
+        string t = Seen(got);
+        if (t.StartsWith("HTTP/1.1 100")) t = t.Substring(t.IndexOf("\r\n\r\n") + 4);
+        if (t.Length < 12) { r.Error = "closed without an answer"; return; }
+        r.Code = int.Parse(t.Substring(9, 3));
+        r.Body = t.Substring(t.IndexOf("\r\n\r\n") + 4);
+    }
+
+    private static string Seen(MemoryStream m) { lock (m) return Encoding.ASCII.GetString(m.ToArray()); }
+
+    private static async Task Read(NetworkStream s, MemoryStream got, LiveReply r, Stopwatch clock)
+    {
+        var b = new byte[4096];
+        while (true)
+        {
+            int n;
+            try { n = await s.ReadAsync(b, 0, b.Length); } catch (IOException) { return; }  // reset after the answer
+            if (n == 0) return;
+            r.Ms = (int)clock.ElapsedMilliseconds;
+            lock (got) got.Write(b, 0, n);
+        }
+    }
+
+    // The same request again and again from this many clients, each waiting for its answer and 20 ms more.
+    public static async Task<LiveReply[]> Loop(string head, byte[] body, int clients, int seconds)
+    {
+        var all = new List<LiveReply>();
+        var clock = Stopwatch.StartNew();
+        Func<Task> one = async () =>
+        {
+            while (clock.Elapsed.TotalSeconds < seconds)
+            {
+                LiveReply r = await Send(head, body, null, 0, 30000);
+                lock (all) all.Add(r);
+                await Task.Delay(20);
+            }
+        };
+        var t = new List<Task>();
+        for (int i = 0; i < clients; i++) t.Add(one());
+        await Task.WhenAll(t);
+        return all.ToArray();
+    }
+}
+'@
+$octet = 'Content-Type: application/octet-stream'
+function New-Text([int]$Length) {
+    $p = Join-Path $Bodies "text-$Length.txt"
+    [IO.File]::WriteAllBytes($p, [LiveClient]::Text($Length))
+    $p
+}
+function Get-Hash([int]$Length) { [LiveClient]::Hash([LiveClient]::Text($Length)) }
+function Get-Head([string]$Path, [string[]]$Headers = @(), [string]$Method = 'POST') {
+    $lines = @("$Method $Path HTTP/1.1", 'Host: localhost', 'User-Agent: curl/8.0', 'Accept: */*', 'Connection: close') + $Headers
+    ($lines -join "`r`n") + "`r`n`r`n"
+}
+# Text of this length to a page that answers with its length and hash; PauseMs: the second half after that pause.
+function Start-Upload([string]$Path, [int]$Length, [switch]$Chunked, [switch]$Continue, [int]$PauseMs, [string[]]$Headers = @()) {
+    $first = [LiveClient]::Text($Length)
+    $rest = $null
+    $want = [LiveClient]::Hash($first)
+    $Headers += $octet, $(if ($Chunked) { 'Transfer-Encoding: chunked' } else { "Content-Length: $Length" })
+    if ($Continue) { $Headers += 'Expect: 100-continue'; $rest = $first; $first = $null }
+    elseif ($PauseMs) {
+        $half = [int]($Length / 2)
+        $rest = New-Object byte[] ($Length - $half)
+        [Array]::Copy($first, $half, $rest, 0, $rest.Length)
+        [Array]::Resize([ref]$first, $half)
+    }
+    if ($Chunked) {
+        $first = [LiveClient]::Chunk($first, $null -eq $rest)
+        if ($rest) { $rest = [LiveClient]::Chunk($rest, $true) }
+    }
+    @{ want = $want; task = [LiveClient]::Send((Get-Head $Path $Headers), $first, $rest, $PauseMs, 60000) }
+}
+function Add-UploadRow([string]$Id, [string]$Name, $Upload) {
+    $r = $Upload.task.Result
+    $ok = $r.Code -eq 200 -and $r.Body.Contains($Upload.want)
+    Add-Row $Id $Name '200 + hash' $r.Code $(if ($ok) { 'PASS' } else { 'FAIL' }) "$($r.Ms) ms $($r.Error)"
+    Write-Detail "[$Id] $Name -> $($r.Code) in $($r.Ms) ms; want '$($Upload.want)', got '$($r.Body -replace '\s+', ' ')' $($r.Error)"
+}
+# "408x200 000x1", for a list of answers.
+function Format-Code($Replies) { ($Replies | Group-Object Code | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ' ' }
+
 # ---------- saved state, restored in finally ----------
 $origBouncer = [IO.File]::ReadAllBytes($BouncerCfg)
 $origAppsec = [IO.File]::ReadAllBytes($AppsecCfg)
@@ -301,9 +462,12 @@ try {
     Write-Detail "cscli: $(Invoke-Native "$env:ProgramFiles\CrowdSec\cscli.exe" 'version')"
     Wait-AppsecReady
     # ---- 33: the config as install.ps1 -Enforce wrote it, so before the first change to it ----
-    if (Test-Block @('33a', '33b')) {
+    if (Test-Block @('33a', '33b', '33c', '33d')) {
         Test-Req '33a' 'new -Enforce config: a body over 64 KB blocked' '/params.ashx' POST @($form) (New-Body 'x-70k.txt' ('a=' + ('x' * 70000))) -Want 403 -EventId 1000 -EventText 'reason=body_limit'
         Test-Req '33b' 'no FP: a 2 KB form with that config' '/params.ashx' POST @($form) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
+        Test-Req '33c' 'no FP: exactly max_body_bytes, unchanged' '/hash.ashx' POST @($octet) (New-Text 65536) -Want 200 -NoBlockEvent
+        Set-LastRow ($script:last.body -eq (Get-Hash 65536)) 'hash'
+        Test-Req '33d' 'one byte more blocked' '/hash.ashx' POST @($octet) (New-Text 65537) -Want 403 -EventId 1000 -EventText 'reason=body_limit'
     }
 
     # install.ps1 -Enforce writes ban and block; most tests below were written for passthrough and log (23b tests ban, 29b block).
@@ -315,7 +479,7 @@ try {
     $any = New-Body 'any.txt' 'x=1'
 
     # ---- Baseline ----
-    if (Test-Block @('0a', '0b', '0c', '0d', '0e', '0f', '0g')) {
+    if (Test-Block @('0a', '0b', '0c', '0d', '0e', '0f', '0g', '0h', '0i')) {
         Test-Req '0a' 'x.aspx plain' '/x.aspx' -Want 200 -NoBlockEvent
         Test-Req '0b' 'x.aspx XSS query' $XssQuery -Want 403 -EventId 1000
         Stop-CrowdSec
@@ -325,6 +489,14 @@ try {
         # The decoded path differs, which means a second AppSec call: a stopped engine must not look like a slow one.
         Test-Req '0f' 'CrowdSec stopped: GET /./x.aspx passes' '/./x.aspx' -Want 200 -EventId 1002 -EventText 'request passed' -Fresh -MaxUs $max200
         Test-Req '0g' 'CrowdSec stopped: the next small GET passes' '/x.aspx' -Want 200 -NoBlockEvent
+        # The cookies also go to AppSec as arguments: that copy must not take a small request over the 16 KiB.
+        $cookies = 'Cookie: ' + ((1..18 | ForEach-Object { "pref$_=" + ('a1' * 250) }) -join '; ')
+        Test-Req '0h' 'CrowdSec stopped: 2 KB form with 9 KB of cookies' '/params.ashx' POST @($form, $cookies) (New-Body 'x-2k.txt' ('a=' + ('x' * 2000))) -Want 200 -NoBlockEvent
+        # Requests that wait for a place in AppSec while it cannot be reached are not slow calls.
+        Invoke-Recycle 'DefaultAppPool'
+        [void](Invoke-Req '/x.aspx')
+        $many = @([LiveClient]::Loop((Get-Head '/x.aspx' -Method GET), $null, 40, 1).Result)
+        Add-Row '0i' 'CrowdSec stopped: 40 GETs at once all pass' '200' (Format-Code $many) $(if ($many.Count -ge 40 -and -not ($many | Where-Object { $_.Code -ne 200 })) { 'PASS' } else { 'FAIL' }) "max $(($many | Measure-Object Ms -Maximum).Maximum) ms"
         Start-CrowdSec
     }
 
@@ -451,13 +623,14 @@ try {
         $codes = foreach ($n in 1..10) { [IO.File]::ReadAllText("$Bodies\code21-$n.txt").Trim() }
         $ev = Get-EventsSince $mark
         $unexpected = @($ev | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*unexpected error*' })
-        # 503 can also be IIS itself (a crashed or disabled pool): a pass also needs at least one bouncer block and
+        # A worker holds 64 MiB of bodies being read: the reads past that end early, with a 408, or with 000 when curl was
+        # still sending. 503 can also be IIS itself (a crashed or disabled pool): a pass also needs at least one bouncer block and
         # the same worker still alive afterwards.
         $blocked = @($ev | Where-Object { $_.Id -eq 1000 -and (Get-EventText $_) -like '* uri="/x86/params.ashx*' }).Count
         $alive = $wp -and (Get-Process -Id $wp -ErrorAction SilentlyContinue)
-        $ok21 = -not ($codes | Where-Object { $_ -notin '403', '503' }) -and -not $unexpected -and $blocked -gt 0 -and $alive
+        $ok21 = -not ($codes | Where-Object { $_ -notin '403', '408', '503', '000' }) -and -not $unexpected -and $blocked -gt 0 -and $alive
         $evSum = ($ev | Group-Object Id | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ' '
-        Add-Row '21' 'x86 pool: 10 x 16 MB % forms at once' '403|503' ($codes -join ',') $(if ($ok21) { 'PASS' } else { 'FAIL' }) "$evSum; w3wp CsX86 pid $wp alive=$([bool]$alive) peak private $([int]($peak / 1MB)) MB"
+        Add-Row '21' 'x86 pool: 10 x 16 MB % forms at once' '403|408|503|000' ($codes -join ',') $(if ($ok21) { 'PASS' } else { 'FAIL' }) "$evSum; w3wp CsX86 pid $wp alive=$([bool]$alive) peak private $([int]($peak / 1MB)) MB"
         Write-Detail "[21] codes $($codes -join ',') peak private bytes $peak pid $wp"
         foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
         Set-BouncerConfig @{ max_body_bytes = 65536 }
@@ -520,10 +693,25 @@ try {
     }
 
     # ---- 24: log_only true repeats 1, 12, 18, 19a, 19c ----
-    if (Test-Block @('24a', '24b', '24c', '24d', '24e')) {
+    if (Test-Block @('24a', '24b', '24c', '24d', '24e', '24f', '24g', '24h', '24i', '24j')) {
         Set-BouncerConfig @{ log_only = 'true'; max_body_bytes = 4194304 }
         Test-Req '24a' 'log_only: test 1a' '/core/home/json' POST @('Content-Type: application/json') $jsonHit -Want 200 -EventId 1001
         Test-Req '24b' 'log_only: test 12a' "/params.ashx?$hpp" -Want 200 -EventId 1001
+        # The module stops its read after 10 s and lets the request go on: the application must still get every byte that
+        # arrives later. The four wait together.
+        $paused = [ordered]@{
+            '24f' = @('log_only: body paused 12 s, System.Web', (Start-Upload '/hash.ashx' 40000 -PauseMs 12000))
+            '24g' = @('log_only: the same, chunked', (Start-Upload '/hash.ashx' 40000 -PauseMs 12000 -Chunked))
+            '24h' = @('log_only: the same, ASP.NET Core', (Start-Upload '/core/hash' 40000 -PauseMs 12000))
+            '24i' = @('log_only: the same, 32-bit pool', (Start-Upload '/x86/hash.ashx' 40000 -PauseMs 12000))
+        }
+        $mark = Get-Watermark
+        Test-Req '24j' 'log_only: a rewritten request is logged once' '/rw-begin/1%20union%20select%20pw' -Want 200 -EventId 1001 -EventText 'cooked_uri='
+        Set-LastRow (@($script:last.events | Where-Object { $_.Id -eq 1001 }).Count -eq 1) 'one event'
+        foreach ($id in $paused.Keys) { Add-UploadRow $id $paused[$id][0] $paused[$id][1] }
+        # Without the event the module saw no pause and the rows above prove nothing.
+        $stopped = @(Get-EventsSince $mark | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*passed (log_only)*body=read-timeout-at-20000-bytes*' }).Count
+        Set-LastRow ($stopped -ge 3) "$stopped of 3 workers logged the stopped read"
         Test-Req '24c' 'log_only: test 18' '/params.ashx' POST @($form) $big35 -Want 200 -EventId 1001 -EventText $copyCap
         Test-Req '24d' 'log_only: test 19a' '/params.ashx' POST @($form) $big33 -Want 200 -EventId 1001 -EventText $copyCap
         Test-Req '24e' 'log_only: test 19c (timeout passes)' '/params.ashx' POST @($form) $big27 -Want 200 -EventId 1002 -EventText 'request passed' -Fresh
@@ -580,10 +768,14 @@ try {
     }
 
     # ---- 29: a body longer than max_body_bytes is never passed silently ----
-    if (Test-Block @('29a', '29b', '29c', '29d', '29e')) {
+    if (Test-Block @('29a', '29b', '29c', '29d', '29e', '29f', '29g')) {
         $pad = New-Body 'pad-4k.txt' ('a=' + ('x' * 4000) + '&cmd=whoami')
         Set-BouncerConfig @{ max_body_bytes = 1024; body_limit_action = 'log' }
         Test-Req '29a' 'body over the limit: passed, event 1006' '/params.ashx' POST @($form) $pad -Want 200 -EventId 1006 -EventText 'inspected_bytes=1024 content_length='
+        # The limit ends the inspected part inside the tag, behind its first attribute.
+        $cutTag = '<Item><p>' + ('x' * 980) + '</p><q a="{0}" b="' + ('y' * 200) + '"/></Item>'
+        Test-Req '29f' 'XML tag cut at the limit, attack in it' '/hash.ashx' POST @('Content-Type: application/xml') (New-Body 'cut-tag.xml' ($cutTag -f 'saml2')) -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '29g' 'no FP: the same without the attack' '/hash.ashx' POST @('Content-Type: application/xml') (New-Body 'cut-tag-ok.xml' ($cutTag -f 'ok')) -Want 200 -NoBlockEvent
         # More than the ten events a minute, all for one path: the first one for another path is still logged.
         $mark = Get-Watermark
         foreach ($n in 1..12) { [void](Invoke-Req '/params.ashx' POST @($form) $pad) }
@@ -607,7 +799,7 @@ try {
         $bom = Join-Path $Bodies 'json-bom.json'
         [IO.File]::WriteAllBytes($bom, [byte[]](0xEF, 0xBB, 0xBF) + [IO.File]::ReadAllBytes($jsonHit))
         Test-Req '34c' 'the same with a UTF-8 byte-order mark' '/params.ashx' POST @($noType) $bom -Want 403 -EventId 1000 -EventText 'reason=appsec'
-        Test-Req '34d' 'harmless JSON as text/plain' '/params.ashx' POST @('Content-Type: text/plain') $jsonOk -Want 200 -Observe
+        Test-Req '34d' 'no FP: harmless JSON as text/plain' '/params.ashx' POST @('Content-Type: text/plain') $jsonOk -Want 200 -NoBlockEvent
         Test-Req '34e' 'payload in the Content-Type, body {}' '/params.ashx' POST @('Content-Type: lane32/x') (New-Body 'json-empty.json' '{}') -Want 403 -EventId 1000 -EventText 'reason=appsec'
         Test-Req '34f' 'payload in Keep-Alive' '/x.aspx' -Headers @('Keep-Alive: lane32') -Want 403 -EventId 1000 -EventText 'reason=appsec'
         Test-Req '34g' 'no FP: Keep-Alive: timeout=5, empty Accept and Content-Type' '/x.aspx' -Headers @('Keep-Alive: timeout=5', 'Accept;', 'Content-Type;') -Want 200 -NoBlockEvent
@@ -632,14 +824,218 @@ try {
         Test-Req '34z' 'GET, Content-Length: 00, charset ibm037' '/x.aspx' -Headers @('Content-Length: 00', 'Content-Type: a/b; charset=ibm037') -Want '403|400' -Observe
     }
 
+    # ---- 36: what the application reads in a body, a cookie or a type that AppSec does not read itself ----
+    # Pairs: the attack, then the same request with an ordinary value. The slow ones are 35c-35l.
+    if (Test-Block @(97..122 | ForEach-Object { "36$([char]$_)" })) {
+        $i = 0
+        foreach ($c in @(
+                @('XML text split by a child element', 'application/xml', '<Item><x>sam<y/>{0}</x></Item>', 'l2', 'uel'),
+                @('the same as text/xml', 'text/xml', '<Item><x><a>sam</a><b>{0}</b></x></Item>', 'l2', 'uel'),
+                @(']] and a child element in front of >', 'application/xml', '<q>]]<x/>>{0}</q>', 'saml2', 'samuel'),
+                @('text/plain XML split by a comment', 'text/plain', '<Item><x>sam<!--c-->{0}</x></Item>', 'l2', 'uel'),
+                @('text/plain XML split by CDATA', 'text/plain', '<Item><x>sam<![CDATA[{0}]]></x></Item>', 'l2', 'uel'),
+                @('XML declared as a form', 'application/x-www-form-urlencoded', '<Item><x>{0}</x></Item>', 'saml2', 'ok'),
+                @('JSON declared as a form', 'application/x-www-form-urlencoded', '{{"VMwareSSOToken":"{0}"}}', 'saml2', 'ok'),
+                @('JSON as text/plain', 'text/plain', '{{"VMwareSSOToken":"{0}"}}', 'saml2', 'ok'),
+                @('lenient JSON as text/plain', 'text/plain', '{{VMwareSSOToken:''{0}'',}}', 'saml2', 'ok'))) {
+            $type = @("Content-Type: $($c[1])")
+            Test-Req "36$([char](97 + $i))" $c[0] '/hash.ashx' POST $type (New-Body "36-$i.txt" ($c[2] -f $c[3])) -Want 403 -EventId 1000 -EventText 'reason=appsec'
+            Test-Req "36$([char](98 + $i))" 'no FP: the same without the attack' '/hash.ashx' POST $type (New-Body "36-$i-ok.txt" ($c[2] -f $c[4])) -Want 200 -NoBlockEvent
+            $i += 2
+        }
+        # 36a-36r so far. Entities that grow the text, and one that can hide any declaration.
+        $bomb = '<!DOCTYPE r [<!ENTITY a "' + ('x' * 100) + '">' + (-join (1..6 | ForEach-Object { "<!ENTITY $([char](97 + $_)) `"$("&$([char](96 + $_));" * 10)`">" })) + ']><r>&g;</r>'
+        Test-Req '36s' 'entity bomb as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'bomb.xml' $bomb) -Want 403 -EventId 1000 -EventText 'reason=form_copy'
+        Test-Req '36t' 'parameter entity as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'param-entity.xml' '<!DOCTYPE r [<!ENTITY % p "x">%p;]><r>ok</r>') -Want 403 -EventId 1000 -EventText 'reason=form_copy'
+        # Request["name"] also reads cookies in System.Web, not in ASP.NET Core.
+        Test-Req '36u' 'cookie read as an argument, System.Web' '/params.ashx' -Headers @('Cookie: lane36c=go') -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        Test-Req '36v' 'no FP: the same cookie, ASP.NET Core' '/core/' -Headers @('Cookie: lane36c=go') -Want 200 -NoBlockEvent
+        $jar = 'ASP.NET_SessionId=0hq2v5m1x3k4n5b6c7d8e9f0; .ASPXAUTH=' + ('0A1B2C3D4E5F6071' * 16) + '; _ga=GA1.1.1234567890.1766400000; _ga_ABC123DEF4=GS2.1.s1766400000$o3$g1$t1766400500$j60$l0$h0; _gid=GA1.2.987654321.1766400000; _gcl_au=1.1.1122334455.1766400000; _fbp=fb.0.1766400000000.1234567890; _pk_id.1.1fff=0a1b2c3d4e5f6071.1766400000.; OptanonConsent=isGpcEnabled=0&datestamp=Tue+Dec+22+2026+10%3A00%3A00+GMT%2B0100&version=202409.1.0&groups=C0001%3A1%2CC0002%3A0; CookieConsent={stamp:%27abc+/==%27%2Cnecessary:true%2Cver:1}; returnUrl=https%3A%2F%2Fshop.example.com%2Fa%3Fb%3D1; cart=%5B%7B%22id%22%3A1%2C%22q%22%3A2%7D%5D; theme=dark; lang=en-US; tz=Europe/Berlin'
+        Test-Req '36w' 'no FP: an ordinary browser cookie jar' '/x.aspx?id=5&page=2' -Headers @("Cookie: $jar") -Want 200 -NoBlockEvent
+        Test-Req '36x' 'no FP: the same with a form' '/params.ashx' POST @($form, "Cookie: $jar") (New-Body 'jar-form.txt' 'id=5&name=O%27Brien&theme=dark') -Want 200 -NoBlockEvent
+    }
+
+    # ---- 37: the URL the application gets after a rewrite, and scripts the URL does not show ----
+    # cooked_uri= in the event of a path without special characters: the second look found it, not the first.
+    if (Test-Block @(97..122 | ForEach-Object { "37$([char]$_)" })) {
+        $union = '1%20union%20select%20pw'
+        Test-Req '37a' 'control: that path, not rewritten, passes' "/rw-none/$union" -Want '!403' -NoBlockEvent
+        Test-Req '37b' 'RewritePath in BeginRequest moves it to id' "/rw-begin/$union" -Want 403 -EventId 1000 -EventText 'cooked_uri=' -ShowUri
+        Test-Req '37c' 'RewritePath in PostAuthorizeRequest' "/rw-auth/$union" -Want 403 -EventId 1000 -EventText 'cooked_uri=' -ShowUri
+        Test-Req '37d' 'the same, 32-bit pool' "/x86/rw-auth/$union" -Want 403 -EventId 1000 -EventText 'cooked_uri=' -ShowUri
+        Test-Req '37e' 'no FP: rewritten, ordinary value' '/rw-begin/7' -Want 200 -NoBlockEvent
+        Set-LastRow ($script:last.body -match '(?m)^query=7\s*$') 'the page got id=7'
+        Add-UploadRow '37f' 'no FP: 60 KB body to a rewritten URL' (Start-Upload '/rw-hash/7' 60000)
+        # A request refused as late as this must give back the session it holds, or the visitor's next one waits.
+        $jarFile = Join-Path $Work 'session.txt'
+        [void](& curl.exe -s -o NUL -c $jarFile --max-time 60 "$Base/sess.ashx")
+        Test-Req '37g' 'late 403 on a page with session state' "/rw-sess/$union" -Headers @("Cookie: ASP.NET_SessionId=$((Get-Content $jarFile | Where-Object { $_ -match 'ASP.NET_SessionId' }) -split "`t" | Select-Object -Last 1)") -Want 403 -EventId 1000 -EventText 'cooked_uri='
+        $next = "$(& curl.exe -s -o NUL -w '%{http_code} %{time_total}' -b $jarFile --max-time 20 "$Base/sess.ashx")" -split ' '
+        Set-LastRow ($next[0] -eq '200' -and [double]::Parse($next[1], [Globalization.CultureInfo]::InvariantCulture) -lt 3) "next one of the session: $($next -join ' in ') s"
+
+        # URL Rewrite only where the machine already has it.
+        if (Test-Path "$env:windir\System32\inetsrv\rewrite.dll") {
+            $site = 'C:\inetpub\wwwroot\rwsite'
+            New-Item -ItemType Directory -Force $site | Out-Null
+            Set-Content -Encoding ASCII "$site\web.config" '<?xml version="1.0"?><configuration><system.webServer><rewrite><rules><rule name="proof" stopProcessing="true"><match url="^r/(.+)$" /><action type="Rewrite" url="/params.ashx?id={R:1}" appendQueryString="false" /></rule></rules></rewrite></system.webServer></configuration>'
+            Test-Req '37h' 'URL Rewrite moves it to id' "/rwsite/r/$union" -Want 403 -EventId 1000 -EventText 'cooked_uri=' -ShowUri
+            Test-Req '37i' 'no FP: URL Rewrite, ordinary value' '/rwsite/r/7' -Want 200 -NoBlockEvent
+            Remove-Item -Recurse -Force $site
+        } else { Add-Row '37h' 'URL Rewrite moves it to id' '403' '-' 'SKIP' 'URL Rewrite is not installed here' }
+
+        # Classic ASP drops a stray '%' that ASP.NET keeps; only the handler mapping says that .lane runs in asp.dll.
+        $stray = 'id=1+%un%ion+s%elect+pw'
+        Test-Req '37j' 'no FP: classic ASP as .lane, id=%un%ion' '/x.lane?id=%un%ion' -Want 200 -NoBlockEvent
+        if ($script:last.code -notin '200', '403') {
+            $rows[$rows.Count - 1].Result = 'SKIP'
+            Set-LastRow $true 'classic ASP does not run here'
+        } else {
+            Set-LastRow $true "the page: $($script:last.body)"
+            Test-Req '37k' 'classic ASP as .lane, split keyword' "/x.lane?$stray" -Want 403 -EventId 1000 -EventText 'cooked_uri=' -ShowUri
+            Test-Req '37l' 'the same with PATH_INFO' "/x.lane/a?$stray" -Want 403 -Observe -ShowUri
+            Test-Req '37m' 'the same as a default document' "/dd/?$stray" -Want 403 -Observe -ShowUri
+            Test-Req '37n' 'the same, posted' '/dd/' POST @($form) (New-Body 'stray.txt' $stray) -Want 403 -Observe -ShowUri
+        }
+        # The 404 page is a request of its own, without the body its headers announce.
+        Test-Req '37o' 'POST to a missing page with an ExecuteURL error page' '/ee/none' POST @($form) $any -Want 404 -Observe
+    }
+
+    # ---- 38: stalled uploads, with ordinary traffic beside them ----
+    if (Test-Block @(97..122 | ForEach-Object { "38$([char]$_)" })) {
+        Invoke-Recycle 'DefaultAppPool', 'CsX86'  # fresh workers log their first 1002
+        foreach ($p in '/hash.ashx', '/x86/hash.ashx', '/core/hash') { [void](Invoke-Req $p POST @($octet) (New-Text 1000)) }
+        $worker = Get-PoolPid 'DefaultAppPool'
+        $threads = @((Get-Process -Id $worker).Threads.Count)
+        $x86Old = Get-PoolPid 'CsX86'
+        $mark = Get-Watermark
+        $bit = [LiveClient]::Text(100)
+        $sized = Get-Head '/hash.ashx' @($octet, 'Content-Length: 5000')
+        $chunked = Get-Head '/hash.ashx' @($octet, 'Transfer-Encoding: chunked')
+        # Spread over 2 s: the module asks AppSec about each when it ends, and 200 at the same moment could wait too long there.
+        $stalls = @(foreach ($n in 1..100) {
+                if ($n % 5 -eq 0) { Start-Sleep -Milliseconds 100 }
+                [LiveClient]::Send($sized, $bit, $null, 0, 30000)
+                [LiveClient]::Send($chunked, [LiveClient]::Chunk($bit, $false), $null, 0, 30000)
+            })
+        $evil = [LiveClient]::Send((Get-Head $XssQuery @($octet, 'Content-Length: 5000')), $bit, $null, 0, 30000)
+        $x86 = @(foreach ($n in 1..20) { [LiveClient]::Send((Get-Head '/x86/hash.ashx' @($octet, 'Content-Length: 5000')), $bit, $null, 0, 60000) })
+        $normal = foreach ($size in 1000, 40000) {
+            $b = [LiveClient]::Text($size)
+            @{ want = [LiveClient]::Hash($b); task = [LiveClient]::Loop((Get-Head '/hash.ashx' @($octet, "Content-Length: $size")), $b, 1, 7) }
+        }
+        # 12 s in all: the module's 10 s are for the part it inspects, 64 KB, which takes 1.6 s here.
+        $slowOut = Join-Path $Bodies 'slow.txt'
+        $slow = Start-Process curl.exe -PassThru -NoNewWindow -RedirectStandardOutput $slowOut -ArgumentList @(
+            '-s', '--limit-rate', '40K', '--max-time', '60', '-H', 'Expect:', '-H', "`"$octet`"", '--data-binary', "@$(New-Text 491520)", "$Base/hash.ashx")
+        Start-Sleep -Seconds 2
+        $threads += (Get-Process -Id $worker).Threads.Count
+        [void](Invoke-Native $AppCmd 'recycle', 'apppool', '/apppool.name:CsX86')
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-Process -Id $x86Old -ErrorAction SilentlyContinue) -and $sw.Elapsed.TotalSeconds -lt 40) { Start-Sleep -Milliseconds 200 }
+        $gone = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
+        [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]($stalls + $x86))
+        $s = @($stalls | ForEach-Object { $_.Result })
+        $ms = $s | Measure-Object Ms -Minimum -Maximum
+        $logged = @(Get-EventsSince $mark | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*request answered 408*body=read-timeout-at-100-bytes*' }).Count
+        # 403: AppSec had no time for that one, which fails closed.
+        $ok38a = -not ($s | Where-Object { $_.Code -notin 408, 403 }) -and @($s | Where-Object { $_.Code -eq 408 }).Count -ge 150 -and $ms.Minimum -ge 9500 -and $ms.Maximum -le 12000 -and $logged
+        Add-Row '38a' '200 stalled bodies end after 10 s' '408 in 9.5-12 s' (Format-Code $s) $(if ($ok38a) { 'PASS' } else { 'FAIL' }) "$($ms.Minimum)-$($ms.Maximum) ms, event 1002=$([bool]$logged)"
+        # A thread held by each stall would show as 200 more.
+        Add-Row '38b' 'worker threads do not grow with the stalls' '+40 at most' "$($threads[0]) -> $($threads[1])" $(if ($threads[1] -le $threads[0] + 40) { 'PASS' } else { 'FAIL' }) ''
+        foreach ($k in 0, 1) {
+            $r = @($normal[$k].task.Result)
+            $bad = @($r | Where-Object { $_.Code -ne 200 -or -not $_.Body.Contains($normal[$k].want) }).Count
+            Add-Row "38$('c', 'd' | Select-Object -Index $k)" "no FP: $(1000, 40000 | Select-Object -Index $k) byte posts beside the stalls" '200 + hash' (Format-Code $r) $(if ($r.Count -ge 20 -and -not $bad) { 'PASS' } else { 'FAIL' }) "$bad wrong, max $(($r | Measure-Object Ms -Maximum).Maximum) ms $(@($r | Where-Object { $_.Error })[0].Error)"
+        }
+        Add-Row '38e' 'stalled body, attack in the URL' '403' $evil.Result.Code $(if ($evil.Result.Code -eq 403) { 'PASS' } else { 'FAIL' }) "$($evil.Result.Ms) ms"
+        while (-not $slow.HasExited) { Start-Sleep -Milliseconds 200 }
+        $got = [IO.File]::ReadAllText($slowOut)
+        Add-Row '38f' 'no FP: honest upload at 40 KB/s, 12 s' '200 + hash' $got.Split(' ')[0] $(if ($got -eq (Get-Hash 491520)) { 'PASS' } else { 'FAIL' }) ($got -replace '\s+', ' ')
+        Add-Row '38g' 'recycle with 20 stalled bodies: old worker ends' '<=15 s' "$gone s" $(if ($gone -le 15) { 'PASS' } else { 'FAIL' }) "answers $(Format-Code @($x86 | ForEach-Object { $_.Result }))"
+        Write-Detail "[38] threads $($threads -join ' -> '); x86 worker $x86Old gone after $gone s; slow upload '$got'"
+        foreach ($e in Get-EventsSince $mark) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
+
+        # Whole uploads: the application gets the same bytes, also past the inspected part. The three workers at once.
+        $large = @(@('h', 'System.Web', '/hash.ashx'), @('i', '32-bit pool', '/x86/hash.ashx'), @('j', 'ASP.NET Core', '/core/hash') | ForEach-Object { , ($_ + (Start-Upload $_[2] 20000000)) })
+        foreach ($l in $large) { Add-UploadRow "38$($l[0])" "no FP: 20 MB upload, $($l[1])" $l[3] }
+        Add-UploadRow '38k' 'no FP: Expect: 100-continue' (Start-Upload '/hash.ashx' 60000 -Continue)
+        Add-UploadRow '38l' 'no FP: chunked, over the limit' (Start-Upload '/hash.ashx' 100000 -Chunked)
+        Add-UploadRow '38m' 'no FP: chunked, exactly max_body_bytes' (Start-Upload '/hash.ashx' 65536 -Chunked)
+        Add-UploadRow '38n' 'no FP: exactly max_body_bytes' (Start-Upload '/hash.ashx' 65536)
+        Add-UploadRow '38o' 'no FP: one byte more' (Start-Upload '/hash.ashx' 65537)
+        Add-UploadRow '38p' 'no FP: chunked, ASP.NET Core' (Start-Upload '/core/hash' 100000 -Chunked)
+    }
+
     # ---- 35: the names added for AppSec stay within its 1000 arguments (too_many_args would block) ----
-    if (Test-Block @('35a', '35b')) {
+    if (Test-Block (@(97..108 | ForEach-Object { "35$([char]$_)" }) + @(97..122 | ForEach-Object { "39$([char]$_)" }))) {
         Set-BouncerConfig @{ appsec_timeout_ms = 5000 }  # many arguments are slow to inspect
         $grid = 'token=1&Id=5' + (-join (0..498 | ForEach-Object { "&Lines[$_].Qty=1" }))
-        Test-Req '35a' '501-field grid, Id also in the query' '/params.ashx?Id=5' POST @("$form", 'Cookie: token=1') (New-Body 'grid.txt' $grid) -Want 200 -Observe
+        Test-Req '35a' '501-field grid, Id also in the query' '/params.ashx?Id=5' POST @("$form", 'Cookie: token=1') (New-Body 'grid.txt' $grid) -Want 200 -NoBlockEvent
         $map = '{' + ((1..1001 | ForEach-Object { "`"u$_@example.com`":[]" }) -join ',') + '}'
-        Test-Req '35b' 'JSON map of 1001 e-mail names with []' '/params.ashx' POST @('Content-Type: application/json') (New-Body 'json-map.json' $map) -Want 200 -Observe
+        Test-Req '35b' 'JSON map of 1001 e-mail names with []' '/params.ashx' POST @('Content-Type: application/json') (New-Body 'json-map.json' $map) -Want 200 -NoBlockEvent
+        # Slow ones of block 36: large JSON that AppSec does not parse itself, and more than 1000 names, asked about in parts.
+        $jsonCut = '{{"VMwareSSOToken":"{0}","p":"' + ('x' * 70000) + '"}}'
+        $jsonLong = '{{"a":[' + ((1..1500) -join ',') + '],"VMwareSSOToken":"{0}"}}'
+        $fields = @('lane36mode=run', 'lane36cmd[0]={0}') + @(1..998 | ForEach-Object { "r[$_]=1" }) -join '&'
+        $parts = (@('lane36mode', 'lane36cmd[0]') + @(1..700 | ForEach-Object { "r[$_]" }) | ForEach-Object {
+                "--b1`r`nContent-Disposition: form-data; name=`"$_`"`r`n`r`n$(switch ($_) { 'lane36mode' { 'run' } 'lane36cmd[0]' { '{0}' } default { '1' } })`r`n" }) -join ''
+        $slowTimes = @()
+        foreach ($c in @(
+                @('c', 'JSON longer than max_body_bytes as text/plain', '/hash.ashx', 'Content-Type: text/plain', $jsonCut, 'saml2'),
+                @('e', 'JSON of 1500 values as text/plain', '/hash.ashx', 'Content-Type: text/plain', $jsonLong, 'saml2'),
+                @('g', 'rule on two fields of a 1000-field form', '/params.ashx', $form, $fields, 'go'),
+                @('i', 'the same as multipart', '/params.ashx', 'Content-Type: multipart/form-data; boundary=b1', ($parts + "--b1--`r`n"), 'go'))) {
+            Test-Req "35$($c[0])" $c[1] $c[2] POST @($c[3]) (New-Body "35$($c[0]).txt" ($c[4] -f $c[5])) -Want 403 -EventId 1000 -EventText 'reason=appsec'
+            $slowTimes += "35$($c[0]) $($script:last.curlMs)"
+            $id = "35$([char]([int][char]$c[0] + 1))"
+            Test-Req $id 'no FP: the same without the attack' $c[2] POST @($c[3]) (New-Body "$id.txt" ($c[4] -f 'ls')) -Want 200 -NoBlockEvent
+            $slowTimes += "$id $($script:last.curlMs)"
+        }
+        Test-Req '35k' 'rule on two arguments of a 1000-name query' ('/params.ashx?' + ($fields -f 'go')) -Want 403 -EventId 1000 -EventText 'reason=appsec'
+        $slowTimes += "35k $($script:last.curlMs)"
+        Test-Req '35l' 'no FP: the same without the attack' ('/params.ashx?' + ($fields -f 'ls')) -Want 200 -NoBlockEvent
+        $slowTimes += "35l $($script:last.curlMs)"
+
+        # ---- 39: ordinary bodies with the CRS inband: 200, and no event but 1006 ----
+        $order = '<?xml version="1.0" encoding="UTF-8"?><Order id="10045"><Customer><Name>Sean O''Brien</Name></Customer><Lines>' + (-join (1..120 | ForEach-Object {
+                    "<Line no=`"$_`"><Sku>AB-$_</Sku><Name>Men's boots, size $(38 + $_ % 9)</Name><Qty>$(1 + $_ % 3)</Qty><Price currency=`"EUR`">49.90</Price></Line>" })) + "</Lines><Note>Leave at the door; call O'Brien if nobody's in</Note></Order>"
+        $samlOk = '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_8e8dc5f69a98cc4c1ff3427e5ce34606" Version="2.0" IssueInstant="2026-12-22T10:00:00Z" Destination="https://shop.example.com/acs"><saml:Issuer>https://idp.example.com/metadata</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_d71a3a8e9fcc45c9e9d248ef7049393f" Version="2.0" IssueInstant="2026-12-22T10:00:00Z"><saml:Issuer>https://idp.example.com/metadata</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">sean.o''brien@example.com</saml:NameID></saml:Subject><saml:AttributeStatement><saml:Attribute Name="name"><saml:AttributeValue>Sean O''Brien</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>'
+        $rss = '<?xml version="1.0" encoding="utf-8"?><rss version="2.0"><channel><title>Shop news</title><link>https://shop.example.com/</link><item><title>O''Brien''s boots are back</title><link>https://shop.example.com/a?id=1&amp;ref=rss</link><description><![CDATA[<p>New in <b>store</b></p>]]></description></item></channel></rss>'
+        $beacon = { param($Size) $n = 0; $s = New-Object Text.StringBuilder '{"session":"0a1b2c","events":['
+            while ($s.Length -lt $Size) { $n++; [void]$s.Append("$(if ($n -gt 1) { ',' }){`"type`":`"click`",`"ts`":17664000$n,`"url`":`"https://shop.example.com/item/$n`",`"props`":{`"label`":`"Add to cart`"}}") }
+            $s.Append(']}').ToString() }
+        $soapOk = $soap11 -f "Sean O'Brien &amp; Sons, 12 Main St."
+        foreach ($c in @(
+                @('a', 'WCF', '/Svc.svc', 'application/xml', "<Item><x>Sean O'Brien</x></Item>"),
+                @('b', 'SOAP', '/Svc.asmx', 'text/xml; charset=utf-8', $soapOk),
+                @('c', 'SAML response', '/hash.ashx', 'application/xml', $samlOk),
+                @('d', 'order XML, 120 lines', '/hash.ashx', 'application/xml', $order),
+                @('e', 'order XML as text/plain', '/hash.ashx', 'text/plain', $order),
+                @('f', 'RSS feed as text/plain', '/hash.ashx', 'text/plain', $rss),
+                @('g', 'JSON', '/core/home/json', 'application/json', '{"VMwareSSOToken":"ok","name":"Sean O''Brien","tags":["boots","men''s"],"address":{"street":"12 Main St.","zip":"1010"},"note":null}'),
+                @('h', 'grid form, 900 rows', '/params.ashx', 'application/x-www-form-urlencoded', ((0..899 | ForEach-Object { "rows%5B$_%5D.Qty=$($_ % 9)" }) -join '&')),
+                @('i', '600 checkboxes', '/params.ashx', 'application/x-www-form-urlencoded', ((1..600 | ForEach-Object { "ids=$_" }) -join '&')),
+                @('j', 'JSON beacon, 45 KB, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', (& $beacon 46000)),
+                @('k', 'JSON beacon, 60 KB, text/plain', '/hash.ashx', 'text/plain;charset=UTF-8', (& $beacon 61000)),
+                @('l', 'log line [INFO] as text/plain', '/hash.ashx', 'text/plain', '[INFO] 2026-12-22 10:00:00 upload finished: 3 files, 12 KB'))) {
+            $id = "39$($c[0])"
+            $h = @("Content-Type: $($c[3])") + $(if ($c[2] -eq '/Svc.asmx') { $soapAction } else { 'X-Proof: 39' })
+            Test-Req $id "no FP: $($c[1])" $c[2] POST $h (New-Body "$id.txt" $c[4]) -Want 200 -NoBlockEvent
+            Set-LastRow (-not ($script:last.events | Where-Object { $_.Id -ne 1006 })) "$($script:last.curlMs) ms"
+            $slowTimes += "$id $($script:last.curlMs)"
+        }
+        # Documented limit: a <link> with text, posted as XML, is refused (docs/limits.md, JSON and XML bodies).
+        Test-Req '39m' 'RSS feed as application/rss+xml' '/hash.ashx' POST @('Content-Type: application/rss+xml') (Join-Path $Bodies '39f.txt') -Want '403' -Observe
+        # AppSec now gets the DOCTYPE as text, and the CRS takes a DOCTYPE in a value for an attack (941100).
+        Test-Req '39n' 'HTML page as text/plain' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body 'page.html' "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") -Want 200 -Observe
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
+        # The default timeout: what a slower call than that means for the largest ordinary ones.
+        foreach ($c in @('q', '39d', 'application/xml', '/hash.ashx'), @('r', '39h', 'application/x-www-form-urlencoded', '/params.ashx'), @('s', '39k', 'text/plain;charset=UTF-8', '/hash.ashx')) {
+            Test-Req "39$($c[0])" "$($c[1]) again with appsec_timeout_ms 200" $c[3] POST @("Content-Type: $($c[2])") (Join-Path $Bodies "$($c[1]).txt") -Want 200 -Observe -Fresh
+        }
+        Write-Detail "[39t] client ms per request, appsec_timeout_ms 5000: $($slowTimes -join ', ')"
+        $over = @($slowTimes | Where-Object { [int]($_ -split ' ')[1] -gt 200 })
+        Add-Row '39t' 'requests of 35c-39l slower than 200 ms (client time)' '-' "$($over.Count) of $($slowTimes.Count)" 'OBSERVE' "ms: $($over -join ', ')"
     }
 
     # ---- 30-32: overrides, trusted proxies, config errors. Each adds lines, then the file is put back. ----
@@ -660,12 +1056,43 @@ try {
         Test-Req '30j' '/health2 does not get off' "/health2/a$xss" -Want 403 -EventId 1000
         Write-ConfigBytes $cfgClean; Invoke-Recycle
     }
-    if (Test-Block @('31a', '31b')) {
+    if (Test-Block @('31a', '31b', '31c', '31d', '31e', '31f')) {
         $xff = 'X-Forwarded-For: 198.51.100.7, 203.0.113.9'
         Test-Req '31a' 'X-Forwarded-For from an untrusted peer ignored' $XssQuery -Headers @($xff) -Want 403 -EventId 1000
         Set-LastRow (-not ($script:last.events | Where-Object { (Get-EventText $_) -like '*ip=203.0.113.9*' })) 'ip is the peer'
         Add-BouncerConfig 'trusted_proxies: 127.0.0.0/8, ::1'
         Test-Req '31b' 'trusted proxy: ip is the last untrusted hop' $XssQuery -Headers @($xff) -Want 403 -EventId 1000 -EventText ' ip=203.0.113.9 peer='
+        # Each X-Forwarded-For address is a client of its own now. 1010 stalled bodies of one client: a worker reads at most
+        # 1000 at once, and the reads past that end the client's own oldest ones, not the visitor's slow upload.
+        $mark = Get-Watermark
+        $stall = Get-Head '/hash.ashx' @($octet, 'Content-Length: 5000', 'X-Forwarded-For: 198.51.100.66')
+        $visitor = Start-Upload '/hash.ashx' 40000 -PauseMs 6000 -Headers 'X-Forwarded-For: 198.51.100.77'
+        $held = @(foreach ($n in 1..1010) { [LiveClient]::Send($stall, [byte[]]@(120), $null, 0, 30000) })
+        $gets = [LiveClient]::Loop((Get-Head '/x.aspx' @('X-Forwarded-For: 198.51.100.78') -Method GET), $null, 1, 6).Result
+        Add-UploadRow '31c' 'slow upload while another client stalls 1010 bodies' $visitor
+        Set-LastRow (@($gets | Where-Object { $_.Code -ne 200 }).Count -eq 0) "GETs meanwhile $(Format-Code $gets)"
+        [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$held)
+        $held = @($held | ForEach-Object { $_.Result })
+        $early = @($held | Where-Object { $_.Code -in 408, 403 -and $_.Ms -lt 9000 }).Count
+        $evicted = @(Get-EventsSince $mark | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like '*body=read-evicted-at-1-bytes*' }).Count
+        $ok31d = $early -ge 5 -and $evicted -and -not ($held | Where-Object { $_.Code -notin 408, 403 })  # 403: AppSec had no time for it
+        Add-Row '31d' 'the client over 1000 reads loses its oldest ones' '408|403' (Format-Code $held) $(if ($ok31d) { 'PASS' } else { 'FAIL' }) "$early ended early, last after $(($held | Measure-Object Ms -Maximum).Maximum) ms, evicted event=$([bool]$evicted)"
+        # One client keeps AppSec busy with slow forms while five visitors send small GETs; then the same without the gate.
+        $flood = Get-Head '/params.ashx' @($form, 'Content-Length: 60002', 'X-Forwarded-For: 198.51.100.66')
+        $slowForm = [Text.Encoding]::ASCII.GetBytes('a=' + ('x' * 60000))
+        foreach ($gate in $true, $false) {
+            if (-not $gate) { Set-BouncerConfig @{ appsec_routines = 0 } }
+            [void](Invoke-Req '/params.ashx')
+            $attack = [LiveClient]::Loop($flood, $slowForm, 12, 8)
+            Start-Sleep -Milliseconds 500
+            $visits = @(foreach ($n in 1..5) { [LiveClient]::Loop((Get-Head '/x.aspx' @("X-Forwarded-For: 198.51.100.1$n") -Method GET), $null, 1, 7) }) | ForEach-Object { $_.Result }
+            $late = @($visits | Where-Object { $_.Code -ne 200 }).Count
+            $note = "$late of $($visits.Count) visitor GETs refused, max $(($visits | Measure-Object Ms -Maximum).Maximum) ms; client $(Format-Code $attack.Result)"
+            if ($gate) { Add-Row '31e' 'visitors while one client floods AppSec' '<=5% refused' (Format-Code $visits) $(if ($visits.Count -ge 50 -and $late -le 0.05 * $visits.Count) { 'PASS' } else { 'FAIL' }) $note }
+            else { Add-Row '31f' 'control: the same with appsec_routines 0' '-' (Format-Code $visits) 'OBSERVE' $note }
+            Write-Detail "[31e/f] appsec_routines on=$gate $note"
+            Start-Sleep -Seconds 3  # AppSec still works on the forms nobody waits for
+        }
         Write-ConfigBytes $cfgClean; Invoke-Recycle
     }
     if (Test-Block @('32')) {
@@ -682,9 +1109,16 @@ try {
     }
 
     # ---- 27: CrowdSec restart probe (bounded stop) ----
-    if (Test-Block '27') {
+    if (Test-Block @('27', '27b')) {
         $k = $csKills
-        Restart-CrowdSec
+        Stop-CrowdSec
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        (Get-Service crowdsec).Start()
+        while (-not (Test-Port 7422) -and $sw.Elapsed.TotalSeconds -lt 180) { Start-Sleep -Milliseconds 200 }
+        $listens = [int]$sw.Elapsed.TotalSeconds
+        Start-CrowdSec
+        # The hub task restarts CrowdSec and gives AppSec 60 s: more routines make its start longer.
+        Add-Row '27b' 'AppSec with 8 routines listens within 60 s' '<=60 s' "$listens s" $(if ($listens -le 60) { 'PASS' } else { 'FAIL' }) ''
         Add-Row '27' 'CrowdSec restart: stops within 60 s' 'no kill' '-' $(if ($csKills -eq $k) { 'PASS' } else { 'FAIL' }) $csNote
     }
 
@@ -715,7 +1149,8 @@ try {
 }
 
 if ($csKills) { Add-Row 'CSK' 'CrowdSec stop needed a kill (see results.txt)' '0' $csKills 'FAIL' $csNote }
-$table = $rows | Format-Table -AutoSize -Wrap:$false | Out-String -Width 260
+# Without the padding at the line ends, for SSM's limit.
+$table = ($rows | Format-Table -AutoSize -Wrap:$false | Out-String -Width 260) -replace '[ \t]+(?=\r?\n)', ''
 $sum = ($rows | Group-Object Result | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' '
 Write-Detail "`n$table`n$sum"
 Write-Output $table
