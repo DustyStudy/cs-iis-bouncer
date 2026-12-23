@@ -1560,22 +1560,25 @@ int main() {
             }
         std::vector<Reading> out;
         std::string primary;
-        // One value over the limit goes in pieces that overlap, cut between characters and references.
-        for (const char* form : {"<r><q>%</q></b>", "<r q=\"%\"></b>"}) {
-            const std::string mark = "MARK", unit = "\xC3\xA9&lt;";
-            for (size_t lead = 1; lead < 500; lead += 23) {
-                std::string text, body = form, all;
-                while (text.size() < 3000) text += unit;
-                text.insert(lead * unit.size(), mark);
-                body.replace(body.find('%'), 1, text);
-                CHECK(ExtraReadings(RequestInfo(), {}, body, false, 2048, 0, &primary, &out) && out.size() >= 2 && out.size() <= 4);
+        // One value over the limit when escaped goes whole, unescaped, whatever pads it: "]]>" as "]] >".
+        for (const char* form : {"<r><q>%</q></b>", "<r q=\"%\"></b>"})
+            for (const std::pair<std::string, std::string>& one : {std::make_pair("&  ", "&  "), {"\xE9", "?"}, {"&lt;", "<"}, {"\xC3\xA9&#xe9;", "\xC3\xA9\xC3\xA9"}, {"]]&gt;", "]] >"}}) {
+                const std::string &pad = one.first, &shown = one.second;
+                std::string text = "x' ", body = form;
+                while (text.size() < 300 * pad.size() + 400) text += pad;
+                text += "MARK";
+                while (text.size() < 300 * pad.size() + 900) text += pad;
+                body.replace(body.find('%'), 1, text + "&quot;END");
+                CHECK(ExtraReadings(RequestInfo(), {}, body, false, 2048, 0, &primary, &out) && out.size() <= 2);
+                std::string all;
                 for (const Reading& x : out) {
-                    CHECK(x.body.size() <= 2048 && !UnsafeStructuredBody(x.type, x.body, false) && x.body.find("\xEF\xBF\xBD") == std::string::npos);
+                    CHECK(x.body.size() <= 2048 && !UnsafeStructuredBody(x.type, x.body, false));
                     all += x.body;
                 }
-                CHECK(Has(all, "\xC3\xA9&lt;MARK\xC3\xA9&lt;"));
+                CHECK(Has(all, "<t><![CDATA[x' " + shown) && Has(all, shown + "MARK" + shown) && Has(all, shown + "\"END]]></t>"));
             }
-        }
+        // Only entities can make a value longer than that.
+        CHECK(!ExtraReadings(RequestInfo(), {}, "<!DOCTYPE r [<!ENTITY a '" + std::string(500, 'a') + "'>]><r>&a;&a;&a;&a;&a;</r>", false, 2048, 0, &primary, &out) && out.empty());
         // An ordinary SOAP call with JSON, or with markup, in a CDATA section, up to 64 KB: never refused for its joined text.
         for (const char* row : {"{\"id\":\"17\",\"sku\":\"AB-1\",\"qty\":\"3\"},", "<b/><i/>", "a && b\n"}) {
             std::string soap = "<s:Envelope xmlns:s=\"u\"><s:Body><user>bob</user><xml><![CDATA[";
@@ -1585,7 +1588,7 @@ int main() {
             CHECK(ExtraReadings(RequestInfo(), {{"Content-Type", "text/xml; charset=utf-8"}}, soap, false, 131072, 0, &primary, &out) && out.size() <= 3);
             std::string all = primary;
             for (const Reading& x : out) all += x.body;
-            CHECK(Has(all, "<t>bob") && Has(all, "MARK</t>"));
+            CHECK((Has(all, "<t>bob") && Has(all, "MARK</t>")) || (Has(all, "<t><![CDATA[bob") && Has(all, "MARK]]></t>")));
         }
         // Linear time on what a scan could read again and again.
         for (const char* unit : {"<", "<a>", "<a b=", "<!--", "<![CDATA[", "<!DOCTYPE [", "<!DOCTYPE r [<!ENTITY a '", "&", "<a>&a", "&#1", "</a>", "<a>x"}) {
@@ -1676,11 +1679,22 @@ int main() {
             CHECK(ok && Has(map, "\"" + std::to_string(n / 30) + "\":\"v" + std::to_string(n / 30) + "\""));
             CHECK(!flat(beaconType, fill("{", n, "}", [](int k) { return "\"" + std::to_string(k) + "\":0"; }), false, 131072).empty() && ok);
         }
-        // Over 1000 values, only plain words share a member: what can be an attack stays a value of its own, a field too.
+        // Over 4000 values, only plain words and numbers share a member: the rest stays a value of its own, a field too.
         std::string strings = "{\"r\":[";
         for (int k = 0; k < 5000; ++k) strings += "\"a\",\"b c\",";
-        const std::string words = flat(p, strings + "\"1 or 1\",\"x--\",\"admin\"],\"role\":\"admin\"}", false, 131072);
-        CHECK(ok && Has(words, ":\"1 or 1\"") && Has(words, ":\"x--\"") && Has(words, ",a,admin\"") && Has(words, "\"role\":\"admin\""));
+        std::string words = flat(p, strings + "\"1 or 1\",\"x--\",\"admin\"],\"role\":\"admin\"}", false, 131072);
+        CHECK(ok && Has(words, ":\"1 or 1\"") && Has(words, ":\"x--\"") && Has(words, ".10002\":\"admin\"") && Has(words, "\"role\":\"admin\""));
+        for (int k = 0; k < 4000; ++k) strings += "\"" + std::to_string(k) + "\",";
+        words = flat(p, strings + "\"1 or 1\",\"x--\",\"admin\",\"1 2\",\"3,4\"],\"role\":\"admin\"}", false, 131072);
+        CHECK(ok && Has(words, ":\"1 or 1\"") && Has(words, ":\"x--\"") && Has(words, ",admin,1 2,3,4\"") && Has(words, "\"role\":\"admin\""));
+        // A list of nothing but short different strings: coordinates, single characters.
+        for (int kind = 0; kind < 3; ++kind) {
+            const std::string list = flat(p, fill("{\"w\":[", 65000, "]}", [kind](int k) {
+                const std::string a = std::to_string(k % 100), b = std::to_string(k / 100);
+                return "\"" + (kind == 0 ? a + "," + b : kind == 1 ? a + " " + b : std::string(1, char(0xE4 + k / 4096)) + char(0x80 + k / 64 % 64) + char(0x80 + k % 64)) + "\"";
+            }), false, 131072);
+            CHECK(ok && Has(list, kind == 0 ? "7,60" : kind == 1 ? "7 60" : "\xE5\x80\x80"));
+        }
         // Too many of those, too long paths or too deep: refused, in bounded time.
         std::string deepNames, brackets(1 << 20, '['), quotes = "[";
         for (int k = 0; k < 9000; ++k) quotes += "\"'" + std::to_string(k) + "\",";
@@ -1823,6 +1837,36 @@ int main() {
         ri.script = kScriptPhp;
         const std::string names = lines({});
         for (const char* name : {"f.b[0][c]", "f.b%5B0%5D.c", "f.b.c", "f_b%5B0%5D%5Bc%5D", "f_b%5B0%5D.c", "f_b.c"}) CHECK(Has(names, std::string(name) + "=vvv"));
+        // Raw bytes over 0x7F are sent as %XX, so they count three times.
+        ri.uri = "/x.php?f.b[0][c]=" + std::string(5600, '\xE9');
+        CHECK(Has(lines({{"Cookie", "a=" + std::string(4000, '"')}}), "f_b.c=%E9%E9"));
+        ri.script = 0;
+        ri.uri = "/x?a[0].b=" + std::string(11000, '\xE9');
+        CHECK(Has(lines({}), "a.b=%E9%E9"));
+        // A small request's cookies do not count for kFailClosedBytes in the calls that take over from the primary one either.
+        ri.uri = "/p.ashx?id=1";
+        ri.script = kScriptPhp | kScriptAsp | kScriptNet;
+        std::string prefs;
+        for (int k = 0; prefs.size() < 8000; ++k) prefs += "pref" + std::to_string(k) + "=a=1&b=" + std::to_string(k) + "&groups=C0001%3A1%2CC0002%3A0; ";
+        CHECK(ExtraReadings(ri, {{"Cookie", prefs}}, "", false, 1, 0, &copy, &out) && !out.empty());
+        for (const Reading& call : out) {
+            const size_t all = BuildAppsecHeaders(ri, {{"Cookie", prefs}}, "KEY", call, &n).size();
+            CHECK(n > 0 && all - n > prefs.size() && all - n < kFailClosedBytes);
+        }
+        // What the client put in the query does.
+        ri.uri = "/p.ashx?" + query + "&z=" + std::string(3000, 'z');
+        CHECK(ExtraReadings(ri, {{"Cookie", "a=1; cmd=x; b=1; c=1; d=1"}}, "", false, 1, 0, &copy, &out) && out.size() == 2);
+        CHECK(BuildAppsecHeaders(ri, {}, "KEY", out[0], &n).size() - n > 3000 + query.size());
+        // One long name times thousands of subkeys: a detection, in bounded time and size.
+        ri.uri = "/x.aspx";
+        for (const char* item : {"=a&", "=%&"}) {
+            std::string many = std::string(8000, '"') + "=";
+            for (int k = 0; many.size() < 64000; ++k) many += item[1] == '%' ? "=" + std::to_string(k) + "&" : item;
+            CHECK(Seconds([&] {
+                CHECK(!ExtraReadings(ri, {{"Cookie", many}}, "", false, 1, 0, &copy, &out) && out.size() <= kMaxReadings);
+                BuildAppsecHeaders(ri, {{"Cookie", many}}, "KEY");
+            }) < 1);
+        }
         ri.uri = "/p.ashx";
         ri.script = kScriptNet;
         // A form keeps them out of its copy, so an ordinary one with many cookies stays within the limit.

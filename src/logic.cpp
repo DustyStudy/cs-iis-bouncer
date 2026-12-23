@@ -19,8 +19,8 @@ namespace csb {
 namespace {
 
 // Defined with the other argument helpers below.
-std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned script, std::vector<std::string>* rest,
-                      size_t* jarBytes);
+std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned script, std::vector<Reading>* rest,
+                      size_t* jarBytes, bool* spent);
 std::string GoLower(std::string_view s);
 std::string OrdinalUpper(std::string_view s);
 bool UnicodeWs(std::string_view s);
@@ -585,9 +585,10 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
     if (slashes == std::string::npos) slashes = uri.size();
     if (slashes > 1) uri.erase(0, slashes - 1);
     const size_t q = std::min(uri.find('?'), uri.size());
-    std::vector<std::string> rest;  // ExtraReadings has them
-    size_t jar = 0;
-    const std::string query = reading.query.empty() ? QueryCopy(std::string_view(uri).substr(std::min(q + 1, uri.size())), original, r.script, &rest, &jar)
+    std::vector<Reading> rest;  // ExtraReadings has them
+    size_t jar = reading.cookies;
+    bool spent = false;
+    const std::string query = reading.query.empty() ? QueryCopy(std::string_view(uri).substr(std::min(q + 1, uri.size())), original, r.script, &rest, &jar, &spent)
                                                     : reading.query;
     if (cookieBytes) *cookieBytes = jar;
     uri = EscapeStrayPercent(uri.substr(0, q)) + (q < uri.size() || !query.empty() ? "?" : "") + query;
@@ -1284,7 +1285,7 @@ void PctKeep(std::string* out, std::string_view s) {
     }
 }
 
-// Calls add("name=value") for each way script's engines read one cookie as a value: Cookies["name"] and what Request["name"]
+// Calls add(name, value) for each way script's engines read one cookie as a value: Cookies["name"] and what Request["name"]
 // or $_REQUEST makes of it alone, and the values of a cookie "a=1&b=2", Cookies["name"]["a"], under the cookie's name.
 template <class Add>
 void CookieArgs(std::string_view name, std::string_view value, unsigned script, Add add) {
@@ -1312,28 +1313,39 @@ void CookieArgs(std::string_view name, std::string_view value, unsigned script, 
             if (!list.empty()) list += '&';
             list += read(a.name) + "=" + read(a.value);
         }
+        const std::string cookie = read(name);
         EachPair(list + JoinRepeated({list}, 1, 1), [&](std::string_view pair, size_t) {
             const std::string_view v = pair.substr(pair.find('=') + 1);
-            if (!v.empty()) add(read(name) + "=" + std::string(v));
+            if (!v.empty()) add(cookie, v);
         });
     };
-    add(net(name) + "=" + net(value));
+    add(net(name), net(value));
     if (script & kScriptNet) keys(net);
     if (script & kScriptPhp) {
-        add(PhpView(net(name) + "=" + php(value)));
+        const auto view = [&](const std::string& pair) {
+            const std::string v = PhpView(pair);
+            add(ArgAt(v, 0).name, ArgAt(v, 0).value);
+        };
+        view(net(name) + "=" + php(value));
         std::string old(name);  // before 7.4.11 names are decoded too, as in a query
         std::replace(old.begin(), old.end(), '+', ' ');
-        add(PhpView(php(old) + "=" + php(value)));
+        view(php(old) + "=" + php(value));
     }
     if (script & kScriptAsp) {
-        add(asp(name) + "=" + asp(value));
+        add(asp(name), asp(value));
         keys(asp);
     }
 }
 
+// The most of a query AppSec is shown in one call, unless the client's own is longer: WinHTTP refuses a header line of over
+// 64 KB, and the path (at most 4 KB by IIS's default, 3x %XX-encoded) is in it too.
+constexpr size_t kMaxQuery = 48000;
+
 // See ParamsArgs; own to jar: see JoinRepeated. script: jar also gets every cookie but KnownCookie's alone, see CookieArgs.
+// *spent: set when those pass what kMaxReadings calls hold, repeats counted; the rest is left out. Each key of "a=1&b=2" goes
+// under the cookie's name, so one long name times thousands of keys would be hundreds of MB.
 std::string JoinParams(std::string_view query, std::string_view form, const Headers& headers, unsigned own, unsigned mine,
-                       std::vector<size_t>* joined = nullptr, std::string* jar = nullptr, unsigned script = 0) {
+                       std::vector<size_t>* joined = nullptr, std::string* jar = nullptr, unsigned script = 0, bool* spent = nullptr) {
     // System.Web's cookies: split on ';', trimmed, the name before the first '=', neither part URL-decoded.
     // They go to AppSec %XX-encoded, so it decodes them back to the bytes the application reads.
     // Trimmed of the whitespace .NET's Trim removes; loose: of any control or non-ASCII byte, as it reads them in a
@@ -1354,8 +1366,12 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
     };
     std::string alone;
     std::set<std::string> seen;
-    auto add = [&](std::string pair) {
-        const auto it = seen.insert(std::move(pair));
+    size_t left = kMaxReadings * kMaxQuery;
+    auto add = [&](std::string_view name, std::string_view value) {
+        *spent = *spent || name.size() + value.size() + 2 > left;
+        if (*spent) return;
+        left -= name.size() + value.size() + 2;
+        const auto it = seen.insert(std::string(name).append("=").append(value));
         if (it.second) alone.append("&").append(*it.first);
     };
     auto cookies = [&](bool loose) {
@@ -1364,7 +1380,7 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
             if (Lower(h.first) != "cookie") continue;
             for (size_t b = 0; b <= h.second.size();) {
                 size_t e = std::min(h.second.find(';', b), h.second.size());
-                std::string_view one = trim(std::string_view(h.second).substr(b, e - b), loose);
+                const std::string_view part = std::string_view(h.second).substr(b, e - b), one = trim(part, loose);
                 b = e + 1;
                 size_t eq = one.find('=');
                 if (eq == std::string_view::npos) continue;
@@ -1372,7 +1388,8 @@ std::string JoinParams(std::string_view query, std::string_view form, const Head
                 PctEncode(&out, one.substr(0, eq));
                 out += '=';
                 PctEncode(&out, one.substr(eq + 1));
-                if (script && !KnownCookie(std::string(one.substr(0, eq)))) CookieArgs(one.substr(0, eq), one.substr(eq + 1), script, add);
+                if (script && !*spent && !(loose && one == trim(part, false)) && !KnownCookie(std::string(one.substr(0, eq))))
+                    CookieArgs(one.substr(0, eq), one.substr(eq + 1), script, add);
             }
         }
         return out;
@@ -1432,10 +1449,6 @@ void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash
     }
 }
 
-// The most of a query AppSec is shown in one call, unless the client's own is longer: WinHTTP refuses a header line of over
-// 64 KB, and the path (at most 4 KB by IIS's default, 3x %XX-encoded) is in it too.
-constexpr size_t kMaxQuery = 48000;
-
 // Shares out what AppSec is shown of a list. All of it goes with the primary call when that fits (use(extra) is false when
 // args with extra does not). Else what does not fit goes to rest, for one more call each, as complete lists: a rule on two
 // arguments sees both under the names one framework reads, however many others pad the request. Such a list has no more
@@ -1443,38 +1456,40 @@ constexpr size_t kMaxQuery = 48000;
 // shortcut: over 1000 or kMaxQuery with those, they are cut into several lists, where a rule on two of them can miss; browsers
 // keep fewer.
 template <class Use>
-bool ShareOut(const ArgList& a, const std::string& jar, Use use, std::vector<std::string>* rest) {
+bool ShareOut(const ArgList& a, const std::string& jar, Use use, std::vector<Reading>* rest) {
     std::string all = a.joins + jar;
     for (const std::string& view : a.views) all += NewPairs(view, a.args + all);
     if (use(all)) return true;
-    *rest = a.views;
+    for (const std::string& view : a.views) rest->push_back({view, "", ""});
     if (use(a.joins + jar)) return true;
     std::string list = Without(a.args, a.joined) + a.joins;  // each repeated name once
-    size_t n = Pairs(list);
+    size_t n = Pairs(list), own = list.size();
     EachPair(jar, [&](std::string_view pair, size_t) {
         if (n && (n >= kMaxArgs || list.size() + pair.size() >= kMaxQuery)) {
-            rest->push_back(std::move(list));
+            rest->push_back({list, "", "", list.size() - own});
             list.clear();
-            n = 0;
+            n = own = 0;
         }
         list.append("&").append(pair);
         ++n;
     });
-    rest->push_back(std::move(list));
+    rest->push_back({list, "", "", list.size() - own});
     return (!jar.empty() && use(a.joins)) || use(std::string());
 }
 
 std::string_view NoAmp(std::string_view list) { return list.substr(list.substr(0, 1) == "&" ? 1 : 0); }
 
 // The query (raw, without '?') for the primary call; rest gets the lists for more calls, see ShareOut. *jarBytes: how much
-// of the query are cookies.
-std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned script, std::vector<std::string>* rest,
-                      size_t* jarBytes) {
+// of the query are cookies. *spent: see JoinParams.
+std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned script, std::vector<Reading>* rest,
+                      size_t* jarBytes, bool* spent) {
+    const std::string sent = HeaderValue(std::string(raw));  // as it is measured below: a byte over 0x7F becomes three
+    raw = sent;
     ArgList a;
     a.args = EscapeStrayPercent(raw);
     std::string jar, out;
     a.joins = JoinRepeated({a.args}, 1, 1, &a.joined);
-    a.joins += JoinParams(a.args, {}, headers, 4, 1, &a.joined, &jar, script);
+    a.joins += JoinParams(a.args, {}, headers, 4, 1, &a.joined, &jar, script, spent);
     jar = NewPairs(jar, a.args);
     AddViews(&a, raw, script, true, false, std::string::npos);
     ShareOut(a, jar, [&](const std::string& extra) {
@@ -1488,11 +1503,11 @@ std::string QueryCopy(std::string_view raw, const Headers& headers, unsigned scr
 }
 
 // The lists as form bodies. False when one is over limit or they are too many.
-bool FormReadings(const std::vector<std::string>& lists, size_t limit, std::vector<Reading>* rest) {
+bool FormReadings(const std::vector<Reading>& lists, size_t limit, std::vector<Reading>* rest) {
     if (lists.empty()) return true;
     if (!rest || lists.size() > kMaxReadings) return false;
-    for (const std::string& list : lists) {
-        rest->push_back({"", CanonicalNames(NoAmp(list)), "application/x-www-form-urlencoded"});
+    for (const Reading& list : lists) {
+        rest->push_back({"", CanonicalNames(NoAmp(list.query)), "application/x-www-form-urlencoded"});
         if (rest->back().body.size() > limit) return false;
     }
     return true;
@@ -1515,7 +1530,7 @@ bool FormCopy(std::string_view body, std::string_view query, const Headers& head
     a.joins += JoinParams(other, a.args, headers, 0, 2, &a.joined);
     AddViews(&a, body, script, false, HasIndex(other), limit);
     std::string copy;
-    std::vector<std::string> lists;
+    std::vector<Reading> lists;
     auto use = [&](const std::string& extra) {
         if (!extra.empty() && (Pairs(a.args) + 1 + Pairs(extra) > kMaxArgs || extra.size() > limit - a.args.size())) return false;
         // One spelling per name: a name's first spelling (in the body) replaces its others, which can be longer.
@@ -2003,7 +2018,7 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
         });
         return fits;
     };
-    std::vector<std::string> lists;
+    std::vector<Reading> lists;
     if (!ShareOut(a, std::string(), use, &lists) || !FormReadings(lists, limit, rest)) return false;
     if (!parts.empty()) out->assign(parts).append(body);
     return true;
@@ -2199,10 +2214,10 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
 // takes: single quotes, bare names, comments, repeated commas, "new Date(1)", several documents in a row, any whitespace.
 // It ends at the first thing none of them takes, with the values before it: a streaming reader has returned those.
 // Numbers, true, false, null, {} and [] hold no payload: those with one path, array indexes aside, share a member, so that
-// a chart is a few arguments. After the first 1000 strings so do those in arrays that are short plain words, and another short
-// one goes once per path: a table of anything fits in 64 KB. shortcut: a rule that compares such a number or word whole, or
-// needs two fields that fall into different documents, can miss in a body of over 1000 values; AppSec takes no more
-// arguments in one request.
+// a chart is a few arguments. After the first 1000 values a string of under 16 bytes in an array goes once per path; after 4000,
+// or half the budget, plain words and numbers (see Harmless) share a member too. shortcut: a rule that compares such a number
+// or word whole, or needs two fields that fall into different documents, can miss in such a body; AppSec takes no more
+// arguments in one request. Over 8000 other strings that all differ are refused (in 64 KB: of under 6 characters each).
 class FlatJson {
 public:
     // limit: of one document.
@@ -2352,11 +2367,19 @@ private:
         ok_ = shared_.size() <= kMaxReadings * kMaxArgs;
     }
 
+    // Short, and a list of words or numbers whatever it is joined with: "12,34", "1 5" and "admin", not "1 or 1" or "x--".
+    static bool Harmless(const std::string& v) {
+        const bool list = v.find_first_of(" ,") != std::string::npos;
+        return v.size() < 8 && v.find("--") == std::string::npos && std::all_of(v.begin(), v.end(), [list](char c) {
+            return (c >= '0' && c <= '9') || (c && strchr("._:-", c)) || (list ? c == ' ' || c == ',' : IsAlnum(c) || static_cast<unsigned char>(c) >= 0x80);
+        });
+    }
+
     void Text(const std::string& value, bool array) {
-        if (array && (docs_.size() > 1 || members_ == kMaxArgs)) {
-            const bool word = value.size() < 8 && std::all_of(value.begin(), value.end(), [](char c) { return IsAlnum(c) || strchr("._:-", c ? c : ' '); });
-            if (word && value.find("--") == std::string::npos) return Share(value);
-            if (value.size() < 16 && !once_.emplace(plain_, value).second) return;
+        const size_t used = docs_.empty() ? 0 : (docs_.size() - 1) * kMaxArgs + members_;
+        if (array && value.size() < 16 && used >= kMaxArgs) {
+            if ((used >= 4 * kMaxArgs || left_ < s_.size() * 8) && Harmless(value)) return Share(value);
+            if (!once_.emplace(plain_, value).second) return;
         }
         if (Spend(path_.size() + value.size() + 6)) Put(path_, value);
     }
@@ -3131,25 +3154,41 @@ private:
     bool again_ = false;
 };
 
-// Cuts a values document into XML readings of at most limit bytes, between two values, and a longer value into pieces that
-// overlap by up to 1 KB. False when that takes more than kMaxReadings.
+// Cuts a values document into XML readings of at most limit bytes, between two values. A longer value goes in a CDATA section,
+// where nothing grows ("]]>" as "]] >", a byte that is no UTF-8 as '?'), so only entities can make it too long: false, as when
+// it takes more than kMaxReadings.
 bool XmlReadings(std::string_view values, size_t limit, std::vector<Reading>* out) {
-    std::string rest;
     while (!values.empty()) {
-        const size_t n = values.size() <= limit ? values.size() : values.rfind("<t", limit);  // a '<' only starts a tag
-        if (out->size() == kMaxReadings) return false;
-        if (n) {
-            out->push_back({"", std::string(values.substr(0, n)), "application/xml"});
-            values.remove_prefix(n);
-            continue;
+        size_t n = values.size() <= limit ? values.size() : values.rfind("<t", limit);  // a '<' only starts a tag
+        std::string text(values.substr(0, n));
+        if (!n) {
+            n = (std::min)(values.find("<t", 1), values.size());
+            const bool attribute = values[2] == ' ';
+            const std::string_view v = values.substr(attribute ? 6 : 3, n - (attribute ? 9 : 7));
+            text = "<t><![CDATA[";
+            for (size_t i = 0; i < v.size();) {
+                static const std::pair<std::string_view, const char*> kShort[] = {
+                    {"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"\xEF\xBF\xBD", "?"}};
+                const auto it = std::find_if(std::begin(kShort), std::end(kShort), [&](const auto& s) { return v.substr(i, s.first.size()) == s.first; });
+                if (it != std::end(kShort)) {
+                    if (*it->second == '>' && EndsWith(text, "]]")) text += ' ';
+                    text += it->second;
+                    i += it->first.size();
+                } else if (v[i] == '&') {
+                    unsigned long cp = 0;
+                    std::string pct;
+                    i = SkipCharRef(v, i, &cp);
+                    AppendPctUtf8(&pct, cp);
+                    text += DecodeName(pct);
+                } else {
+                    text += v[i++];
+                }
+            }
+            text += "]]></t>";
         }
-        if (limit < 64) return false;
-        const bool attribute = values[2] == ' ';
-        const std::string open = attribute ? "<t v=\"" : "<t>", close = attribute ? "\"/>" : "</t>";
-        const size_t cut = Boundary(values, limit - close.size());
-        out->push_back({"", std::string(values.substr(0, cut)) + close, "application/xml"});
-        rest = open + std::string(values.substr(Boundary(values, cut - (std::min)(limit / 4, size_t{1024}))));
-        values = rest;
+        if (out->size() == kMaxReadings || text.size() > limit) return false;
+        out->push_back({"", std::move(text), "application/xml"});
+        values.remove_prefix(n);
     }
     return true;
 }
@@ -3284,9 +3323,10 @@ bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_vi
     copy->clear();
     out->clear();
     const std::string_view query = std::string_view(ri.uri).substr((std::min)(ri.uri.find('?'), ri.uri.size() - 1) + 1);
-    std::vector<std::string> lists;
+    std::vector<Reading> lists;
     size_t jarBytes = 0;
-    QueryCopy(query, headers, ri.script, &lists, &jarBytes);
+    bool spent = false;
+    QueryCopy(query, headers, ri.script, &lists, &jarBytes, &spent);
     if (DecodeName(query).find("][") != std::string::npos) {
         // MVC's "x.index" pair in the body also names pairs of the query.
         bool index = IsFormUrlencoded(contentType) && HasIndex(body);
@@ -3298,11 +3338,11 @@ bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_vi
         AddViews(&without, query, 0, true, false, limit);
         if (index) AddViews(&with, query, 0, true, true, limit);
         for (const std::string& view : with.views)
-            if (std::find(without.views.begin(), without.views.end(), view) == without.views.end()) lists.push_back(view);
+            if (std::find(without.views.begin(), without.views.end(), view) == without.views.end()) lists.push_back({view, "", ""});
     }
-    bool ok = lists.size() <= kMaxReadings;
-    for (const std::string& list : lists)
-        if (out->size() < kMaxReadings) out->push_back({std::string(NoAmp(list)), "", ""});
+    bool ok = !spent && lists.size() <= kMaxReadings;
+    for (const Reading& list : lists)
+        if (out->size() < kMaxReadings) out->push_back({std::string(NoAmp(list.query)), "", "", list.cookies});
     if (body.empty()) return ok;
     std::vector<Reading> rest;
     if (IsFormUrlencoded(contentType))

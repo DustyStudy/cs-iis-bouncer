@@ -104,6 +104,7 @@ struct RequestInfo {
 struct Reading {
     std::string query;       // replaces the request's query, without '?'; empty: the original
     std::string body, type;  // replace the body and its Content-Type; type empty: the primary call's
+    size_t cookies = 0;      // how many bytes of query are cookies, see BuildAppsecHeaders
 };
 constexpr size_t kMaxReadings = 8;  // per request
 
@@ -188,8 +189,9 @@ bool XmlCopy(const std::string& contentType, std::string_view body, bool truncat
 //   JSON documents of at most 1000 (lenient JSON, or over 1000 values), read as UTF-16 too when it starts as that;
 // - one that starts as XML: a document of all its values, with internal entities expanded and text joined as .NET's readers do,
 //   and of its DOCTYPE the quoted values.
-// False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body, 16x for JSON), or a
-// DOCTYPE uses a parameter entity. Then copy is empty and out has the query's readings and the recognised body, to send when the detection is allowed.
+// False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body, 16x for JSON; the
+// cookies' arguments what kMaxReadings calls hold), or a DOCTYPE uses a parameter entity. Then copy is empty and out has the
+// query's readings and the recognised body, to send when the detection is allowed.
 bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
                    unsigned allow, std::string* copy, std::vector<Reading>* out);
 
