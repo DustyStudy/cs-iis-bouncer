@@ -336,7 +336,8 @@ inline Headers WithoutOriginalUrl(Headers h) {
 }
 
 // The body slots: `total` at once, at most `cap` for one client (key). Once half of them are taken, at most 2 * cap
-// for an IPv6 /48 (wide; equal to key for IPv4): one host may hold a whole /48, or many customers share it. As slots
+// but not over half of the slots (or cap, if that is more) for an IPv6 /48 (wide; equal to key for IPv4): one host may
+// hold a whole /48, or many customers share it. As slots
 // run out a client's share shrinks with them, so a few clients at their cap cannot hold every slot; one that holds
 // none may take any free slot, and one alone always reaches its cap.
 class BodySlots {
@@ -356,7 +357,8 @@ public:
     // What Take would return.
     Result Try(const std::string& key, const std::string& wide, unsigned cap, unsigned total) const {
         const bool scarce = (int64_t{total} - used_) * 2 <= total;
-        if (!Fits(Held(key), cap, total) || (wide != key && scarce && !Fits(Held(wide), 2 * int64_t{cap}, total)))
+        const int64_t wideCap = (std::min)(2 * int64_t{cap}, int64_t{(std::max)(cap, total / 2)});
+        if (!Fits(Held(key), cap, total) || (wide != key && scarce && !Fits(Held(wide), wideCap, total)))
             return Result::ClientFull;
         return used_ < total ? Result::Taken : Result::Full;
     }
@@ -393,13 +395,16 @@ private:
 // At most appsec_routines calls in AppSec at once, shared among the clients as the body slots are. AppSec evaluates
 // that many requests at a time and queues the rest unseen, also those nobody waits for any more, so without this one
 // client's slow requests make every other client's wait there past its deadline.
-// The others wait here, inside their own deadline. A free place goes to the client that holds the fewest, then to the
+// The others wait here, inside their own deadline, at most kMaxWaiting of one client. A free place goes to the client that holds the fewest, then to the
 // one that waited longest.
 // shortcut: about routines/2 clients sending slow requests at once can still fill it, and every worker process has its
 // own, limit those in front of IIS if it happens.
 class AppsecGate {
 public:
     enum class Result { Entered, Late, Unreachable };
+
+    // Each waiting call holds an IIS thread, so without a limit one client's cheap requests could hold them all.
+    static constexpr ptrdiff_t kMaxWaiting = 64;  // of an IPv4 address or IPv6 /48
 
     AppsecGate(unsigned routines, unsigned cap) : routines_(routines), cap_(cap) {}
 
@@ -410,7 +415,7 @@ public:
         return (std::max)(1u, cpus ? (std::min)(cpus, routines) / 2 : routines / 4);
     }
 
-    // Late: no place by the deadline. Unreachable: neither, but no call reached AppSec meanwhile, or Abandon was called.
+    // Late: no place by the deadline, or too many calls of the client wait already. Unreachable: neither, but no call reached AppSec meanwhile, or Abandon was called.
     Result Enter(const std::string& key, const std::string& wide, ULONGLONG deadline, std::unique_ptr<AppsecPlace>* place) {
         auto p = std::make_unique<Place>();  // outlives the guard: its destructor takes the lock
         p->key = key;
@@ -423,6 +428,8 @@ public:
         if (slots_.Take(key, wide, cap_, routines_) == BodySlots::Result::Taken) {  // may throw; in no list yet
             inside_.splice(inside_.end(), node);
             p->gate = this;
+        } else if (std::count_if(waiting_.begin(), waiting_.end(), [&](const Place* w) { return w->wide == wide; }) >= kMaxWaiting) {
+            return Result::Late;
         } else {
             waiting_.splice(waiting_.end(), node);
             waited = true;

@@ -123,7 +123,8 @@ tests so far, is in [Testing](testing.md#live-test-results).
   - two or more addresses that send slow requests at the same time, with AppSec on this server (about four or more with
     AppSec elsewhere): each looks like an ordinary visitor. With 4 CPUs and 4 routines, visitors then waited about 0.2 s
     per request for two such addresses and 0.3 to 0.4 s for three, against 6 ms for one;
-  - visitors who share the attacker's address (NAT, or a proxy missing from `trusted_proxies`): they share its places;
+  - visitors who share the attacker's address (NAT, or a proxy missing from `trusted_proxies`): they share its places, and
+    past 64 calls that wait the next is refused at once;
   - 1 routine, CrowdSec's default: one client can hold the only place, most other visitors are then refused, and a request
     that AppSec never answers holds it for about 33 s;
   - several worker processes (app pools, web gardens): each counts for itself;
@@ -200,10 +201,10 @@ Run with `log_only: true` first: event 1001 shows them. For the ones you need, a
 
 `log_only=true` or `off=true` for the path also work, but give up more. Newline-delimited JSON is allowed.
 
-With the CRS, AppSec also blocks a raw binary body with a NUL byte (a ZIP, image or PDF sent as
-`application/octet-stream`, for example with `curl --data-binary`; not a file in a `multipart/form-data` form): it reads a
-type it does not know as a form, and CRS rule 920270 refuses NUL there. This is AppSec's verdict, so no `allow` changes
-it. Turn that rule off in CrowdSec for the path, or use `log_only=true` or `off=true` for it.
+With the CRS, AppSec can also block a raw binary body sent as `application/octet-stream` (for example with
+`curl --data-binary`; not a file in a `multipart/form-data` form): it reads a type it does not know as a form. In the live
+test it blocked harmless UTF-16 JSON, and passed 10 bytes of a ZIP header. This is AppSec's verdict, so no `allow`
+changes it. Test such a path with `log_only=true` first, then keep that, use `off=true`, or turn the rule off in CrowdSec.
 
 A client that needs more than 10 s to send the first `max_body_bytes` of its body gets 408: at 64 KB that is slower than
 about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; lower `max_body_bytes` for the path.

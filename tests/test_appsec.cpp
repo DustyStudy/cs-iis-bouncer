@@ -779,6 +779,34 @@ static void TestAppsecGate() {
         CHECK(held.size() == 16);
         CHECK(takeAll(gate, "192.0.2.1", &held) >= 1);
     }
+    for (unsigned routines : {4u, 8u, 32u}) {  // also where one client may take half of the places
+        csb::AppsecGate gate(routines, csb::AppsecGate::Cap(routines, routines));
+        Places held;
+        for (int i = 0; i < 40; ++i) takeAll(gate, "2001:db8:1:" + std::to_string(i) + "::1", &held);
+        CHECK(held.size() == routines / 2);
+        CHECK(takeAll(gate, "192.0.2.1", &held) >= 1);
+    }
+    {
+        // Calls that wait hold a thread each: past the limit one client's are refused at once, another's still wait.
+        csb::AppsecGate gate(1, 1);
+        Places held;
+        CHECK(takeAll(gate, "2001:db8:1::1", &held) == 1);
+        std::vector<std::thread> waiters;
+        for (int i = 0; i < csb::AppsecGate::kMaxWaiting; ++i)
+            waiters.emplace_back([&gate, i] {
+                std::unique_ptr<csb::AppsecPlace> p;
+                CHECK(Enter(gate, "2001:db8:1:" + std::to_string(i) + "::1", 60000, &p) == GateResult::Unreachable);
+            });
+        while (gate.Size() != 1 + waiters.size()) Sleep(1);
+        std::unique_ptr<csb::AppsecPlace> p;
+        ULONGLONG t0 = GetTickCount64();
+        CHECK(Enter(gate, "2001:db8:1:99::1", 20000, &p) == GateResult::Late && GetTickCount64() - t0 < 10000);
+        t0 = GetTickCount64();
+        CHECK(Enter(gate, "192.0.2.1", 200, &p) == GateResult::Late && GetTickCount64() - t0 >= 150);
+        gate.Abandon();
+        for (auto& t : waiters) t.join();
+        CHECK(gate.Size() == 1);
+    }
     {
         // A free place goes to the client that holds the fewest, then to the one that waited longest.
         csb::AppsecGate gate(2, 2);

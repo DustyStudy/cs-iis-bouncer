@@ -1240,13 +1240,14 @@ if ($fns['Get-WebSocketSite']) {
     if (($got -join '') -eq '[Shop,Broken][]' -and $iText.IndexOf('/section:system.webServer/webSocket /enabled:False /commit:apphost") }') -lt 0 -and $iText -match 'Write-Warning "WebSocket is enabled for: [^\r\n]*/section:system\.webServer/webSocket /enabled:False /commit:apphost"') { 'ok   install.ps1 names the sites that accept WebSocket connections' }
     else { $fail++; "FAIL Get-WebSocketSite (role service there, not there): $($got -join '')" }
 }
-# install.ps1 refuses them only when cscli would run with them: to create the key, or daily.
+# install.ps1 refuses them only when cscli would run with them: to create the key, or daily. Else it names them and reads nothing there.
 $csFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CrowdsecFile' }, $true)
 $csIf = $top | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item2.Extent.Text -eq '{ Assert-CrowdsecFile }' }
 $got = if ($csFn -and $csIf) { . ([scriptblock]::Create($csFn.Extent.Text)); foreach ($c in @('x', $false, '', $true), @('x', $true, '', $false), @('x', $true, 'k', $false), @('x', $true, '', $true), @('', $false, '', $false)) {
     & { function Get-UntrustedItem { $c[0] | Where-Object { $_ } }
-        $NoHubTask = $c[1]; $ApiKeyFile = $c[2]; $haveConfig = $c[3]; try { . ([scriptblock]::Create($csIf.Extent.Text)); 0 } catch { 1 } } } }
-if (($got -join '') -eq '11000' -and $csIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses untrusted files in CrowdSec''s folders before anything changes' }
+        $NoHubTask = $c[1]; $ApiKeyFile = $c[2]; $haveConfig = $c[3]; try { $w = . ([scriptblock]::Create($csIf.Extent.Text)) 3>&1; "$(if ($planted) { 'planted ' })$($w -match '\n  x\n')" } catch { 'threw' } } } }
+$readers = @($top | Where-Object { $_.Extent.Text -match '^\$(moved|routines) = ' -and $_.Extent.Text -match '-not \$planted' })
+if (($got -join ',') -eq 'threw,threw,planted True,planted True,' -and $readers.Count -eq 2 -and $csIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses untrusted files in CrowdSec''s folders before anything changes' }
 else { $fail++; "FAIL install.ps1 must refuse untrusted files in CrowdSec's folders when it will run cscli: $($got -join '')" }
 # And again right before each cscli call: a config planted to skip the first refusal, or a file added since.
 $addIf = $tx.Body.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$ApiKeyFile' }, $true)

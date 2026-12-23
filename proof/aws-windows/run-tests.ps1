@@ -689,11 +689,11 @@ try {
         foreach ($e in $ev) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
         Set-BouncerConfig @{ appsec_timeout_ms = 5000 }
         # On t3.large with CRS a 1 MB form took over 8 s (Dec 15). Round 7: a 403 is a timeout that ends at 5 s
-        # (appsec_us 5,000,000 up to the margin); a 200 means AppSec answered within the deadline.
+        # (appsec_us 5,000,000, less a tick of the 15.6 ms clock, up to the margin); a 200 means AppSec answered within the deadline.
         Test-Req '19d' '1 MB form, appsec_timeout_ms 5000' '/params.ashx' POST @($form) $x1m -Want '200|403' -Fresh
         $ms19d = $script:last.ms
         $us19d = @($script:last.events | Where-Object { $_.Id -eq 1002 -and (Get-EventText $_) -like "*$failClosedTimeout*" } | ForEach-Object { Get-AppsecDuration $_ })
-        $ok19d = if ($script:last.code -eq '403') { $us19d.Count -gt 0 -and $us19d[0] -ge 5000000 -and $us19d[0] -le 5000000 + $marginUs } else { $ms19d -lt 5000 + 500 }
+        $ok19d = if ($script:last.code -eq '403') { $us19d.Count -gt 0 -and $us19d[0] -ge 4980000 -and $us19d[0] -le 5000000 + $marginUs } else { $ms19d -lt 5000 + 500 }
         Set-LastRow $ok19d "us=$($us19d -join ',') ms=$ms19d"
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
         Set-BodySizeAction 'drop'
@@ -1142,10 +1142,14 @@ try {
         # Whether the CRS takes 25,991 '&' for an attack was not measured; 40f shows the module's part of 39v without it.
         Test-Req '39w' 'the same without the attack' '/hash.ashx' POST @('Content-Type: text/plain') (New-Body '39w.txt' ($xmlLong -f 'sealed')) -Want 200 -Observe
         Test-Req '39x' 'SOAP with 60 KB of JSON in CDATA' '/Svc.asmx' POST @('Content-Type: text/xml; charset=utf-8', $soapAction) (New-Body '39x.txt' ($soap11 -f "<![CDATA[$(& $beacon 60000)]]>")) -Want 200 -Observe
-        # Documented limit: AppSec reads a type it does not know as a form, and the CRS refuses a NUL byte in one (920270).
-        $binary = Join-Path $Bodies '39z.bin'
-        [IO.File]::WriteAllBytes($binary, [byte[]]@(0x50, 0x4B, 3, 4, 0x14, 0, 0, 0, 8, 0))
-        Test-Req '39z' 'binary body with NUL bytes' '/hash.ashx' POST @($octet) $binary -Want 403 -Observe
+        # What the CRS makes of raw binary bodies: AppSec reads a type it does not know as a form. Documented, not promised.
+        $random = New-Object byte[] 40000
+        (New-Object Random 1).NextBytes($random)
+        foreach ($c in @('y', 'UTF-16 JSON as octet-stream', [Text.Encoding]::Unicode.GetBytes('{"VMwareSSOToken":"ok"}')),
+            @('z', '40 KB of random bytes as octet-stream', $random), @('za', 'a DLL as octet-stream', [IO.File]::ReadAllBytes("$env:SystemRoot\System32\version.dll"))) {
+            [IO.File]::WriteAllBytes("$Bodies\39$($c[0]).bin", $c[2])
+            Test-Req "39$($c[0])" $c[1] '/hash.ashx' POST @($octet) "$Bodies\39$($c[0]).bin" -Want 200 -Observe
+        }
         Set-BouncerConfig @{ appsec_timeout_ms = 200 }
         # The default timeout: what a slower call than that means for the largest ordinary ones.
         foreach ($c in @('q', '39d', 'application/xml', '/hash.ashx'), @('r', '39h', 'application/x-www-form-urlencoded', '/params.ashx'), @('s', '39k', 'text/plain;charset=UTF-8', '/hash.ashx')) {

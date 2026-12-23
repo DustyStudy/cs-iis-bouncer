@@ -37,7 +37,7 @@ body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSe
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
 full detail to `C:\cs-proof\results.txt`. Test 9 (HTTP/2 request trailers) is not automated.
 OBSERVE rows record what happens and fail nothing; among them are known limits and false positives (39m) and the
-largest ordinary bodies with the default `appsec_timeout_ms` (39q to 39s), and bodies whose verdict is up to the CRS (39w, 39x, 39z).
+largest ordinary bodies with the default `appsec_timeout_ms` (39q to 39s), and bodies whose verdict is up to the CRS (39w to 39za).
 
 Block 40 points `appsec_url` at a stand-in inside the script that answers every call the same and keeps what it was asked
 about, so its rows test the module alone:

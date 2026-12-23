@@ -372,7 +372,16 @@ function Assert-CrowdsecFile {
 # Lock, then look: what a user added before stays his and is found, and nothing can be added after. Whatever $haveConfig says, which a planted config sets.
 if ($locked) { Lock-CrowdsecFolder $CrowdsecRoot }
 else { Write-Warning "-KeepCrowdsecAcl: unless you locked $CrowdsecRoot yourself, any local user can add files there and so stop the rule updates or feed settings to CrowdSec." }
+$planted = $false
 if (-not $NoHubTask -or -not ($ApiKeyFile -or $haveConfig)) { Assert-CrowdsecFile }
+else {
+    # No cscli runs here, so this does not stop the install, but nothing is read from such files below.
+    $bad = @(Get-UntrustedItem $CrowdsecRoot $locked)
+    if ($bad) {
+        $planted = $true
+        Write-Warning "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, or a link there leads elsewhere:`n  $($bad -join "`n  ")`n$UntrustedHelp"
+    }
+}
 # A setting of CrowdSec's config.yaml, or of config.yaml.local, which CrowdSec merges over it. No cmdlet gets the text: it can hold a database password.
 # shortcut: one indented 'key: value' line; use a YAML parser if installs write these keys another way.
 function Get-CrowdsecSetting([string]$Key) {
@@ -385,7 +394,7 @@ function Get-CrowdsecSetting([string]$Key) {
         return $v.Trim('"''').Replace('/', '\').TrimEnd('\')
     }
 }
-$moved = @(foreach ($k in 'config_dir', 'data_dir', 'hub_dir', 'plugin_dir', 'notification_dir') {
+$moved = @(foreach ($k in @(if (-not $planted) { 'config_dir', 'data_dir', 'hub_dir', 'plugin_dir', 'notification_dir' })) {
     $p = Get-CrowdsecSetting $k
     if ($p -match '^([A-Za-z]:|\\)' -and -not "$p\".StartsWith("$CrowdsecRoot\", [StringComparison]::OrdinalIgnoreCase)) { "$p ($k)" } })
 if ($moved) { Write-Warning "CrowdSec uses folders outside ${CrowdsecRoot}: $($moved -join ', '). This script neither locks nor checks them: make sure that only SYSTEM and Administrators can change them." }
@@ -719,7 +728,7 @@ if ($foreign) {
         "If you do not know it, stop it, start CrowdSec and rerun. If it is your AppSec (Docker, WSL, a service wrapper), use https for appsec_url, or accept the risk with -AllowOtherAppsecProcess."
 }
 if ($AllowOtherAppsecProcess) { Write-Warning "-AllowOtherAppsecProcess: not checked who listens on $AppsecUrl. That process gets the API key and every request, and can allow them all." }
-$routines = if (Test-LoopbackUrl $AppsecUrl) { [int](Get-AppsecRoutine ([Uri]$AppsecUrl).Port) } else { 0 }  # 0: not known, and off in the module
+$routines = if (-not $planted -and (Test-LoopbackUrl $AppsecUrl)) { [int](Get-AppsecRoutine ([Uri]$AppsecUrl).Port) } else { 0 }  # 0: not known, and off in the module
 # The key goes into a file created with the locked ACL (CreateNew): no handle opened under an inherited ACL can
 # exist on it, not even one with only WRITE_DAC, and a file someone else created first makes this fail.
 function New-LockedFile([string]$Path, [byte[]]$Bytes) {
@@ -1140,6 +1149,10 @@ exit `$failed
         Assert-NoLink $hubScript
         Set-LockedAcl $hubScript -AdminOnly  # an app pool that may read it could hold it open without sharing: the task would not start
         $action  = New-ScheduledTaskAction -Execute (Join-Path $WinDir 'System32\WindowsPowerShell\v1.0\powershell.exe') -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$hubScript`""
+        # Such a policy wins over -ExecutionPolicy, and the task then fails before the script can write an event.
+        if (@(Get-ExecutionPolicy -List | Where-Object { "$($_.Scope)" -in 'MachinePolicy', 'UserPolicy' -and "$($_.ExecutionPolicy)" -in 'AllSigned', 'Restricted' })) {
+            Write-Warning "Group Policy allows only signed scripts or none, so the daily task $TaskName cannot run and the AppSec rules will not be updated. Sign $hubScript after each run of install.ps1, or update the hub by hand."
+        }
         # Each run starts at another random time, so an outage does not come at a fixed hour (it can still be noticed once it starts).
         $trigger = New-ScheduledTaskTrigger -Daily -At 3am -RandomDelay (New-TimeSpan -Hours 4)
         # A new task, not an update of the old one, which would keep the rights of whoever created it: v0.2.0 to v0.3.0 took over any

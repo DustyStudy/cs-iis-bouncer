@@ -38,7 +38,8 @@ gets 408 (with `log_only: true` the request continues). The buffer starts at 16 
 a large `Content-Length` alone costs little. A request that sends AppSec more than 16 KiB of body takes a slot
 (`max_concurrent_bodies`) once its body is complete, and keeps it until AppSec has answered. As slots run out, a
 client's share shrinks: it may take another while it holds less than half of the free ones, and once half are taken an
-IPv6 /48 gets at most twice the per-client number. [What this does not cover](limits.md#concurrency-and-memory).
+IPv6 /48 gets at most twice the per-client number, and not over half of the slots unless one client may.
+[What this does not cover](limits.md#concurrency-and-memory).
 
 ### Paths
 
@@ -115,10 +116,11 @@ With `appsec_routines` set to that number, the module keeps at most so many call
 or IPv6 /64) gets at most a quarter of these places; with AppSec on this server, half of them or half as many as it has
 CPUs, whichever is less (always at least one). A slow call keeps a CPU busy, and IIS adds no threads while all CPUs are
 busy: everybody else would then wait for a thread. As with the body slots, a client's share shrinks as places run out,
-and one that holds none may take any free place.
+and one that holds none may take any free place. An IPv6 /48 gets at most half of the places once half are taken.
 
-Other calls wait in the module, within their own deadline. A free place goes to the client that holds the fewest, then
-to the one that waited longest. A call that gets no place in time is a timeout (event 1002, `waited for AppSec, other
+Other calls wait in the module, within their own deadline, at most 64 of one client (here an IPv4 address or IPv6 /48):
+each holds an IIS thread. The next one is refused as a timeout at once. A free place goes to the client that holds the
+fewest, then to the one that waited longest. A call that gets no place in time is a timeout (event 1002, `waited for AppSec, other
 requests in progress`). A call that passes its deadline after AppSec got all of it keeps its place until AppSec is done
 with it, at most about 33 s.
 
