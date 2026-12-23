@@ -10,7 +10,7 @@ public class ProofRewrite : IHttpModule
         app.BeginRequest += delegate
         {
             Move(app.Context, "~/rw-begin/", "~/params.ashx");
-            Move(app.Context, "~/rw-lane/", "~/x.lane");
+            Move(app.Context, "~/rw-hash/", "~/hash.ashx");
         };
         app.PostAuthorizeRequest += delegate
         {
