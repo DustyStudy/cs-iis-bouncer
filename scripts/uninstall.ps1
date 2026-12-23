@@ -34,6 +34,9 @@ $ConfigPath = Join-Path $ConfigDir 'crowdsec-iis-bouncer.yaml'
 $AppCmd     = Join-Path $WinDir 'system32\inetsrv\appcmd.exe'
 $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 $CrowdsecRoot = Join-Path $ProgramData 'CrowdSec'
+# The copy of the config that install.ps1 made for the module (64-bit view of the registry).
+$CopyHive = 'LocalMachine'
+$CopyKey = 'SOFTWARE\CrowdSec IIS Bouncer'
 # System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $CmdExe     = Join-Path $WinDir 'System32\cmd.exe'
@@ -76,8 +79,13 @@ $registered = [bool]$left  # registration still present, or unknown
 # While the module is registered its workers still log: without the log's key (and its CustomSD) their events go to
 # the Application log, which local users can read. Keep the keys, and the task with them, until it is gone.
 if ($registered) {
-    $left += "scheduled task 'CrowdSec hub upgrade' and Event Log keys (kept: the module is still registered in IIS)"
+    $left += "scheduled task 'CrowdSec hub upgrade', Event Log keys and the config copy HKLM\$CopyKey (kept: the module is still registered in IIS)"
 } else {
+    # Also without -RemoveConfig: it holds the API key, and every app pool can read it.
+    try {
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey($CopyHive, 'Registry64')
+        try { $hive.DeleteSubKeyTree($CopyKey, $false) } finally { $hive.Dispose() }
+    } catch { $left += "config copy HKLM\$CopyKey, with the API key ($_)" }
     # Removal errors (including 'not found') are suppressed; the checks afterwards decide.
     Unregister-ScheduledTask -TaskName 'CrowdSec hub upgrade' -Confirm:$false -ErrorAction SilentlyContinue
     if (Get-ScheduledTask -TaskName 'CrowdSec hub upgrade' -ErrorAction SilentlyContinue) { $left += "scheduled task 'CrowdSec hub upgrade'" }

@@ -81,6 +81,9 @@ $Cscli      = Join-Path $ProgramFiles 'CrowdSec\cscli.exe'
 $Crowdsec   = Join-Path $ProgramFiles 'CrowdSec\crowdsec.exe'
 $CrowdsecConfig = Join-Path $ProgramData 'CrowdSec\config\config.yaml'
 $CrowdsecRoot = Join-Path $ProgramData 'CrowdSec'
+# The copy of the config the module falls back to when the file cannot be read (64-bit view of the registry).
+$CopyHive = 'LocalMachine'
+$CopyKey = 'SOFTWARE\CrowdSec IIS Bouncer'
 # System tools by full path: a user-writable folder on the machine PATH (or the current folder) must not supply them.
 $IisReset   = Join-Path $WinDir 'System32\iisreset.exe'
 $RegExe     = Join-Path $WinDir 'System32\reg.exe'
@@ -595,6 +598,34 @@ function ConvertTo-LogOnlyFalse([string]$Text) {
     if ($n -eq 1) { return [regex]::Replace($Text, $re, 'log_only: false') }
     return $Text.TrimEnd() + "`r`nlog_only: false`r`n"
 }
+# The config copy: SYSTEM and Administrators full, IIS_IUSRS read, nothing inherited, as the file (it holds the API key).
+function Get-CopySecurity {
+    $acl = New-Object Security.AccessControl.RegistrySecurity
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544')
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($r in @('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-568', 'ReadKey')) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule([Security.Principal.SecurityIdentifier]$r[0], $r[1], 'Allow')))
+    }
+    $acl
+}
+# No cmdlet gets the bytes (Module Logging).
+function Get-ConfigCopy {
+    $h = [Microsoft.Win32.RegistryKey]::OpenBaseKey($CopyHive, 'Registry64')
+    try {
+        $k = $h.OpenSubKey($CopyKey)
+        if ($k) { try { , $k.GetValue('Config') } finally { $k.Dispose() } }
+    } finally { $h.Dispose() }
+}
+# Created with its ACL in one call; one that exists gets owner and ACL set again first. $null removes the key.
+function Set-ConfigCopy($Bytes) {
+    $h = [Microsoft.Win32.RegistryKey]::OpenBaseKey($CopyHive, 'Registry64')
+    try {
+        if ($null -eq $Bytes) { $h.DeleteSubKeyTree($CopyKey, $false); return }
+        $acl = Get-CopySecurity
+        $k = $h.CreateSubKey($CopyKey, 'ReadWriteSubTree', $acl)
+        try { $k.SetAccessControl($acl); $k.SetValue('Config', [byte[]]$Bytes, 'Binary') } finally { $k.Dispose() }
+    } finally { $h.Dispose() }
+}
 $evRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog'
 $logKey = "$evRoot\CrowdSec IIS Bouncer"
 $evKeys = "$evRoot\Application\crowdsec-iis-bouncer", $logKey
@@ -636,7 +667,7 @@ function Get-OtherBouncer([string]$Csv) {
 $Backup = "crowdsec-iis-bouncer-$([guid]::NewGuid())"
 $hubScript = Join-Path $InstallDir 'hub-upgrade.ps1'
 $evSaved = @{}  # Event Log key -> its reg export; no entry when the key did not exist
-$bouncerAdded = $configTouched = $evTouched = $backedUp = $dllsTouched = $hubTouched = $false
+$bouncerAdded = $configTouched = $copyTouched = $evTouched = $backedUp = $dllsTouched = $hubTouched = $false
 $installDirExisted = $true  # until step 3 looks: the rollback removes the folder only if this run created it
 $iisStopped = $false
 $iisDown = $null
@@ -736,6 +767,10 @@ log_query: names
     if (-not $afterKey -or $afterKey[-1] -cne $key) { throw "$ConfigPath no longer holds the api_key after writing it." }
     $bad = @(Get-ConfigProblem $after)
     if ($bad) { throw "$ConfigPath has lines the module skips after writing it: $($bad -join '; ')" }
+    # The copy only now that the file is valid and in place, and before anything below recycles an app pool.
+    $prevCopy = Get-ConfigCopy
+    $copyTouched = $true
+    Set-ConfigCopy ([IO.File]::ReadAllBytes($ConfigPath))
 
     # 3. Event Log source in its own log, so a flood of attacker-triggered events cannot wrap the shared
     #    Application log; with the .NET message DLL so events read as plain text. A source can live in one
@@ -972,6 +1007,7 @@ exit `$failed
             $why = 'kept, the IIS registration could not be restored: run uninstall.ps1'
             if ($evTouched) { $failed += @($evKeys | ForEach-Object { "Event Log key $_ ($why)" }) }
             if ($configTouched) { $failed += "$ConfigPath ($why)" }
+            if ($copyTouched) { $failed += "config copy HKLM\$CopyKey ($why)" }
             if ($bouncerAdded) { $failed += "CrowdSec bouncer crowdsec-iis-bouncer ($why)" }
         }
         if ($evTouched -and $configRestored) {
@@ -1003,6 +1039,9 @@ exit `$failed
                     elseif ($i) { [IO.File]::Delete($ConfigPath) }
                 }
             } catch { $failed += "$ConfigPath (restore its previous content, or delete it if it was new)"; Write-Warning "Could not restore $ConfigPath. $_" }
+        }
+        if ($copyTouched -and $configRestored) {
+            try { Set-ConfigCopy $prevCopy } catch { $failed += "config copy HKLM\$CopyKey (rerun install.ps1, or delete the key if this was the first install)"; Write-Warning "Could not restore the config copy. $_" }
         }
         if ($prevAcl -and $configRestored) {
             try { Assert-NoLink $ConfigPath; Set-Acl -LiteralPath $ConfigPath -AclObject $prevAcl }

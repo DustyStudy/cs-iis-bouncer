@@ -147,7 +147,8 @@ The script:
 - locks `C:\ProgramData\CrowdSec`: SYSTEM and Administrators can change it, Users only read it. CrowdSec's own installer
   lets every local user add files there;
 - creates a CrowdSec bouncer key (`cscli bouncers add crowdsec-iis-bouncer`);
-- writes the config in log-only mode;
+- writes the config in log-only mode, and a copy of it to `HKLM\SOFTWARE\CrowdSec IIS Bouncer` for when the file cannot be
+  read;
 - copies the DLLs to `System32\inetsrv` (x64) and `SysWOW64\inetsrv` (x86);
 - registers the module for all sites;
 - adds a daily `CrowdSec hub upgrade` scheduled task (`cscli hub update`, `cscli hub upgrade`,
@@ -175,6 +176,7 @@ stops when accounts other than administrators own or can change files in CrowdSe
 folder, and names each file with the command that fixes it ([why](docs/limits.md#deployment-and-trust)), and when a
 process other than the running CrowdSec service listens on AppSec's port.
 
+After every edit of the config, a new API key included, run `install.ps1` again: it renews the copy in the registry.
 
 | Exit code | Meaning |
 |---|---|
@@ -207,7 +209,7 @@ seconds per MB), or the larger bodies time out and get 403; `body_limit_action=l
 .\scripts\uninstall.ps1
 ```
 
-`C:\ProgramData\CrowdSec` stays locked; to undo that, run
+This removes the copy of the config in the registry too. `C:\ProgramData\CrowdSec` stays locked; to undo that, run
 `icacls C:\ProgramData\CrowdSec /reset`.
 
 Add `-RemoveConfig` to also delete the config and the CrowdSec bouncer entry. Without it the config

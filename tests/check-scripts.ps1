@@ -24,7 +24,7 @@
 #     -NoHubTask, the kept previous DLLs, the other-bouncers warning; the hub script, run against stand-ins.
 # 10. README's release checks run as written, with a stand-in gh.
 # 11. CrowdSec's folder is locked before it is scanned and before cscli runs, in all three scripts; who listens on the AppSec port is looked at
-#     before anything changes and before the key is sent.
+#     before anything changes and before the key is sent; the registry copy of the config.
 param([switch]$Lint)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -81,7 +81,7 @@ else {
 $fns = @{}
 foreach ($n in 'ConvertTo-LogOnlyFalse', 'Assert-PeDll', 'Assert-ApiKey', 'Get-LockedAcl', 'New-LockedFile', 'Write-ConfigFile', 'Get-ConfigValue', 'Get-AppsecStatus', 'Test-SharedConfig',
     'ConvertTo-AsciiLower', 'Test-Cidr', 'Test-ConfigSetting', 'Get-ConfigProblem', 'Get-KeptConfigText', 'Test-LoopbackUrl', 'Save-PreviousDll', 'Get-OtherBouncer', 'New-LockedDirectory', 'Open-FolderAnchor', 'Get-UntrustedItem',
-    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener') {
+    'Lock-CrowdsecFolder', 'Get-CrowdsecSetting', 'Get-LocalAddress', 'Get-AppsecListener', 'Get-CopySecurity', 'Get-ConfigCopy', 'Set-ConfigCopy') {
     $fns[$n] = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }.GetNewClosure(), $true)
     if ($fns[$n]) { . ([scriptblock]::Create($fns[$n].Extent.Text)) } else { $fail++; "FAIL $n not found in install.ps1" }
 }
@@ -1020,6 +1020,35 @@ if ($fns['Get-AppsecListener'] -and $fns['Get-LocalAddress']) {
     $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0); $l.Start(); $u = "http://127.0.0.1:$($l.LocalEndpoint.Port)/"
     $got = @(Get-AppsecListener $u); $l.Stop(); $none = @(Get-AppsecListener $u)
     if ($got.Count -eq 1 -and $got[0] -like "PID $PID (*\$env:USERNAME)" -and -not $none) { 'ok   Get-AppsecListener names a real listener with its account' } else { $fail++; "FAIL Get-AppsecListener on a real port: '$($got -join ',')', closed: '$($none -join ',')'" }
+}
+# The registry copy of the config: exact bytes, its ACL from the first moment, the previous one back on rollback. HKCU stands in for HKLM.
+if ($fns['Set-ConfigCopy'] -and $fns['Get-ConfigCopy'] -and $fns['Get-CopySecurity']) {
+    $CopyHive = 'CurrentUser'; $CopyKey = "Software\cs-iis-bouncer-test-$([guid]::NewGuid())"
+    $ids = @((Get-CopySecurity).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { "$($_.IdentityReference.Value) $($_.RegistryRights)" }) -join ','
+    $spec = (Get-CopySecurity).AreAccessRulesProtected -and $ids -eq 'S-1-5-18 FullControl,S-1-5-32-544 FullControl,S-1-5-32-568 ReadKey'
+    & {
+        # Only an elevated token may give the key to Administrators: here the current user stands in for them.
+        . ([scriptblock]::Create($fns['Get-CopySecurity'].Extent.Text.Replace('S-1-5-32-544', $me)))
+        $one = [byte[]](0xEF, 0xBB, 0xBF, 0, 13, 10); $none = Get-ConfigCopy
+        Set-ConfigCopy $one
+        $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry64').OpenSubKey($CopyKey)
+        $script:got = @([int]($null -eq $none), "$($k.GetValueKind('Config'))", ((Get-ConfigCopy) -join ' '), "$($k.GetAccessControl('Access').AreAccessRulesProtected) $(@($k.GetAccessControl('Access').GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { "$($_.IdentityReference.Value.Replace($me, 'ME')) $($_.RegistryRights)" } | Sort-Object) -join ',')")
+        $k.Dispose()
+        $prev = Get-ConfigCopy; Set-ConfigCopy ([byte[]](1)); $script:got += (Get-ConfigCopy) -join ' '; Set-ConfigCopy $prev; $script:got += (Get-ConfigCopy) -join ' '
+        # uninstall.ps1's removal, with the key there and gone.
+        $rm = $evIf.ElseClause.Find({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Extent.Text -match 'DeleteSubKeyTree\(\$CopyKey' }, $true)
+        $left = @(); foreach ($i in 1, 2) { if ($rm) { . ([scriptblock]::Create($rm.Extent.Text)) } }
+        $script:got += "$($left.Count) $([int]($null -eq (Get-ConfigCopy)))"
+        Set-ConfigCopy $one; Set-ConfigCopy $null; $script:got += [int]($null -eq (Get-ConfigCopy))
+    }
+    if ($spec -and ($got -join ';') -eq '1;Binary;239 187 191 0 13 10;True ME FullControl,S-1-5-18 FullControl,S-1-5-32-568 ReadKey;1;239 187 191 0 13 10;0 1;1') { 'ok   the config copy holds the exact bytes with its own ACL, and rollback and uninstall undo it' }
+    else { $fail++; "FAIL config copy: ACL '$ids', $($got -join ';')" }
+    # After the file is in place and checked, before IIS is touched; the rollback only once the IIS config is back.
+    $st = @($tx.Body.Statements | ForEach-Object { $_.Extent.Text })
+    $w = [array]::IndexOf($st, 'Set-ConfigCopy ([IO.File]::ReadAllBytes($ConfigPath))')
+    if ($w -gt 1 -and $st[$w - 1] -eq '$copyTouched = $true' -and $st[$w - 2] -eq '$prevCopy = Get-ConfigCopy' -and $w -gt [array]::IndexOf($st, 'Set-LockedAcl $ConfigPath') -and
+        $st[$w - 3] -match '^if \(\$bad\) \{ throw ' -and $w -lt [array]::IndexOf($st, 'Invoke-AppCmd add backup $Backup') -and $tx.Finally.Extent.Text -match 'if \(\$copyTouched -and \$configRestored\) \{\s*try \{ Set-ConfigCopy \$prevCopy \}') { 'ok   install.ps1 writes the copy after the config is valid and in place and before IIS changes' }
+    else { $fail++; 'FAIL install.ps1 must write the config copy right after the checks of the written file, before the IIS backup, and restore it in the rollback' }
 }
 # install.ps1 refuses them only when cscli would run with them: to create the key, or daily.
 $csFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CrowdsecFile' }, $true)
