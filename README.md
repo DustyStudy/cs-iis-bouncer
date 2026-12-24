@@ -50,9 +50,7 @@ not measured. Read the [Limits](#limits) before you rely on it.
 
 ## How it works
 
-![How cs-iis-bouncer handles a request: the module sits in front of the app and asks CrowdSec AppSec on the same server. A normal request continues. With blocking on, a Telerik exploit gets a 403, also when it is %u-encoded. The module starts in log-only mode, and with blocking on it refuses requests by default when CrowdSec does not answer.](docs/how-it-works.gif)
-
-The same walkthrough with narration (50 seconds):
+A 50-second walkthrough (narrated, with captions):
 
 https://github.com/user-attachments/assets/84b66e2e-23b9-4f11-bf08-03c9c929a5d8
 
