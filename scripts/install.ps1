@@ -1118,14 +1118,6 @@ if (`$bad) { Write-HubEvent "others than Administrators, SYSTEM and TrustedInsta
 & '$Cscli' hub update
 Test-Hub update
 Assert-CrowdsecFile
-`$before = & '$Cscli' hub list -o raw | Out-String
-`$listed = `$LASTEXITCODE -eq 0
-Test-Hub list
-# The rules CrowdSec was last started with. A run can end between the upgrade and the restart (and an admin can upgrade by hand):
-# the next one must still see that a restart is due.
-`$loaded = "`$PSScriptRoot\hub-loaded.txt"
-if (`$listed -and -not [IO.File]::Exists(`$loaded)) { [IO.File]::WriteAllText(`$loaded, `$before) }
-Assert-CrowdsecFile
 & '$Cscli' hub upgrade
 Test-Hub upgrade
 Assert-CrowdsecFile
@@ -1136,8 +1128,10 @@ Test-Hub list
 Assert-CrowdsecFile
 & '$Crowdsec' -c '$CrowdsecConfig' -t *> `$null
 if (`$LASTEXITCODE -ne 0) { Stop-WithEvent 'crowdsec -t rejects the config; CrowdSec was not restarted and runs the old rules, and it will not start again with this config. Fix it (cscli hub list, crowdsec -t), then restart CrowdSec.' }
-# Restart CrowdSec only when the rules changed: a restart leaves AppSec down for ~20 s (requests get appsec_failure_action).
-# Without a list there is nothing to compare: not every night then, but once a list works again.
+# Restart CrowdSec only when it was last started with other rules: a restart leaves AppSec down for ~20 s (requests get
+# appsec_failure_action). Not compared with the start of this run: an earlier one can have ended between the upgrade and the
+# restart, or an admin upgraded by hand. No file yet: nobody knows, so once. No list: not every night, but once it works again.
+`$loaded = "`$PSScriptRoot\hub-loaded.txt"
 if (-not `$listed -or ([IO.File]::Exists(`$loaded) -and [IO.File]::ReadAllText(`$loaded) -ceq `$after)) { exit `$failed }
 # Not Restart-Service: CrowdSec's stop can hang, and it would wait forever. After 60 s its own process (by PID) is killed.
 `$svc = Get-Service crowdsec
@@ -1151,7 +1145,6 @@ catch {
 try { `$svc.Start() } catch { `$null = `$_ }  # may already run again (service recovery): the check below decides
 for (`$i = 0; `$i -lt 60 -and (Get-Service crowdsec).Status -ne 'Running'; `$i++) { Start-Sleep 1 }
 if ((Get-Service crowdsec).Status -ne 'Running') { Stop-WithEvent 'CrowdSec did not start after the upgrade: AppSec is down and requests get appsec_failure_action.' }
-[IO.File]::WriteAllText(`$loaded, `$after)
 # AppSec listens only some 20 s later, and without the port guard any account could take its port while it was down: AppSec then cannot start,
 # and that process gets every request. Empty when AppSec is on another server, uses https, or with -AllowOtherAppsecProcess.
 `$url = '$hubUrl'
@@ -1163,6 +1156,7 @@ if (`$url) {
     }
     if (`$i -eq 60) { Stop-WithEvent "CrowdSec was restarted, but `$(if (`$on -ne 'crowdsec') { "another process listens on its AppSec address `${url}: `$((`$on -ne 'crowdsec') -join ', '). It gets the API key and every request, and can allow them all. If you do not know it, stop it, then restart CrowdSec." } else { "AppSec does not listen on `$url after 60 s: requests get appsec_failure_action. Check CrowdSec's log. If you moved CrowdSec, the port guard refuses it: rerun install.ps1, then restart CrowdSec." })" }
 }
+[IO.File]::WriteAllText(`$loaded, `$after)
 Write-HubEvent 'CrowdSec was restarted and runs the upgraded rules.' Information
 exit `$failed
 "@ | Set-Content -Encoding UTF8 $hubScript

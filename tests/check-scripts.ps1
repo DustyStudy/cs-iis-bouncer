@@ -1151,7 +1151,7 @@ $got = foreach ($s in @('install', $ast, '^& \$CmdExe .*Cscli|ProcessStartInfo \
     "$($s[0]) $($null -ne $lock -and $lock -lt @($scan | Where-Object { $_ -gt $lock })[0] -and @($scan | Where-Object { $_ -gt $lock })[0] -lt $run[0]) $each $($run.Count)"
 }
 $lockIf = @($top | Where-Object { $_.Extent.Text -match '^if \(\$locked\) \{ Lock-CrowdsecFolder \$CrowdsecRoot \}' })
-if (($got -join ',') -eq 'install True True 3,uninstall True True 2,hub True True 5' -and $lockIf.Count -eq 1 -and $iText -match '(?m)^\$locked = -not \$KeepCrowdsecAcl\r?$') { 'ok   all three scripts lock and scan CrowdSec''s folder before cscli or crowdsec, and scan again before each call' }
+if (($got -join ',') -eq 'install True True 3,uninstall True True 2,hub True True 4' -and $lockIf.Count -eq 1 -and $iText -match '(?m)^\$locked = -not \$KeepCrowdsecAcl\r?$') { 'ok   all three scripts lock and scan CrowdSec''s folder before cscli or crowdsec, and scan again before each call' }
 else { $fail++; "FAIL lock, scan, run (script, lock and scan first, scan before each, calls): $($got -join ',')" }
 # Who listens on the AppSec port: only the running CrowdSec service may get the key. A stopped service has PID 0, as have some rows.
 if ($fns['Get-AppsecListener'] -and $fns['Get-LocalAddress']) {
@@ -1348,7 +1348,7 @@ exit $LASTEXITCODE
         @('AppSec does not listen', 'none 1 0 silent', '1 STOP START EVENT 1005 Error CrowdSec was restarted,'),
         @('no egress', 'update 0 0 ok', '1 EVENT 1005 Error cscli hub update'),
         @('upgrade fails', 'upgrade 0 0 ok', '1 EVENT 1005 Error cscli hub upgrade'),
-        @('list fails', 'list 0 0 ok', '1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list'),
+        @('list fails', 'list 0 0 ok', '1 EVENT 1005 Error cscli hub list'),
         @('bad config, no change', 'none 0 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
         @('bad config, new rules', 'none 1 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
         @('a user''s file with a path over 260 characters', 'none 1 0 nolong', '1 EVENT 1005 Error skipped, because others'),
@@ -1356,7 +1356,8 @@ exit $LASTEXITCODE
         @('a user''s config.yaml.local is there', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'),
         @('it lets hundreds of accounts write', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
     foreach ($c in $hubCases) {
-        Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
+        Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText("$tmp\hub-loaded.txt", '')  # CrowdSec runs the rules that are there
         if ($c[0] -like 'it lets hundreds*') {  # the message would be longer than an event can be
             $long = Get-Acl -LiteralPath "$tmp\cs\config\config.yaml.local"
             foreach ($n in 1..600) { $long.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]"S-1-5-21-1111111111-2222222222-3333333333-$(100000 + $n)", 'WriteData', 'Allow'))) }
@@ -1377,10 +1378,12 @@ exit $LASTEXITCODE
     [IO.File]::Delete("$tmp\cs\config\config.yaml.local")
     $restart = 'STOP START EVENT 1005 Information CrowdSec was restarted'
     foreach ($c in @(
+        @('the first after an install, nobody knows what CrowdSec runs', @('none 0 0 ok', 'none 0 0 ok'), "0 $restart|0"),
+        @('AppSec did not listen', @('none 1 0 silent', 'none 0 0 ok', 'none 0 0 ok'), "1 STOP START EVENT 1005 Error CrowdSec was restarted,|0 $restart|0"),
         @('a bad config on the night of the upgrade', @('none 1 1 ok', 'none 0 0 ok', 'none 0 0 ok'), "1 EVENT 1005 Error crowdsec -t rejects|0 $restart|0"),
-        @('an upgrade by hand', @('upgrade 0 0 ok', 'BYHAND', 'none 0 0 ok', 'none 0 0 ok'), "1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
+        @('an upgrade by hand', @('none 0 0 ok', 'upgrade 0 0 ok', 'BYHAND', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
         @('CrowdSec did not start', @('none 1 0 dead', 'none 0 0 ok', 'none 0 0 ok'), "1 STOP START EVENT 1005 Error CrowdSec did not|0 $restart|0"),
-        @('no list for two nights', @('none 0 0 ok', 'list 1 0 ok', 'list 0 0 ok', 'none 0 0 ok', 'none 0 0 ok'), "0|1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list|1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list|0 $restart|0"))) {
+        @('no list for two nights', @('none 0 0 ok', 'list 1 0 ok', 'list 0 0 ok', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub list|1 EVENT 1005 Error cscli hub list|0 $restart|0"))) {
         Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
         $got = foreach ($night in $c[1]) {
             if ($night -eq 'BYHAND') { Set-Content "$tmp\new" 'x'; continue }

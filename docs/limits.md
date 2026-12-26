@@ -197,7 +197,8 @@ tests so far, is in [Testing](testing.md#live-test-results).
 
 - **Every CrowdSec restart is a window.** AppSec refuses connections for about 17-19 s then (measured with v1.8.3 and
   the CRS in-band rules). With `ban` (the default) every request gets 403 in that time. With `passthrough`, requests of
-  16 KiB or less pass uninspected. The daily hub task restarts CrowdSec only when the rules changed, at a random time
+  16 KiB or less pass uninspected. The daily hub task restarts CrowdSec only when the rules are not those it last started it
+  with (so also once after the first install or upgrade that keeps that record), at a random time
   between 03:00 and 07:00. To choose the time yourself, use `-NoHubTask` and update the hub by hand.
 - **No config file, or one without `api_key`: every request passes uninspected.** The module then has no policy to
   apply. Only event 1003 at the start of the app pool says so. Raise an alert on it.
