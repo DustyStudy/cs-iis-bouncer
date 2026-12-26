@@ -665,8 +665,16 @@ void AppendPctUtf8(std::string* out, unsigned long cp) {
     }
 }
 
-// See EscapeStrayPercent; stray: what each stray '%' becomes.
-std::string EscapePercent(std::string_view uri, bool escapeHash, const char* stray) {
+// The code page asp.dll converts %uXXXX to when the site sets none.
+// shortcut: a page can set another (IIS's codePage, @CODEPAGE, Session.CodePage), whose best fit differs; see docs/limits.md.
+unsigned AspCodePage() {
+    const unsigned acp = GetACP();
+    return acp == CP_UTF8 ? 1252 : acp;
+}
+
+}  // namespace
+
+std::string EscapeStrayPercent(std::string_view uri, bool escapeHash, unsigned aspCodePage) {
     // Reserve an upper bound (at most 3x) up front: growing by += would hold old and new buffers at once.
     size_t extra = 0;
     for (size_t i = 0; i < uri.size(); ++i) {
@@ -677,6 +685,8 @@ std::string EscapePercent(std::string_view uri, bool escapeHash, const char* str
     out.reserve(uri.size() + extra);
     for (size_t i = 0; i < uri.size(); ++i) {
         char c = uri[i];
+        // Skipped here and not before: "%\n41" is "41" to asp.dll, not "A".
+        if (aspCodePage && (c == ' ' || (c >= '\t' && c <= '\r'))) continue;
         if (c == '#' && escapeHash) {  // Go would put the rest in Fragment, which AppSec does not inspect
             out += "%23";
             continue;
@@ -688,30 +698,34 @@ std::string EscapePercent(std::string_view uri, bool escapeHash, const char* str
         // ASP.NET's UrlDecode reads %uXXXX (lowercase u) as a UTF-16 unit: send its UTF-8 bytes.
         long cp = (i + 1 < uri.size() && uri[i + 1] == 'u') ? Hex4(uri, i + 2) : -1;
         size_t used = 6;
+        const long lone = aspCodePage ? '?' : -1;  // no ANSI code page has a surrogate: Windows gives '?' for each unit
         if (cp >= 0xD800 && cp <= 0xDBFF) {
             long lo = (i + 7 < uri.size() && uri[i + 6] == '%' && uri[i + 7] == 'u') ? Hex4(uri, i + 8) : -1;
             if (lo >= 0xDC00 && lo <= 0xDFFF) {
                 cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                 used = 12;
             } else {
-                cp = -1;
+                cp = lone;
             }
         } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
-            cp = -1;  // lone low surrogate
+            cp = lone;  // low surrogate
         }
         if (cp < 0) {
-            out += stray;
+            if (!aspCodePage) out += "%25";
             continue;
         }
-        AppendPctUtf8(&out, static_cast<unsigned long>(cp));
+        if (aspCodePage && used == 6) {
+            const wchar_t unit = static_cast<wchar_t>(cp);
+            char fit[8] = {};
+            if (WideCharToMultiByte(aspCodePage, 0, &unit, 1, fit, static_cast<int>(sizeof(fit)), nullptr, nullptr) == 1 && static_cast<unsigned char>(fit[0]) < 0x80)
+                cp = fit[0];
+        }
+        if (aspCodePage && used == 12) out += "%3F%3F";
+        else AppendPctUtf8(&out, static_cast<unsigned long>(cp));
         i += used - 1;
     }
     return out;
 }
-
-}  // namespace
-
-std::string EscapeStrayPercent(std::string_view uri, bool escapeHash) { return EscapePercent(uri, escapeHash, "%25"); }
 
 std::string PercentEncodePath(const std::string& utf8) {
     static const char hex[] = "0123456789ABCDEF";
@@ -1299,10 +1313,10 @@ void CookieArgs(std::string_view name, std::string_view value, unsigned script, 
         PctKeep(&out, s);
         return out;
     };
-    auto asp = [&php](std::string_view s) {  // as in a query, '+' too
-        std::string out(s);
+    auto asp = [&php](std::string_view s) {  // as in a query, '+' too: last, since a raw space is dropped
+        std::string out = EscapeStrayPercent(s, false, AspCodePage());
         std::replace(out.begin(), out.end(), '+', ' ');
-        return php(EscapePercent(out, false, ""));
+        return php(out);
     };
     auto keys = [&](auto read) {
         if (value.find('=') == std::string_view::npos) return;
@@ -1423,8 +1437,8 @@ std::string Without(std::string_view args, std::vector<size_t> joined) {
     return out;
 }
 
-// Fills views: MVC's names and, for its scripts (see ScriptOf), PHP's, and for classic ASP the pairs without the stray
-// '%' it drops ("%S%E%LECT"). raw: args before EscapeStrayPercent. index: see MvcViews.
+// Fills views: MVC's names and, for its scripts (see ScriptOf), PHP's, and for classic ASP the pairs as it decodes them:
+// without stray '%' and raw whitespace ("%S%E%LE\nCT"). raw: args before EscapeStrayPercent. index: see MvcViews.
 void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash, bool index, size_t limit) {
     auto add = [a](std::string v) {
         if (!NewPairs(v, a->args).empty() && std::find(a->views.begin(), a->views.end(), v) == a->views.end())
@@ -1432,7 +1446,7 @@ void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash
     };
     MvcViews(a->args, index, add);
     if (script & kScriptAsp) {
-        const std::string asp = EscapePercent(raw, escapeHash, "");
+        const std::string asp = EscapeStrayPercent(raw, escapeHash, AspCodePage());
         std::vector<size_t> joined;
         const std::string joins = asp == a->args ? std::string() : JoinRepeated({asp}, 1, 1, &joined);
         if (Pairs(asp) + Pairs(joins) < kMaxArgs && joins.size() <= limit - (std::min)(limit, asp.size())) {
@@ -1635,7 +1649,8 @@ bool UnsafeBodyEncoding(std::string_view body) {
     // a '<' next to a NUL is enough, no declaration needed. A bare 00 00 is not flagged (ICO, MP4...).
     static const std::string_view kPrefixes[] = {
         {"\xFF\xFE", 2},     {"\xFE\xFF", 2},     {"<\0", 2},             {"\0<", 2},
-        {"\0\0\xFE\xFF", 4}, {"\0\0\xFF\xFE", 4}, {"\0\0<\0", 4},         {"\0\0\0<", 4}};
+        {"\0\0\xFE\xFF", 4}, {"\0\0\xFF\xFE", 4}, {"\0\0<\0", 4},         {"\0\0\0<", 4},
+        {"\x4C\x6F\xA7\x94", 4}};  // "<?xm" in EBCDIC, whatever its code page: libxml2 reads it
     for (std::string_view p : kPrefixes)
         if (body.substr(0, p.size()) == p) return true;
     // An XML declaration's encoding= switches XmlReader to that charset after the declaration.
@@ -1757,7 +1772,8 @@ bool CanonicalContentType(const std::string& ct, std::string* boundary) {
     return !boundary->empty();
 }
 
-// A name or filename value. Unquoted: a non-empty token (every parser reads the same token). Quoted: no
+// A name or filename value. Unquoted: a non-empty token (the same to every parser, but for PHP's reading of a single quote,
+// see CanonicalDisposition). Quoted: no
 // backslash, DEL or control byte ('"' cannot occur, it ends the value), and no byte >= 0x80 last: System.Web
 // decodes header lines with the request encoding, and in a DBCS code page (shift_jis, gbk, big5, euc-kr) a
 // lead byte there swallows the closing quote, so the value runs on (a file becomes a form field).
@@ -1854,6 +1870,8 @@ bool CanonicalDisposition(std::string_view v, bool* isFile, bool* emptyFile, std
     // non-ASCII name can hold a fake filename parameter (in any request encoding).
     if (i == npos || name != "name" || n.empty() || !CleanValue(n, q) || n.find('=') != npos || TrimChanges(n))
         return false;
+    // PHP takes a single quote for a quote: name='cmd' is cmd, and in "name=a'; filename=b'" there is no filename.
+    if (!q && n.find('\'') != npos) return false;
     for (char c : n)
         if (static_cast<unsigned char>(c) >= 0x80) return false;
     *field = std::string(n);
@@ -2002,7 +2020,7 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
         l->joins += JoinParams(queryArgs, l->args, headers, 0, 2, &l->joined);
     }
     a.joins += NewPairs(classic.joins, a.joins);
-    AddViews(&a, a.args, script, false, HasIndex(queryArgs), limit);
+    AddViews(&a, a.args, script & ~kScriptAsp, false, HasIndex(queryArgs), limit);  // classic ASP reads no multipart form
     std::string parts;
     const size_t room = limit - (std::min)(limit, body.size());
     auto use = [&](const std::string& extra) {
@@ -3020,6 +3038,7 @@ public:
                 names_.clear();  // before entities_: a name can be in an entity's text
                 entities_.clear();
                 spaces_.clear();
+                external_ = false;
                 sent_ = again_ = false;
                 pass_ = 0;
             } else {
@@ -3080,6 +3099,11 @@ private:
                                 if (!Walk(it->second, depth + 1)) return false;
                                 if (pass_ != 1) EndNode();
                             }
+                            i = e + 1;
+                            continue;
+                        }
+                        // Undeclared: libxml2 leaves it out when an external DTD could declare it; .NET refuses the document.
+                        if (!cp && external_ && !name.empty()) {
                             i = e + 1;
                             continue;
                         }
@@ -3298,6 +3322,7 @@ private:
         for (bool subset = false; i < n && (subset || s[i] != '>');) {
             if (!subset) {
                 if (quote()) {
+                    external_ = true;
                     const std::string_view id = literal();
                     if (!XhtmlId(id)) show(id);
                 } else if (s[i++] == '[') {
@@ -3320,10 +3345,13 @@ private:
                 const bool entity = s.substr(i, 8) == "<!ENTITY", attlist = s.substr(i, 9) == "<!ATTLIST";
                 i += entity ? 8 : attlist ? 9 : 1;
                 const std::string_view name = token();
-                if (entity && token().empty() && quote()) {  // a value: neither external nor "% name"
-                    const std::string value = Replacement(literal());
-                    show(value);
-                    lossy_ |= Lossy(value);
+                if (entity) {
+                    std::string value;  // empty for an external one, as readers that do not fetch it take it (and for "% name")
+                    if (token().empty() && quote()) {
+                        value = Replacement(literal());
+                        show(value);
+                        lossy_ |= Lossy(value);
+                    }
                     entities_.emplace(name, value);
                 }
                 std::string_view attr;  // of an ATTLIST: the attribute being declared
@@ -3407,7 +3435,7 @@ private:
     const bool all_, cut_;
     const size_t cap_;
     std::string_view body_;
-    std::map<std::string_view, std::string> entities_;  // general, internal; the first declaration counts
+    std::map<std::string_view, std::string> entities_;  // general; the first declaration counts
     std::map<std::string_view, bool> spaces_;           // the elements with an xml:space default: "preserve"; the first counts
     std::map<std::string_view, unsigned> names_;        // how many elements of a name are open
     std::vector<Open> open_;
@@ -3425,6 +3453,7 @@ private:
     bool sent_ = false;                                      // loose_ is complete
     bool lossy_ = false, drop_ = false;                      // see Lossy: an entity is, leave it out
     bool doctype_ = false;                                   // one with an internal subset was read
+    bool external_ = false;                                  // one with an external id was read
     size_t ignored_ = std::string_view::npos;                // where the document goes on to DtdProcessing.Ignore, if it can differ
 };
 
@@ -3567,6 +3596,19 @@ static std::string FromUtf16(std::string_view body) {
     return out;
 }
 
+// The body as UTF-8 when Python's json.loads reads it as UTF-32 without a mark, else "".
+static std::string FromUtf32(std::string_view body) {
+    if (body.size() < 4 || body[1] || (body[0] && (body[2] || body[3]))) return "";
+    const size_t flip = body[0] ? 3 : 0;  // little-endian
+    std::string pct;
+    for (size_t i = 0; i + 4 <= body.size(); i += 4) {
+        unsigned long cp = 0;
+        for (size_t k = 0; k < 4; ++k) cp = cp << 8 | static_cast<unsigned char>(body[i + (k ^ flip)]);
+        AppendPctUtf8(&pct, cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) ? 0xFFFD : cp);
+    }
+    return DecodeName(pct);
+}
+
 // The readings of a body under a type its content does not say.
 static bool TypedReadings(const std::string& contentType, std::string_view body, bool bodyCut, size_t limit, std::vector<Reading>* out) {
     std::string_view typed = body;
@@ -3577,6 +3619,7 @@ static bool TypedReadings(const std::string& contentType, std::string_view body,
         std::string copy;
         if (!JsonCopy(type, typed, false, limit, &copy) || !XmlCopy(type, typed, false, limit, &copy, out)) return false;
         if (copy.empty()) copy = typed;
+        if (copy.size() > limit) return false;  // UTF-16 can grow by half
         (*out)[at].body = std::move(copy);
         return true;
     }
@@ -3624,17 +3667,18 @@ bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_vi
         ok = ok && MultipartCopy(contentType, body, bodyCut, query, headers, limit, copy, ri.script, &rest) &&
              JsonCopy(contentType, body, bodyCut, limit, copy) &&
              ((allow & kCheckStructured) || XmlCopy(contentType, body, bodyCut, limit, copy, &rest));
-    const std::string wide = FromUtf16(body);
-    ok = ok && TypedReadings(contentType, body, bodyCut, limit, &rest) && TypedReadings(contentType, wide, bodyCut, limit, &rest) &&
-         out->size() + rest.size() <= kMaxReadings;
+    const std::string wide = FromUtf16(body), wider = FromUtf32(body);  // both: "{" and a NUL starts either
+    const std::string_view bodies[] = {body, wide, wider};
+    for (std::string_view b : bodies) ok = ok && TypedReadings(contentType, b, bodyCut, limit, &rest);
+    ok = ok && out->size() + rest.size() <= kMaxReadings;
     if (ok) {
         out->insert(out->end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
     } else {
         copy->clear();
         // Padding that makes the copy fail must not hide, under allow=form_copy, a body sent under another type.
-        for (std::string_view b : {body, std::string_view(wide)}) {
+        for (std::string_view b : bodies) {
             const std::string type = bodyCut ? std::string() : SniffBodyType(contentType, &b);
-            if (!type.empty() && out->size() < kMaxReadings) out->push_back({"", std::string(b), type});
+            if (!type.empty() && b.size() <= limit && out->size() < kMaxReadings) out->push_back({"", std::string(b), type});
         }
     }
     return ok;

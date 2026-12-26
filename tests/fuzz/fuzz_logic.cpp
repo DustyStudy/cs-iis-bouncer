@@ -96,7 +96,10 @@ void Run(uint8_t sel, std::string_view d) {
         break;
     }
     case kEscapeHash: EscapeStrayPercent(d, true); break;
-    case kEscapeNoHash: EscapeStrayPercent(d, false); break;
+    case kEscapeNoHash:
+        EscapeStrayPercent(d, false);
+        EscapeStrayPercent(d, false, 1252);  // classic ASP
+        break;
     case kIsFormUrlencoded: IsFormUrlencoded(s); break;
     case kUnsafeBodyCharset: UnsafeBodyCharset(s); break;
     case kUnsafeDevcapCharset: UnsafeDevcapCharset(ParseHeaders(d)); break;
@@ -233,9 +236,11 @@ void Run(uint8_t sel, std::string_view d) {
         std::vector<Reading> out;
         const size_t limit = FormCopyLimit(static_cast<unsigned>(body.size()));
         const Headers h = {{"Content-Type", std::string(ct)}, {"Cookie", std::string(cookie)}};
-        const bool ok = ExtraReadings(r, h, body, (sel & 0x80) != 0, limit, static_cast<unsigned>(cookie.size()), &copy, &out);
+        const unsigned allow = query.size() & 8 ? unsigned{kCheckStructured} : 0;  // the only bit it reads
+        const bool ok = ExtraReadings(r, h, body, (sel & 0x80) != 0, limit, allow, &copy, &out);
         if (copy.size() > limit + 3) abort();  // 3: a completed XML tag
-        if (!ok && (!copy.empty() || std::any_of(out.begin(), out.end(), [](const Reading& x) { return !x.type.empty(); }))) abort();
+        // Refused: no copy, and of the body at most what SniffBodyType recognises, as sent and as UTF-16 or UTF-32.
+        if (!ok && (!copy.empty() || std::count_if(out.begin(), out.end(), [](const Reading& x) { return !x.type.empty(); }) > 2)) abort();
         CheckReadings(out, limit);
         break;
     }

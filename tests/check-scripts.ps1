@@ -323,23 +323,25 @@ $got = if ($regAll.Count -eq 2 -and $swap -and $back) {
     } }
 if (($got -join ';') -eq 'upgrade=un reg-SYSTEM-Stop 0;first install=reg-SYSTEM-Stop 0;register fails=un threw regoldxml-SYSTEM-Stop 0;unregister fails=threw 0;put back fails=un threw 1') { 'ok   install.ps1 replaces its old hub task with a new one and puts it back on rollback' }
 else { $fail++; "FAIL install.ps1 hub task swap: $($got -join ';')" }
-# Cmdlets of modules not loaded yet are looked up on PATH before autoloading: both scripts and the hub script set a
-# System32-only PATH before any command, and no param default runs a command.
+# Cmdlets of modules not loaded yet are looked up on PATH, then in the module folders: both scripts and the hub script set
+# both to Windows' own before any command, and no param default runs a command.
 $pathLine = "`$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'"
+$modLine = "`$env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'"  # the hub script: Windows PowerShell only
+$scriptModLine = "`$env:PSModulePath = `$PSHOME + '\Modules;' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'"
 foreach ($s in 'install.ps1', 'uninstall.ps1') {
     $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
     $defaultCmds = @(if ($sAst.ParamBlock) { $sAst.ParamBlock.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
-    if ($sAst.EndBlock.Statements[0].Extent.Text -ceq $pathLine -and -not $defaultCmds) { "ok   $s sets a System32-only PATH before any command" }
-    else { $fail++; "FAIL $s must set `$env:Path to the system folders as its first statement, with no command in a param default" }
+    if ($sAst.EndBlock.Statements[0].Extent.Text -ceq $pathLine -and $sAst.EndBlock.Statements[1].Extent.Text -ceq $scriptModLine -and -not $defaultCmds) { "ok   $s sets a System32-only PATH and module path before any command" }
+    else { $fail++; "FAIL $s must set `$env:Path and then `$env:PSModulePath to the system folders as its first statements, with no command in a param default" }
     # Commands inside cmd /c strings: only reg.exe and cscli, both by full path.
     $badCmd = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$CmdExe ' }, $true) |
         Where-Object { $_.CommandElements.Count -ne 3 -or $_.CommandElements[1].Extent.Text -ne '/c' -or $_.CommandElements[2].Extent.Text -notmatch '^"(\$RegExe |`"\$Cscli`" )' } | ForEach-Object { $_.Extent.Text })
     if (-not $badCmd) { "ok   $s cmd /c lines run full-path tools only" } else { $fail++; "FAIL $s cmd /c line without a full-path tool: $($badCmd -join ' ;; ')" }
 }
 $hubAt2 = $iText.IndexOf('$hubTouched = $true')
-$hubPath = $iText.IndexOf($pathLine.Replace('$env:', '`$env:'), [Math]::Max(0, $hubAt2))
-if ($hubAt2 -ge 0 -and $hubPath -gt $hubAt2 -and $hubPath -lt $iText.IndexOf('function Stop-WithEvent', $hubAt2)) { 'ok   install.ps1 hub script sets a System32-only PATH first' }
-else { $fail++; 'FAIL install.ps1 hub script must set a System32-only PATH before its first command' }
+$hubPath = $iText.IndexOf("$pathLine`r`n$modLine".Replace('$env:', '`$env:'), [Math]::Max(0, $hubAt2))
+if ($hubAt2 -ge 0 -and $hubPath -gt $hubAt2 -and $hubPath -lt $iText.IndexOf('function Stop-WithEvent', $hubAt2)) { 'ok   install.ps1 hub script sets a System32-only PATH and module path first' }
+else { $fail++; 'FAIL install.ps1 hub script must set a System32-only PATH and module path before its first command' }
 # A failed reinstall must not leave a kept (admin-only) config readable by IIS_IUSRS again.
 if ($iText -match 'if \(\$configExisted\) \{ \$prevAcl = Get-Acl -LiteralPath \$ConfigPath \}' -and $iText -match 'Set-Acl -LiteralPath \$ConfigPath -AclObject \$prevAcl') { 'ok   install.ps1 rollback restores a kept config''s ACL' }
 else { $fail++; 'FAIL install.ps1 rollback must restore the ACL of a kept config' }
@@ -1070,6 +1072,28 @@ if ($fns['Get-UntrustedItem'] -and $fns['Lock-CrowdsecFolder']) {
     [IO.Directory]::Delete("$cs\config\text")
     if ($text.Count -eq 1 -and $text[0] -match "\A[^\n]* \(a link that leads to 'UNC[^'\p{C}\p{Zl}/]{1,250}', out of [^\n]*\n    \[IO\.Directory\]::Delete\('[^'\n]*config\\text'\)\z") { 'ok   Get-UntrustedItem shows a link target cut, on one line and in its quotes' }
     else { $fail++; "FAIL Get-UntrustedItem on a link target with line breaks: $($text -join ';;')" }
+    # The log folder itself, apart from the rest: a link to anywhere, or others' rights on it. Not what is in it, and its command leaves a real folder.
+    Set-Content -LiteralPath "$cs\log\x.log" 'x'; Add-UserWrite "$cs\log\x.log"
+    $got = @(& $names (Get-UntrustedItem $cs $true -LogFolder)); [IO.File]::Delete("$cs\log\x.log")
+    foreach ($to in "$tmp\away", "$cs\config") {
+        Set-Junction "$cs\log" $to 'x'
+        $f = @(Get-UntrustedItem $cs $true -LogFolder); $got += (& $names $f), (& $names (Get-UntrustedItem $cs $true)), [int]("$f" -match 'as log_dir under common'); & $runFix $f
+        $got += [int][bool]((Get-Item -LiteralPath "$cs\log").Attributes -band [IO.FileAttributes]::ReparsePoint)
+    }
+    foreach ($right in 'WriteData', 'WriteAttributes') {  # either one can make an empty folder a junction
+        Add-Rule "$cs\log" 'S-1-5-32-545' $right
+        $f = @(Get-UntrustedItem $cs $true -LogFolder); & $runFix $f
+        $got += (& $names $f), (& $names (Get-UntrustedItem $cs $true -LogFolder))
+    }
+    $got += [int](Test-Path "$tmp\away\x.yaml"), [int](Test-Path "$cs\config\config.yaml")
+    [IO.Directory]::Delete("$cs\log"); $got += & $names (Get-UntrustedItem $cs $true -LogFolder); [IO.Directory]::CreateDirectory("$cs\log") | Out-Null
+    if (($got -join ';') -eq ';\log;;1;0;\log;;1;0;\log;;\log;;1;1;') { 'ok   Get-UntrustedItem -LogFolder names a log folder that is a link or that others can change, and its commands fix it' }
+    else { $fail++; "FAIL Get-UntrustedItem -LogFolder (own file in it; for a link out and one inside: found, found without the switch, hint, still a link; data, then attributes writable: found, left; targets there; no folder): $($got -join ';')" }
+    # The same right on a folder below. Without the lock Users have it everywhere, from ProgramData: no finding then.
+    New-Item -ItemType Directory "$cs\config\empty" | Out-Null; Add-Rule "$cs\config\empty" 'S-1-5-32-545' 'WriteAttributes'
+    $f = @(Get-UntrustedItem $cs $true); $got = @((& $names $f), (& $names (Get-UntrustedItem $cs $false))); & $runFix $f; $got += & $names (Get-UntrustedItem $cs $true)
+    [IO.Directory]::Delete("$cs\config\empty")
+    if (($got -join ';') -eq '\config\empty;;') { 'ok   Get-UntrustedItem names a locked folder whose attributes others can write' } else { $fail++; "FAIL Get-UntrustedItem on a folder with WriteAttributes (locked;not locked;left): $($got -join ';')" }
     # Relative symbolic links, made up here: creating one takes a right.
     $got = & { function Get-ChildItem { param($LiteralPath, [switch]$Force, $ErrorAction) foreach ($i in Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Force -ErrorAction $ErrorAction) {
                 $to = @{ 'config.yaml' = '..\.\hub\collections\a.yaml'; 'acquis.yaml' = '..\hub\..\..\away\x.yaml' }[$i.Name]
@@ -1090,6 +1114,10 @@ if ($fns['Get-UntrustedItem'] -and $fns['Lock-CrowdsecFolder']) {
     $cmds = [regex]::Matches($m, "icacls '[^\r\n]*?(?=; icacls|\. )") | ForEach-Object { $_.Value }
     foreach ($x in $cmds) { $null = Invoke-Expression $x }
     $got += @($cmds).Count, (Test-UserWrite $cs), $(try { "$(Lock-CrowdsecFolder $cs *>&1)" } catch { 'refused' }), (& $names (Get-UntrustedItem $cs $true)), (& $canWrite "$cs\data\crowdsec.db"), (& $canWrite "$cs\log"), (& $canWrite "$cs\hub\.index.json")
+    # The log folder is the service's too, also when the command replaces a link there.
+    $logGot = @(& $names (Get-UntrustedItem $cs $true -LogFolder)); [IO.Directory]::Delete("$cs\log"); [IO.Directory]::CreateDirectory("$cs\log") | Out-Null; Set-Junction "$cs\log" "$tmp\away" 'x'
+    $f = @(Get-UntrustedItem $cs $true -LogFolder); & $runFix $f; $logGot += (& $names $f), (& $names (Get-UntrustedItem $cs $true -LogFolder)), (& $canWrite "$cs\log")
+    if (($logGot -join ';') -eq ';\log;;1') { 'ok   Get-UntrustedItem -LogFolder trusts the service''s account on the log folder and keeps its right' } else { $fail++; "FAIL Get-UntrustedItem -LogFolder with the service's account (found, link found, left, writes log): $($logGot -join ';')" }
     # A link from the other folders into data would let the service choose what cscli reads there; the other way it gets nothing new.
     New-Item -ItemType Directory "$cs\config\in", "$cs\data\out", "$cs\data\in" | Out-Null
     Set-Junction "$cs\config\in" "$cs\data" 'x'; Set-Junction "$cs\data\out" "$cs\hub" 'x'; Set-Junction "$cs\data\in" "$cs\data" 'x'
@@ -1118,7 +1146,7 @@ $hubAst = [System.Management.Automation.Language.Parser]::ParseInput(($hubText -
 $got = foreach ($s in @('install', $ast, '^& \$CmdExe .*Cscli|ProcessStartInfo \$Cscli'), @('uninstall', $uAst, '^& \$CmdExe .*Cscli'), @('hub', $hubAst, "^& '\`$(Cscli|Crowdsec)'")) {
     $c = @($s[1].FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Sort-Object { $_.Extent.StartOffset })
     $at = { param($rx) @($c | Where-Object { $_.Extent.Text -match $rx } | ForEach-Object { $_.Extent.StartOffset }) }
-    $lock = @(& $at '^Lock-CrowdsecFolder')[0]; $scan = & $at '^(Assert-CrowdsecFile|Get-UntrustedItem)'; $run = & $at $s[2]
+    $lock = @(& $at '^Lock-CrowdsecFolder')[0]; $scan = & $at '^(Assert-CrowdsecFile|Get-UntrustedItem(?!.* -LogFolder))'; $run = & $at $s[2]
     $prev = 0; $each = $run.Count -and -not @($run | Where-Object { $r = $_; $p = $prev; $prev = $r; -not @($scan | Where-Object { $_ -gt $p -and $_ -lt $r }) })
     "$($s[0]) $($null -ne $lock -and $lock -lt @($scan | Where-Object { $_ -gt $lock })[0] -and @($scan | Where-Object { $_ -gt $lock })[0] -lt $run[0]) $each $($run.Count)"
 }
@@ -1163,7 +1191,7 @@ if ($fns['Get-AppsecRoutine'] -and $fns['Get-CrowdsecSetting']) {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "aq-$([guid]::NewGuid())"
     New-Item -ItemType Directory "$tmp\d" | Out-Null
     $CrowdsecConfig = "$tmp\config.yaml"; $CrowdsecRoot = $tmp
-    $cfgText = "config_paths:`r`n  data_dir:  C:\Program Files\x\  # c`r`n  hub_dir: `"$($tmp.Replace('\', '\\'))\\hub\\`"`r`ncrowdsec_service:`r`n  acquisition_path:  $tmp\acquis.yaml`r`n  #acquisition_dir: x`r`ndb_config:`r`n  password: s3cr3t`r`n"
+    $cfgText = "common:`r`n  log_dir: D:\Logs\`r`nconfig_paths:`r`n  data_dir:  C:\Program Files\x\  # c`r`n  hub_dir: `"$($tmp.Replace('\', '\\'))\\hub\\`"`r`ncrowdsec_service:`r`n  acquisition_path:  $tmp\acquis.yaml`r`n  #acquisition_dir: x`r`ndb_config:`r`n  password: s3cr3t`r`n"
     [IO.File]::WriteAllText($CrowdsecConfig, $cfgText)
     $src = "---`r`nsource: appsec`r`nlisten_addr: 127.0.0.1:7422`r`nappsec_config: a`r`nlabels:`r`n  type: appsec`r`n"
     $iis = "source: file`r`nfilenames:`r`n - c:\x.log`r`nroutines: 9`r`n"
@@ -1178,7 +1206,7 @@ if ($fns['Get-AppsecRoutine'] -and $fns['Get-CrowdsecSetting']) {
     $got += "folder=$(Get-AppsecRoutine 7422)"
     $mvIf = $top | Where-Object { $_.Extent.Text -match '^(\$moved = |if \(\$moved\))' }
     $mv = foreach ($m in $mvIf) { . ([scriptblock]::Create($m.Extent.Text)) 3>&1 }
-    $mvOk = "$mv" -match 'outside .*: C:\\Program Files\\x \(data_dir\)\. '
+    $mvOk = "$mv" -match 'outside .*: C:\\Program Files\\x \(data_dir\), D:\\Logs \(log_dir\)\. '
     $same = [IO.File]::ReadAllText($CrowdsecConfig) -ceq $cfgText
     Remove-Item -LiteralPath $tmp -Recurse -Force
     if (($got -join ',') -eq 'none set=1,set=16,LF, quoted, any address=4,zero=1,too many=1024,default address=3,other port=,two=,two ports=5,socket only=,commented=,not a number=,no appsec=,no file=,folder=12' -and $mvOk -and $same) { 'ok   install.ps1 reads the routines of the AppSec source, and names CrowdSec folders it does not check' }
@@ -1249,6 +1277,12 @@ $got = if ($csFn -and $csIf) { . ([scriptblock]::Create($csFn.Extent.Text)); for
 $readers = @($top | Where-Object { $_.Extent.Text -match '^\$(moved|routines) = ' -and $_.Extent.Text -match '-not \$planted' })
 if (($got -join ',') -eq 'threw,threw,planted True,planted True,' -and $readers.Count -eq 2 -and $csIf.Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 refuses untrusted files in CrowdSec''s folders before anything changes' }
 else { $fail++; "FAIL install.ps1 must refuse untrusted files in CrowdSec's folders when it will run cscli: $($got -join '')" }
+# A finding on the log folder is only a warning, whatever the switches say.
+$lgSt = @($top | Where-Object { $_.Extent.Text -match '^(\$LogHelp = |\$bad = .* -LogFolder |if \(\$bad\) \{ Write-Warning "[^\r\n]*log folder)' })
+$got = foreach ($c in 'x', 'throw', $null) { & { function Get-UntrustedItem { if ($c -eq 'throw') { throw 'y' }; $c }
+    try { $w = @(foreach ($s in $lgSt) { . ([scriptblock]::Create($s.Extent.Text)) 3>&1 }); "$($w.Count) $("$w" -match '\n  [xy]\n')" } catch { 'threw' } } }
+if ($lgSt.Count -eq 3 -and ($got -join ',') -eq '1 True,1 True,0 False' -and $lgSt[2].Extent.EndOffset -lt $firstChange) { 'ok   install.ps1 warns about CrowdSec''s log folder and goes on' }
+else { $fail++; "FAIL install.ps1 log folder warning ($($lgSt.Count) statements; found, cannot be checked, clean): $($got -join ',')" }
 # And again right before each cscli call: a config planted to skip the first refusal, or a file added since.
 $addIf = $tx.Body.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$ApiKeyFile' }, $true)
 $undoIf = $tx.Finally.Find({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$bouncerAdded -and $configRestored' }, $true)
@@ -1273,7 +1307,7 @@ else {
     New-CrowdsecTree "$tmp\cs"
     Set-Content "$tmp\planted" 'x'
     $Cscli = "$tmp\cscli.cmd"; $Crowdsec = "$tmp\crowdsec.cmd"; $CrowdsecConfig = "$tmp\cs\config\config.yaml"; $CrowdsecRoot = "$tmp\cs"
-    $UntrustedHelp = 'help'; $locked = $true; $hubUrl = 'http://127.0.0.1:7422/'
+    $UntrustedHelp = $LogHelp = 'help'; $locked = $true; $hubUrl = 'http://127.0.0.1:7422/'
     # Get-UntrustedItem and Lock-CrowdsecFolder are the copies above, which take the current user for an administrator.
     Set-Content "$tmp\hub.ps1" -Encoding UTF8 (& ([scriptblock]::Create($hubStr[0].Extent.Text)))
     Set-Content "$tmp\run.ps1" -Encoding Ascii @'
@@ -1306,6 +1340,7 @@ exit $LASTEXITCODE
     $hubCases = @(
         @('no change, folder open to users until now', 'none 0 0 ok', '0 EVENT 1005 Warning any user could'),
         @('no change', 'none 0 0 ok', '0'),
+        @('log folder is a link', 'none 0 0 ok', '0 EVENT 1005 Warning others than Administrators,'),
         @('new rules', 'none 1 0 ok', '0 STOP START EVENT 1005 Information CrowdSec was restarted'),
         @('stop hangs', 'none 1 0 hang', '0 STOP WAITED 60 KILL 4242 START EVENT 1005 Information CrowdSec was restarted'),
         @('does not start', 'none 1 0 dead', '1 STOP START EVENT 1005 Error CrowdSec did not'),
@@ -1329,12 +1364,14 @@ exit $LASTEXITCODE
         }
         $longFile = "\\?\$tmp\cs\config\$('z' * 240).yaml"
         if ($c[1] -like '*nolong') { [IO.File]::WriteAllText($longFile, 'x'); icacls $longFile /grant '*S-1-5-32-545:(M)' | Out-Null }
+        if ($c[0] -like 'log folder*') { [IO.Directory]::Delete("$tmp\cs\log"); cmd /c "mklink /J `"$tmp\cs\log`" `"$tmp\cs\bouncers`"" | Out-Null }
         $a = $c[1] -split ' '
         # As the task runs it: Windows PowerShell -File.
         $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" $a[0] $a[1] $a[2] $a[3] 2>$null }
         $got = (@("$LASTEXITCODE") + @($out | Where-Object { $_ -cmatch '^(STOP|START|WAITED|KILL|EVENT)\b' })) -join ' '
         if ($got -ceq $c[2]) { "ok   hub script: $($c[0])" } else { $fail++; "FAIL hub script, $($c[0]): got '$got', want '$($c[2])'" }
         [IO.File]::Delete($longFile)
+        if ($c[0] -like 'log folder*') { [IO.Directory]::Delete("$tmp\cs\log"); [IO.Directory]::CreateDirectory("$tmp\cs\log") | Out-Null }
     }
     # The first run has locked the folder. With -KeepCrowdsecAcl the script leaves it alone; the default entries are then no finding, and other files still are.
     $keepOk = -not (Get-Acl -LiteralPath "$tmp\cs").GetSecurityDescriptorSddlForm('Access').Contains('CO)')

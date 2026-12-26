@@ -1,4 +1,8 @@
 // Unit tests for src/logic.cpp. Build and run with build.cmd; exits non-zero on failure.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>  // and windows.h: GetACP
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -235,6 +239,16 @@ int main() {
     CHECK(EscapeStrayPercent("%u00") == "%25u00");
     CHECK(EscapeStrayPercent("%U0027") == "%25U0027");  // ASP.NET decodes lowercase %u only
     CHECK(EscapeStrayPercent("/a?q=1#x=' or 1=1") == "/a?q=1%23x=' or 1=1");
+    // Classic ASP: Windows' best fit in the page's code page, as data ("&" and "%" too); raw whitespace and stray '%' dropped.
+    CHECK(EscapeStrayPercent("id=1%uFF07&q=%uFF1Cs%uff1E&w=%uFF53elect", false, 1252) == "id=1%27&q=%3Cs%3E&w=%73elect");
+    CHECK(EscapeStrayPercent("%u02BC%uFF06%uFF05%u0041%u2019%u00e9", false, 1252) == "%27%26%25%41%E2%80%99%C3%A9");
+    CHECK(EscapeStrayPercent("%uFF07%uD83D%uDE00", false) == "%EF%BC%87%F0%9F%98%80");
+    // No ANSI code page has a surrogate: '?' for each, lone or in a pair. Broken hex digits are still a stray '%'.
+    CHECK(EscapeStrayPercent("%uFF1C%uD83Dphp", false, 1252) == "%3C%3Fphp" && EscapeStrayPercent("%uFF1C%uDE00php", false, 1252) == "%3C%3Fphp");
+    CHECK(EscapeStrayPercent("%uD83D%uDE00", false, 1252) == "%3F%3F" && EscapeStrayPercent("%uD83D%uD83D%uDE00%uD83D%u0041", false, 1252) == "%3F%3F%3F%3F%41");
+    CHECK(EscapeStrayPercent("%uD83", false, 1252) == "uD83" && EscapeStrayPercent("%uD83D%uDE0", false, 1252) == "%3FuDE0");
+    CHECK(EscapeStrayPercent("a=UN\r\nI\x0B\x0CO\tN +%20%0A%\n41%zz", false, 1252) == "a=UNION+%20%0A41zz");
+    CHECK(EscapeStrayPercent("UN\r\nI ON", false) == "UN\r\nI ON");
     r.uri = "/x%u002Eaxd?q=%u0027";
     b = BuildAppsecHeaders(r, {}, "KEY");
     CHECK(Has(b, "X-Crowdsec-Appsec-Uri: /x%2Eaxd?q=%27\r\n"));
@@ -577,6 +591,13 @@ int main() {
         CHECK(script("a%=%u0041%41%%41%", kScriptAsp) == "a%25=%41%41%25%41%25&a=%41%41%41");
         CHECK(script("id=1/%*&id=*%/x", kScriptAsp) == "id=1/%25*&id=*%25/x&id=1/%25*,*%25/x&id=1/*&id=*/x&id=1/*,*/x");
         CHECK(script("id=100%25&x=%u00e9", kScriptAsp) == "id=100%25&x=%C3%A9" && script("id=1%", 0) == "id=1%25");
+        CHECK(script("id=1+UN\r\nION+SEL\tECT+p w&x=%\n41", kScriptAsp) == "id=1+UN\r\nION+SEL\tECT+p w&x=%25\n41&id=1+UNION+SELECT+pw&x=41");
+        CHECK(script("id=UN\r\nION", kScriptPhp | kScriptNet) == "id=UN\r\nION" && script("id=a+b%20c%0D%0Ad", kScriptAsp) == "id=a+b%20c%0D%0Ad");
+        if (GetACP() == 1252 || GetACP() == 65001) CHECK(script("id=1%uFF07", kScriptAsp) == "id=1%EF%BC%87&id=1%27" && script("id=1%uFF07", kScriptPhp) == "id=1%EF%BC%87");
+        // Classic ASP reads no multipart form: the text of its fields goes to AppSec once.
+        const char* const fields = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nun ion\r\n--b--\r\n";
+        std::string parts;
+        CHECK(MultipartCopy("multipart/form-data; boundary=b", fields, false, "", {}, 1 << 20, &parts, kScriptAsp) && parts.empty());
         RequestInfo sq;
         sq.uri = "/s.php?+cmd=1&#=%x";
         sq.script = kScriptPhp | kScriptAsp;
@@ -697,6 +718,8 @@ int main() {
         CHECK(UnsafeBodyEncoding(sv("\0<\0a", 4)));                 // UTF-16BE
         CHECK(UnsafeBodyEncoding(sv("\0\0<\0", 4)));                // UCS-4 2143
         CHECK(UnsafeBodyEncoding(sv("\0<\0\0", 4)));                // UCS-4 3412
+        CHECK(UnsafeBodyEncoding(sv("\x4C\x6F\xA7\x94\x93\x40")));    // "<?xml " in EBCDIC (cp037, cp500, cp273, cp1140)
+        CHECK(!UnsafeBodyEncoding(sv("Lorem")) && !UnsafeBodyEncoding(sv("Lo\xC2\xA7")));
         CHECK(!UnsafeBodyEncoding(sv("\0\0\1\0", 4)));              // ICO header: a bare 00 00 is fine
         CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"utf8\"?><a/>")));
         CHECK(!UnsafeBodyEncoding(sv("<?xml version=\"1.0\" encoding=\"Latin1\"?><a/>")));
@@ -934,6 +957,10 @@ int main() {
         CHECK(!cd("form-data; name=\"cmd\"; filename=\"x\"; filename*=utf-8''x"));  // .NET adds this for files
         CHECK(!cd("form-data; name=f; filename=\"caf\xC3\xA9.txt\"; filename*=UTF-8''caf%c3%A9.txt"));
         CHECK(cd("form-data; name=a@b"));                                      // unquoted: token only
+        // PHP takes a single quote for a quote: the fields cmd, "a';" and cmd, none of them a file.
+        CHECK(cd("form-data; name='cmd'") && cd("form-data; name=a'; filename=b'") && cd("form-data; name='cmd''; filename=b'"));
+        CHECK(cd("form-data; name=it's"));                                     // known false positive (limits.md)
+        CHECK(!cd("form-data; name=x; filename=it's.pdf") && !cd("form-data; name=\"a'b\"") && !cd("form-data; name=\"it's\"; filename=\"b'\""));
         CHECK(cd("form-data; name=a b"));
         CHECK(cd("form-data; name=\"a\"; filename="));
         CHECK(cd("form-data; name=\"a\"; filename=x;"));
@@ -1517,6 +1544,15 @@ int main() {
         CHECK(Has(two, "<t>unions</t>") && Has(two, "<t>un ion s</t>") && Has(two, "<t>un ions</t>"));
         // The document type itself: the URL of an external one, the default of an attribute.
         CHECK(extra(p, "<!DOCTYPE cXML PUBLIC '-//x//&#60;' \"http://h/c.dtd\"><cXML/>") == "<t>-//x//&amp;#60;</t><t>http://h/c.dtd</t>");
+        // An external entity is nothing to a reader that does not fetch it, and the first declaration counts.
+        const std::string split = "<q a='x&e;y'><cmd>UNI&e;ON SEL&e;ECT who&e;ami</cmd></q>";
+        for (const char* dtd : {"[<!ENTITY e SYSTEM \"x\">]", "[<!ENTITY e PUBLIC 'p' \"x\">]", "[<!ENTITY e SYSTEM 'x'><!ENTITY e 'zzz'>]", "[<!ENTITY f SYSTEM 'x'><!ENTITY e '&f;'>]",
+                                // Undeclared: libxml2 drops it when there is an external DTD.
+                                "SYSTEM \"x\"", "PUBLIC '-//x' 'x' [<!ENTITY f 'g'>]"}) {
+            const std::string both = extra(p, "<!DOCTYPE q " + std::string(dtd) + ">" + split);
+            CHECK(Has(both, "<t>UNION SELECT whoami</t>") && Has(both, "<t v=\"xy\"/>"));
+        }
+        CHECK(Has(extra(p, "<!DOCTYPE q [<!ENTITY f 'g'>]>" + split), "<t>UNI&amp;e;ON SEL&amp;e;ECT who&amp;e;ami</t>"));  // every reader refuses this one
         // Never as markup: "<!DOCTYPE" in a value is an attack to the CRS (941100), and every HTML page starts with it.
         CHECK(extra(p, "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") == "<t>O'Brien</t>");
         // What nothing in the document refers to: values of entities, parameter entities, external ids, notations.
@@ -1592,6 +1628,8 @@ int main() {
         std::string page = "<!DOCTYPE html><html><body>";
         for (int k = 0; k < 500; ++k) page += "<p class='c'>Line <b>" + std::to_string(k) + "</b><br>with <a href=\"/x?a=1&b=2\">a link</a>&nbsp;<li>x</p>\n";
         CHECK(Has(extra(p, page + "</body></html>"), "<t>Line 7with a link&amp;nbsp;x</t>") && !extra(p, page, true).empty());
+        page.replace(0, 15, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\">");
+        CHECK(Has(extra(p, page + "</body></html>"), "<t>Line 7with a linkx</t>"));
 
         // Entities that cannot be followed or grow without end: a detection, in bounded time.
         auto refused = [](const std::string& body) {
@@ -1850,7 +1888,30 @@ int main() {
             std::string primary;
             CHECK(!ExtraReadings(RequestInfo(), {{"Content-Type", "application/x-www-form-urlencoded"}}, wide("{\"t\":\"" + std::string(100, '%') + "\"}"), false, 300, 0, &primary, &out) &&
                   out.size() == 1 && out[0].type == "application/json" && out[0].body.find("{\"t\":\"%") == 0);
+            // A recognised body over the limit once it is UTF-8 (3 bytes for 2) is refused and never sent.
+            const std::string cjk = wide("{\"t\":\"") + [be] {
+                std::string s;
+                for (int k = 0; k < 300; ++k) s += be ? "\x4E\x2D" : "\x2D\x4E";
+                return s;
+            }() + wide("\"}");
+            CHECK(!ExtraReadings(RequestInfo(), {{"Content-Type", p}}, cjk, false, 800, 0, &primary, &out) && out.empty() && primary.empty());
+            CHECK(ExtraReadings(RequestInfo(), {{"Content-Type", p}}, cjk, false, 1000, 0, &primary, &out) &&
+                  std::any_of(out.begin(), out.end(), [](const Reading& r) { return r.body.size() == 908 && r.body.find("{\"t\":\"\xE4\xB8\xAD") == 0; }));
+            // Python's json.loads takes UTF-32 without a mark: only one byte of the first four is not NUL.
+            auto wider = [be](const std::string& ascii) {
+                std::string s;
+                for (char c : ascii) s += be ? std::string(3, '\0') + c : std::string(1, c) + std::string(3, '\0');
+                return s;
+            };
+            for (const char* ct : {"", "text/plain", "application/x-www-form-urlencoded"}) {
+                CHECK(Has(flat(ct, wider("{\"t\":\"saml2\"}")), want) && Has(flat(ct, wider(" {\"t\":\"saml2\"}")), " " + want));
+                CHECK(Has(flat(ct, wider("{\"t\":\"saml2\",\"u") + '\0', true), want));
+            }
+            const std::string astral = be ? std::string("\0\1\xF6\0\0\0\xD8\0\0\x11\0\0", 12) : std::string("\0\xF6\1\0\0\xD8\0\0\0\0\x11\0", 12);
+            CHECK(Has(flat(p, wider("{\"t\":\"") + astral + wider("\"}")), "{\"t\":\"\xF0\x9F\x98\x80\xEF\xBF\xBD\xEF\xBF\xBD\"}"));
         }
+        // Binary data with such a start is not JSON: an MP4, a list of numbers.
+        CHECK(flat("video/mp4", std::string("\0\0\0\x20" "ftypisom\0\0\2\0isomiso2", 24)).empty() && flat(p, std::string("\x20\0\0\0\1\0\0\0\2\0\0\0", 12)).empty());
     }
 
     // ExtraReadings: the query's lists stay when the body is refused, and all of them share one limit.
@@ -1918,6 +1979,8 @@ int main() {
         // Classic ASP: both decoded as in a query, '+' too (KB Q234016), each key of a dictionary after the split.
         ri.script = kScriptAsp;
         CHECK(uri("c%6Dd=un%69on+s%elect%u0041") == "/p.ashx?id=1&c%256Dd=un%2569on%2Bs%25elect%25u0041&c%6Dd=un%69on%20select%41");
+        CHECK(uri("c=1 UN ION+x%2By") == "/p.ashx?id=1&c=1%20UN%20ION%2Bx%252By&c=1UNION%20x%2By");
+        if (GetACP() == 1252 || GetACP() == 65001) CHECK(uri("c=1%u02BCor") == "/p.ashx?id=1&c=1%25u02BCor&c=1%27or");
         CHECK(uri("p=a=x%26y&b=1+2") == "/p.ashx?id=1&p=a%3Dx%2526y%26b%3D1%2B2&p=a%3Dx%26y%26b%3D1%202&p=x%26y&p=1%202");
         ri.script = kScriptNet;
         // Session and tracking cookies stay cookies (CRS 943120 blocks an argument named JSESSIONID); joined ones as before.
