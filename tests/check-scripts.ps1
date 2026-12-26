@@ -326,11 +326,12 @@ else { $fail++; "FAIL install.ps1 hub task swap: $($got -join ';')" }
 # Cmdlets of modules not loaded yet are looked up on PATH, then in the module folders: both scripts and the hub script set
 # both to Windows' own before any command, and no param default runs a command.
 $pathLine = "`$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'"
-$modLine = "`$env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'"
+$modLine = "`$env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'"  # the hub script: Windows PowerShell only
+$scriptModLine = "`$env:PSModulePath = `$PSHOME + '\Modules;' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'"
 foreach ($s in 'install.ps1', 'uninstall.ps1') {
     $sAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root "scripts\$s"), [ref]$null, [ref]$null)
     $defaultCmds = @(if ($sAst.ParamBlock) { $sAst.ParamBlock.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) })
-    if ($sAst.EndBlock.Statements[0].Extent.Text -ceq $pathLine -and $sAst.EndBlock.Statements[1].Extent.Text -ceq $modLine -and -not $defaultCmds) { "ok   $s sets a System32-only PATH and module path before any command" }
+    if ($sAst.EndBlock.Statements[0].Extent.Text -ceq $pathLine -and $sAst.EndBlock.Statements[1].Extent.Text -ceq $scriptModLine -and -not $defaultCmds) { "ok   $s sets a System32-only PATH and module path before any command" }
     else { $fail++; "FAIL $s must set `$env:Path and then `$env:PSModulePath to the system folders as its first statements, with no command in a param default" }
     # Commands inside cmd /c strings: only reg.exe and cscli, both by full path.
     $badCmd = @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.Extent.Text -match '^& \$CmdExe ' }, $true) |

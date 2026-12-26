@@ -45,8 +45,8 @@ if ($clLines.Count -ge 3 -and -not ($clLines | Where-Object { $_.Value -notmatch
 else { $fail++; 'FAIL a cl line in build.cmd does not start with cl %CFLAGS%, there are fewer than three, or build.cmd uses !CFLAGS' }
 # cl also takes options from inherited CL and _CL_ variables (a workflow's env, say), so both are cleared before the first compile.
 $beforeCl = if ($clLines) { $buildCmd.Substring(0, $clLines[0].Index) } else { '' }
-if ($beforeCl -match '(?m)^set "CL="\r?$' -and $beforeCl -match '(?m)^set "_CL_="\r?$') { 'ok   build.cmd clears CL and _CL_ before the first compile' }
-else { $fail++; 'FAIL build.cmd does not clear CL and _CL_ before the first compile' }
+if ($beforeCl -match '(?m)^set "CL="\r?$' -and $beforeCl -match '(?m)^set "_CL_="\r?$' -and $beforeCl -match '(?m)^set "LINK="\r?$' -and $beforeCl -match '(?m)^set "_LINK_="\r?$') { 'ok   build.cmd clears CL, _CL_, LINK and _LINK_ before the first compile' }
+else { $fail++; 'FAIL build.cmd does not clear CL, _CL_, LINK and _LINK_ before the first compile' }
 # Anchored to the x64 block: its body lines are indented and its closing ')' is not.
 if ($buildCmd -match '(?m)^if "%1"=="x64" \((\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+set CFLAGS=%CFLAGS%[^\r\n]*[ \t]/guard:ehcont[ \t]*\r?$') { 'ok   build.cmd adds /guard:ehcont to x64 CFLAGS' }
 else { $fail++; 'FAIL build.cmd x64 CFLAGS lack /guard:ehcont' }

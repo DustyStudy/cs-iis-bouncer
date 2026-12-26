@@ -53,9 +53,10 @@ param(
 )
 # First, before any command: PowerShell looks up a cmdlet whose module is not loaded yet (Split-Path, Get-Service...)
 # on PATH before autoloading it, so a user-writable folder on the machine PATH would run its Split-Path.cmd as SYSTEM.
-# The same for a user-writable module folder listed before Windows' own.
+# The same for a user-writable module folder listed before Windows' own. $PSHOME first: without its own modules
+# PowerShell 7 takes Windows PowerShell's through proxy modules that it writes to TEMP and runs.
 $env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
-$env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'
+$env:PSModulePath = $PSHOME + '\Modules;' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'
 $ErrorActionPreference = 'Stop'
 # A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
