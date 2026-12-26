@@ -31,7 +31,7 @@ Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `ap
 | `/core/home/json`, `/core/home/form`, `/core/min`, `/core/hash` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
 | `/mvc5/home/json` | CsMvc5 (x64, .NET 4) | classic MVC 5 (App_Code compiled at runtime) |
 
-`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 40) against
+`run-tests.ps1` (copied to `C:\cs-proof\run-tests.ps1`) runs the live tests (blocks 0 to 41) against
 `http://localhost` on the instance, including the tests that change the bouncer config, the AppSec
 body-size action, http.sys limits (test 22; `-Skip431` skips it) or stop CrowdSec, and restores all of
 them at the end. It prints a PASS/FAIL/OBSERVE/SKIP table with the bouncer event per test and writes the
@@ -54,6 +54,10 @@ about, so its rows test the module alone:
 | 40j | UTF-16 JSON sent as binary data: one call has the value the page reads |
 | 40k | classic ASP reads `%uFF07` as `'`, `%uFF1C` as `<`, `%uFF53` as `s` and a lone surrogate (`%uD83D`) as `?`, in a cookie and a form (on a server whose ANSI code page is 1252), and AppSec gets those values |
 | 40l | classic ASP drops raw spaces, tabs and line breaks inside a cookie and form value (`UN` CRLF `ION` is `UNION`), and AppSec gets the joined words |
+| 40m | `Content-Type: text/plain; application/x-www-form-urlencoded` to classic ASP: 403 (reason `body_type`), and in `log_only` the page reads the form (`Request.Form`) |
+
+Row 41 sends a HEAD that gets 403 and a GET on the same connection, one right behind the other: the second answer starts
+with its own status line (200), not with the text of the 403.
 
 `custom/cs-proof` turns off CRS rule 920420, which refuses content types outside a short list, `text/plain` among them:
 with it these tests would only show that rule. A server with the CRS as it comes blocks such requests.

@@ -349,6 +349,13 @@ int main() {
     CHECK(!AmbiguousBodyType("application /x-www-form-urlencoded"));
     CHECK(!AmbiguousBodyType("application/x-www-form-urlencodedx"));
     CHECK(!AmbiguousBodyType("text/html"));
+    // asp.dll looks for the form type anywhere in the lower-cased header.
+    for (const char* ct : {"text/plain; application/x-www-form-urlencoded", "text/plain, Application/X-WWW-Form-Urlencoded", "xapplication/x-www-form-urlencoded",
+                           "multipart/form-data; boundary=\"application/x-www-form-urlencoded\"", "application/json; x=application/x-www-form-urlencoded"})
+        CHECK(AmbiguousBodyType(ct, kScriptAsp) && AmbiguousBodyType(ct, kScriptAsp | kScriptNet) && !AmbiguousBodyType(ct, kScriptPhp | kScriptNet));
+    for (const char* ct : {"", "text/plain", "application/x-www-form-urlencoded; charset=utf-8", " Application/X-WWW-Form-Urlencoded", "application /x-www-form-urlencoded",
+                           "multipart/form-data; boundary=x", "application/json"})
+        CHECK(!AmbiguousBodyType(ct, kScriptAsp));
     CHECK(UnsafeMultipart("multipart/form-data+json; boundary=b", "--b--", false));  // already refused
 
     // Verdicts.
@@ -594,6 +601,13 @@ int main() {
         CHECK(script("id=1+UN\r\nION+SEL\tECT+p w&x=%\n41", kScriptAsp) == "id=1+UN\r\nION+SEL\tECT+p w&x=%25\n41&id=1+UNION+SELECT+pw&x=41");
         CHECK(script("id=UN\r\nION", kScriptPhp | kScriptNet) == "id=UN\r\nION" && script("id=a+b%20c%0D%0Ad", kScriptAsp) == "id=a+b%20c%0D%0Ad");
         if (GetACP() == 1252 || GetACP() == 65001) CHECK(script("id=1%uFF07", kScriptAsp) == "id=1%EF%BC%87&id=1%27" && script("id=1%uFF07", kScriptPhp) == "id=1%EF%BC%87");
+        // Classic ASP cuts a name and a value at a decoded NUL; names equal after that are joined.
+        CHECK(script("cmd%00x=pay&b=1%002", kScriptAsp) == "cmd%00x=pay&b=1%002&cmd=pay&b=1" && script("cmd%u0000x=a=%00b=c", kScriptAsp) == "cmd%00x=a=%00b=c&cmd=a=");
+        CHECK(script("tok=saml2%u0000z&b=%002&c=3", kScriptAsp) == "tok=saml2%00z&b=%002&c=3&tok=saml2&b=" && script("tok=saml2%00z", 0) == "tok=saml2%00z");
+        // Only '=' ends a name there, so a cut one goes on over '&'.
+        CHECK(script("a=1&cmd%00&x=pay&b=2", kScriptAsp) == "a=1&cmd%00&x=pay&b=2&cmd=pay" && script("cmd%u0000&x&y=pay", kScriptAsp) == "cmd%00&x&y=pay&=cmd%00,x&cmd=pay");
+        CHECK(script("cmd%00&x", kScriptAsp) == "cmd%00&x&=cmd%00,x&cmd" && script("a=1%00&x=2", kScriptAsp) == "a=1%00&x=2&a=1");
+        CHECK(script("id%00x=un&id%00y=ion", kScriptAsp) == "id%00x=un&id%00y=ion&id=un&id=ion&id=un,ion" && script("cmd%00x=pay", 0) == "cmd%00x=pay");
         // Classic ASP reads no multipart form: the text of its fields goes to AppSec once.
         const char* const fields = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nun ion\r\n--b--\r\n";
         std::string parts;
@@ -1434,7 +1448,10 @@ int main() {
         CHECK(joins("<r><q><a><b><c>sam</c><d>l2</d></b></a></q></r>", "<t>saml2</t>"));  // once for a chain of wrappers
         // What two pieces make together must not break the copy: "]]>", a reference.
         CHECK(joins("<q>]]<x/>>saml2</q>", "<t>]]&gt;saml2</t>") && joins("<q>&<x/>#0;</q>", "<t>&amp;#0;</t>"));
-        CHECK(joins("<q>&lt;a &amp;<x/>&#x3c;&quot;&apos;&#39;&eacute;&#xe9;\xC3\xA9</q>", "<t>&lt;a &amp;&lt;\"''&amp;eacute;&#233;\xC3\xA9</t>"));
+        CHECK(joins("<q>&lt;a &amp;<x/>&#x3c;&quot;&apos;&#39;&eacute;&#xe9;\xC3\xA9</q>", "<t>&lt;a &amp;&lt;\"''&amp;eacute;&#233;\xC3\xA9</t><t>&lt;\"''&#233;\xC3\xA9</t><t>&lt;a &amp;&lt;\"''&#233;\xC3\xA9</t>"));
+        // An XmlTextReader loop over the text nodes leaves out every reference to an entity; other elements are not repeated.
+        CHECK(joins("<q>un&x;ion sel&x;ect</q>", "<t>union select</t>") && joins("<r><a>b</a><q>saml2&x;</q></r>", "<t>bsaml2&amp;x;</t><t>saml2</t><t>bsaml2</t>"));
+        CHECK(joins("<q>UNION&x; &x;SELECT</q>", "<t>UNIONSELECT</t><t>UNION SELECT</t>") && xcopy("<q a='un&x;ion'>a &amp; b &#38; &lt;</q>").empty());
         CHECK(joins("<?xml version=\"1.0\"?><q a='>'>sam<x b=\"/>\"/>l2</q>", "<t>saml2</t>"));
         // One piece of text: nothing to add. Another type, or a body AppSec cannot parse: no copy.
         CHECK(xcopy("<a><b x='1'>text</b>\n</a>").empty() && xcopy("<a/>").empty() && xcopy("<a>x<!--c--></a>\n").empty());
@@ -1535,7 +1552,7 @@ int main() {
         // Nothing a body holds is copied as it is: "]]>" over a comment, forbidden characters, broken UTF-8.
         CHECK(extra(p, "<a>]]<!--x-->>saml2</a>") == "<t>]]&gt;saml2</t>");
         CHECK(extra(p, "<a b='\x01&#0;'>&#xFFFE;\xE9s</b>") == "<t v=\"\xEF\xBF\xBD\xEF\xBF\xBD\"/><t>\xEF\xBF\xBD\xEF\xBF\xBDs</t>");
-        CHECK(extra(p, "<a>&x; & &lt;</b>") == "<t>&amp;x; &amp; &lt;</t>");
+        CHECK(extra(p, "<a>&x; & &lt;</b>") == "<t>&amp;x; &amp; &lt;</t><t> &amp; &lt;</t>");
         // Entities: markup in one, a quote that ends no attribute, the first declaration, the blank between two.
         CHECK(Has(extra(p, "<!DOCTYPE r [<!ENTITY a '<x y=\"pay\">sam</x>'>]><r>&a;l2</r>"), "<t v=\"pay\"/>"));
         CHECK(Has(extra(p, "<!DOCTYPE r [<!ENTITY a '\" '>]><r x=\"&a;saml2\"/>"), "<t v=\"&quot; saml2\"/>"));
@@ -1552,7 +1569,12 @@ int main() {
             const std::string both = extra(p, "<!DOCTYPE q " + std::string(dtd) + ">" + split);
             CHECK(Has(both, "<t>UNION SELECT whoami</t>") && Has(both, "<t v=\"xy\"/>"));
         }
-        CHECK(Has(extra(p, "<!DOCTYPE q [<!ENTITY f 'g'>]>" + split), "<t>UNI&amp;e;ON SEL&amp;e;ECT who&amp;e;ami</t>"));  // every reader refuses this one
+        CHECK(Has(extra(p, "<!DOCTYPE q [<!ENTITY f 'g'>]>" + split), "<t>UNI&amp;e;ON SEL&amp;e;ECT who&amp;e;ami</t>"));
+        // XmlTextReader gives a node for any reference, declared or not, and checks nothing.
+        for (const char* dtd : {"", "<!DOCTYPE q>", "<!DOCTYPE q [<!ENTITY f 'g'>]>", "<!DOCTYPE q [<!ENTITY e 'zz'>]>", "<!DOCTYPE q [<!-- ]> --><!ENTITY e 'zz'>]>",
+                                "<!DOCTYPE q [<!ENTITY e 'zz'><!ATTLIST q xml:space (default|preserve) 'preserve'>]>", "<!DOCTYPE q [<!ENTITY e '<b>&f;</b>'>]>"})
+            CHECK(Has(extra("application/octet-stream", dtd + split + "<!-- -->"), "<t>UNION SELECT whoami</t>"));
+        CHECK(Has(extra(p, "<!DOCTYPE q [<!ENTITY e 'zz'>]>" + split), "UNIzzON"));
         // Never as markup: "<!DOCTYPE" in a value is an attack to the CRS (941100), and every HTML page starts with it.
         CHECK(extra(p, "<!DOCTYPE html><html><body><p>O'Brien</p></body></html>") == "<t>O'Brien</t>");
         // What nothing in the document refers to: values of entities, parameter entities, external ids, notations.
@@ -1684,7 +1706,7 @@ int main() {
             CHECK((Has(all, "<t>bob") && Has(all, "MARK</t>")) || (Has(all, "<t><![CDATA[bob") && Has(all, "MARK]]></t>")));
         }
         // Linear time on what a scan could read again and again.
-        for (const char* unit : {"<", "<a>", "<a b=", "<!--", "<![CDATA[", "<!DOCTYPE [", "<!DOCTYPE r [<!ENTITY a '", "&", "<a>&a", "&#1", "</a>", "<a>x"}) {
+        for (const char* unit : {"<", "<a>", "<a b=", "<!--", "<![CDATA[", "<!DOCTYPE [", "<!DOCTYPE r [<!ENTITY a '", "&", "<a>&a", "<a>&a;", "x&a;", "&#1", "</a>", "<a>x"}) {
             std::string many = "<a>";
             while (many.size() < (1 << 20)) many += unit;
             CHECK(Seconds([&] { ExtraReadings(RequestInfo(), {}, many, false, 2 << 20, 0, &primary, &out); }) < 5);
@@ -1981,6 +2003,14 @@ int main() {
         CHECK(uri("c%6Dd=un%69on+s%elect%u0041") == "/p.ashx?id=1&c%256Dd=un%2569on%2Bs%25elect%25u0041&c%6Dd=un%69on%20select%41");
         CHECK(uri("c=1 UN ION+x%2By") == "/p.ashx?id=1&c=1%20UN%20ION%2Bx%252By&c=1UNION%20x%2By");
         if (GetACP() == 1252 || GetACP() == 65001) CHECK(uri("c=1%u02BCor") == "/p.ashx?id=1&c=1%25u02BCor&c=1%27or");
+        CHECK(uri("cmd%00x=pay%00z") == "/p.ashx?id=1&cmd%2500x=pay%2500z&cmd=pay" && uri("c%u0000d=1") == "/p.ashx?id=1&c%25u0000d=1&c=1");
+        CHECK(Has(uri("p%00q=a%00x=un&a%00y=ion"), "&p=un&p=ion&p=un,ion"));
+        CHECK(Has(uri("p=a=1%00=z&b=pay%00z"), "&p=a%3D1%26b%3Dpay&p=1&p=pay") && Has(uri("c=saml2%00&z"), "&c=saml2"));
+        ri.uri = "/p.asp?id%00x=pay";
+        CHECK(uri("") == "/p.asp?id%00x=pay&id=pay");
+        ri.uri = "/p.asp?id%00&y=pay&t=saml2%00z";
+        CHECK(uri("") == "/p.asp?id%00&y=pay&t=saml2%00z&id=pay&t=saml2");
+        ri.uri = "/p.ashx?id=1";
         CHECK(uri("p=a=x%26y&b=1+2") == "/p.ashx?id=1&p=a%3Dx%2526y%26b%3D1%2B2&p=a%3Dx%26y%26b%3D1%202&p=x%26y&p=1%202");
         ri.script = kScriptNet;
         // Session and tracking cookies stay cookies (CRS 943120 blocks an argument named JSESSIONID); joined ones as before.

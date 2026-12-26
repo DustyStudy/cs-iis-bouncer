@@ -134,7 +134,7 @@ void Run(uint8_t sel, std::string_view d) {
         if (elsewhere && !readings.empty()) abort();
         break;
     }
-    case kAmbiguousBodyType: AmbiguousBodyType(s); break;
+    case kAmbiguousBodyType: AmbiguousBodyType(s); AmbiguousBodyType(s, kScriptAsp); break;
     case kRepeatedArgs: RepeatedArgs(d); break;
     case kParamsArgs: {  // query NUL form NUL headers
         auto [query, rest] = Split(d, std::string_view("\0", 1));

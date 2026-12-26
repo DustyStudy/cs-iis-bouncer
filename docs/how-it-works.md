@@ -267,11 +267,14 @@ pair `ids.index=k` makes `k` an index. Where PHP runs, AppSec also gets the name
 
 - without stray `%` (`%S%E%LECT` is `SELECT`);
 - without raw spaces, tabs and line breaks (`UN` CRLF `ION` is `UNION`; `+`, `%20` and `%0A` stay);
+- with its name and its value each cut at the first decoded NUL (`cmd%00x=1%002` is `cmd=1`), in a cookie too. In a query
+  or form only `=` ends a name, so `cmd%00&x=1` is `cmd=1` as well;
 - with the ASCII character that Windows puts in place of a `%uXXXX` the code page does not have (`%uFF07` is `'`,
   `%uFF1C` is `<`, half of a surrogate pair such as `%uD83D` is `?`). The pair as sent, with the original
   character, goes to AppSec too.
 
-The last two come from reading the code of `asp.dll`; rows 40k and 40l of the live test check them.
+The last three come from reading the code of `asp.dll`. Rows 40k and 40l of the live test check them, but not the cut at
+a NUL, which has not been run on IIS.
 
 ### More than 1000 names
 
@@ -400,7 +403,9 @@ unusual names. The application gets the original body.
 
 `InnerText` and `XElement.Value` join the text of an element over its child elements (`<q>1' union <x/>select</q>`),
 while AppSec sees each piece alone. So AppSec gets the joined texts in front of the XML body, for the whole document and
-for each element with two or more pieces of text. An XML tag cut at `max_body_bytes` is completed in AppSec's copy, so
+for each element with two or more pieces of text. `XmlTextReader` gives a reference to an entity (`&x;`, declared or not) as a
+node of its own, so a loop that adds up the text nodes reads `un&x;ion` as `union`. AppSec gets text with such references
+once more without them. An XML tag cut at `max_body_bytes` is completed in AppSec's copy, so
 its attributes up to the cut are inspected.
 
 ### JSON or XML under another type
@@ -425,7 +430,8 @@ declared:
 - JSON in UTF-16 without a byte-order mark (exactly one of its first two bytes is NUL), or in UTF-32 (three of its first
   four, as Python's `json.loads` detects it), is converted to UTF-8 and then treated in the same way.
 - Other XML goes as a new document of its values, with internal entities expanded and references to external ones left out
-  (also to undeclared ones, when the DOCTYPE names an external DTD: libxml2 does so): attributes, texts joined over comments,
+  (also to undeclared ones, when the DOCTYPE names an external DTD: libxml2 does so), and text with any reference once more
+  without it, as an `XmlTextReader` loop [reads it](#json-and-xml-bodies): attributes, texts joined over comments,
   CDATA sections and child elements, and the quoted values of the DOCTYPE (entity values, attribute defaults, ids except
   the W3C's four for XHTML 1.0 and 1.1, which the CRS takes for an attack). A value over the [copy limit](#copy-limit)
   goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not UTF-8 as `?`).
@@ -476,10 +482,14 @@ type (say `vnd.api+json`) no longer see it.
 
 A request with a body whose `Content-Type` classic ASP.NET and ASP.NET Core read as different
 types is a detection (event reason `Content-Type is a different body type to classic ASP.NET and
-ASP.NET Core`), since AppSec can parse it only one way. Examples: a form to classic ASP.NET (which
+ASP.NET Core, or a form to classic ASP alone`), since AppSec can parse it only one way. Examples: a form to classic ASP.NET (which
 prefix-matches `application/x-www-form-urlencoded`) and JSON or XML to ASP.NET Core
 (`application/x-www-form-urlencoded+json`), or JSON to classic MVC and XML to ASP.NET Core
 (`application/json+xml`).
+
+Classic ASP fills `Request.Form` when `application/x-www-form-urlencoded` occurs anywhere in the `Content-Type`, in any
+case: `text/plain; application/x-www-form-urlencoded`, or a multipart boundary with that text. Where classic ASP runs, such
+a type that is not a form to AppSec too is the same detection. Row 40m of the live test checks it.
 
 ## Charsets
 
@@ -563,7 +573,7 @@ whole file is read first, then every matching line is applied in order.
 | `charset` | Charsets AppSec cannot read | A payload in that charset is invisible to AppSec. |
 | `multipart` | [Canonical multipart](#multipart-bodies) | AppSec may see other fields than the application. |
 | `encoding` | Compressed bodies | The body of any request that carries such a `Content-Encoding` header, compressed or not, gets no useful inspection. |
-| `body_type` | Types classic ASP.NET and ASP.NET Core read differently | AppSec reads the body one way only. |
+| `body_type` | Types classic ASP.NET, ASP.NET Core and classic ASP [read differently](#content-type-normalization) | AppSec reads the body one way only. |
 | `structured` | [JSON and XML AppSec cannot parse](#json-and-xml-bodies) | JSON and XML rules may see nothing. |
 | `form_copy` | [Copies over their limit](#copy-limit), cookies with too many arguments, more than 8 readings, and [values that pass their limits](#json-or-xml-under-another-type) | Those bodies go to AppSec as sent: joined values, added names and other readings of them, and the cookie arguments over the limit, are not inspected. |
 | `header` | Client-sent `X-Crowdsec-Appsec-*` headers | The application sees them; AppSec never does. |

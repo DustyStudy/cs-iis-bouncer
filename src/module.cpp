@@ -1068,8 +1068,8 @@ private:
         // fields from AppSec's rules: judged on the raw body (the form copy is for forms only).
         bool badStructure =
             !text.empty() && !allowed(csb::kCheckStructured) && csb::UnsafeStructuredBody(ct, text, bodyCut);
-        // A form or JSON to classic ASP.NET, JSON or XML to ASP.NET Core: AppSec can read it only one way.
-        bool badType = hasBody && !allowed(csb::kCheckBodyType) && csb::AmbiguousBodyType(ct);
+        // A form or JSON to classic ASP.NET, JSON or XML to ASP.NET Core, a form to classic ASP alone: AppSec can read it only one way.
+        bool badType = hasBody && !allowed(csb::kCheckBodyType) && csb::AmbiguousBodyType(ct, ri.script);
         // Client X-Crowdsec-Appsec-* headers never reach AppSec (they would spoof its inputs) but do reach the app.
         // Not part of the gate below: AppSec still inspects (and alerts on) the rest of the request.
         bool badHeader = !allowed(csb::kCheckHeader) && csb::SpoofedAppsecHeader(headers);
@@ -1217,7 +1217,7 @@ private:
                     {badCharset, "charset", ": charset AppSec cannot read (Content-Type, x-up-devcap-post-charset or body BOM/XML encoding)"},
                     {badMultipart, "multipart", ": multipart body not in canonical form"},
                     {badEncoding, "encoding", ": Content-Encoding AppSec cannot read"},
-                    {badType, "body_type", ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core"},
+                    {badType, "body_type", ": Content-Type is a different body type to classic ASP.NET and ASP.NET Core, or a form to classic ASP alone"},
                     {badStructure, "structured", ": JSON or XML body AppSec cannot parse"},
                     {badCopy, "form_copy", ": form copy for AppSec over its limit (2x max_body_bytes, within 10 MiB; 8 more readings), or a DOCTYPE with a parameter entity"},
                     {badLimit, "body_limit", ": body longer than max_body_bytes (body_limit_action: block)"},
