@@ -2,5 +2,5 @@
 #pragma once
 #define CSB_VERSION_MAJOR 0
 #define CSB_VERSION_MINOR 5
-#define CSB_VERSION_PATCH 1
-#define CSB_VERSION "0.5.1"
+#define CSB_VERSION_PATCH 2
+#define CSB_VERSION "0.5.2"

@@ -72,6 +72,12 @@ by hand on the AWS proof stack. Results of the manual runs are below.
 
 ## Live test results
 
+### v0.5.2 on Windows Server 2022 and 2025 runners (2026-12-26)
+
+The same test as for v0.5.1: 214 PASS, 0 FAIL on each
+([PR 56](https://github.com/DustyStudy/cs-iis-bouncer/pull/56)). The fixes in v0.5.2 have unit and script tests, but
+no rows of their own in this test.
+
 ### v0.5.1 on Windows Server 2022 and 2025 runners (2026-12-26)
 
 The same test with the rows added since v0.5.0 (classic ASP's decoding and form types, a blocked `HEAD`): 214 PASS,

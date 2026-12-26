@@ -11,7 +11,7 @@ A free, open-source [CrowdSec AppSec](https://docs.crowdsec.net/docs/appsec/intr
 component for IIS. It gives IIS and classic ASP.NET (.NET Framework) servers that have no WAF in
 front of them CrowdSec's virtual-patching rules.
 
-**Status: v0.5.1.** Security-reviewed. Every PR that changes the module, scripts or test kit runs the live
+**Status: v0.5.2.** Security-reviewed. Every PR that changes the module, scripts or test kit runs the live
 IIS + CrowdSec test on Windows Server 2022 and 2025. [Test results](docs/testing.md#live-test-results) say what was
 not measured. Read the [Limits](#limits) before you rely on it.
 
@@ -369,6 +369,22 @@ one. Script checks, binary hardening checks, fuzzing, CI and live test results a
 `PATH`. In Claude Code cloud sessions a Stop hook (`.claude/settings.json`) runs it before Claude ends
 a turn. The build and every Windows check stay in CI. [REVIEW.md](REVIEW.md) says what code review
 treats as Important here.
+
+### What's new in v0.5.2
+
+Low-severity security fixes; upgrade from v0.5.1 by running the new `install.ps1`. If you block already, set
+`log_only: true` first.
+
+- AppSec gets more requests the way the application reads them: a JSON body cut at `max_body_bytes` inside a string,
+  a cookie value ending in `&` (System.Web), a query split at `;` (OWIN), and MVC index names written with `%u`.
+- A lock on the config file can no longer block the start of worker processes: the open ends after 10 s and the
+  registry copy applies.
+- The daily hub task no longer skips a CrowdSec restart for good when a run ends between the upgrade and the restart.
+  The first night after an install or upgrade restarts CrowdSec once.
+- The README release check now refuses when `gh` is not installed.
+
+**Now blocked in enforce mode**, where System.Web runs: a query with over 1000 `name=value` pairs, counted at both `&`
+and `;`.
 
 ### What's new in v0.5.1
 
