@@ -133,8 +133,9 @@ unsigned CallAppsec(HINTERNET connect, const std::wstring& path, bool secure, co
         return 0;
     }
     // Never follow a redirect (the API key would go with it); no automatic cookie handling (the client's
-    // own Cookie header is still forwarded for inspection); a 3xx is a failure.
-    DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    // own Cookie header is still forwarded for inspection); a 3xx is a failure. No automatic logon: whoever answers on
+    // AppSec's port could ask for one with a 401 and get the app pool's Windows identity.
+    DWORD features = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     DWORD answerMs = 30000;  // how long an abandoned call may wait for AppSec (measured: it ends after 33 s)
     DWORD_PTR context = reinterpret_cast<DWORD_PTR>(c);
     bool armed = false;

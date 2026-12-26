@@ -27,7 +27,7 @@ $fail = 0
 # /GS leaves no reliable PE marker (the static CRT always provides a Security Cookie), so check the build flags.
 $cflags = Select-String -Path (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Pattern '^set CFLAGS=' | Select-Object -First 1
 # The PE CFG/EHCONT markers come from the linker and the static CRT, so they stay set even when module.obj is compiled without /guard:cf.
-if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -match '(?<=\s)/Qspectre(?=\s)' -and $cflags.Line -match '(?<=\s)/guard:cf(?=\s)' -and $cflags.Line -notmatch '/GS-') { 'ok   build.cmd sets /GS /sdl /Qspectre /guard:cf' }
+if ($cflags -and $cflags.Line -match '(?<=\s)/GS(?=\s)' -and $cflags.Line -match '(?<=\s)/sdl(?=\s)' -and $cflags.Line -match '(?<=\s)/Qspectre(?=\s)' -and $cflags.Line -match '(?<=\s)/guard:cf(?=\s)' -and $cflags.Line -notmatch '[/-]GS-') { 'ok   build.cmd sets /GS /sdl /Qspectre /guard:cf' }
 else { $fail++; 'FAIL build.cmd CFLAGS lack /GS, /sdl, /Qspectre or /guard:cf, or set /GS-' }
 $buildCmd = Get-Content (Join-Path (Split-Path $PSScriptRoot) 'build.cmd') -Raw
 # The flag check above reads one line, so any other CFLAGS reset or %CFLAGS:x=y% substitution could drop flags unseen.
@@ -35,18 +35,32 @@ $resets = @([regex]::Matches($buildCmd, '(?im)^\s*set\s+"?CFLAGS=(?!%CFLAGS%\s)'
 if ($resets.Count -eq 1 -and $buildCmd -notmatch '(?i)%CFLAGS:') { 'ok   build.cmd sets CFLAGS once and only appends to it' }
 else { $fail++; 'FAIL build.cmd resets CFLAGS more than once or edits it with %CFLAGS:...%' }
 # The flags only count if every compile uses them unedited (delayed expansion !CFLAGS:x=! included).
-$clLines = @([regex]::Matches($buildCmd, '(?im)^\s*cl(\.exe)?\s[^\r\n]*'))
-if ($clLines.Count -ge 2 -and -not ($clLines | Where-Object { $_.Value -notmatch '^\s*cl(\.exe)?\s+%CFLAGS%\s' }) -and $buildCmd -notmatch '(?i)!CFLAGS') { 'ok   every cl line starts with %CFLAGS%' }
-else { $fail++; 'FAIL a cl line in build.cmd does not start with %CFLAGS%, or build.cmd uses !CFLAGS' }
+# cl is looked for anywhere on a line, so "if ... cl", "call cl" or a path to it is refused too. Three compiles: the DLL and two tests.
+$clLine = '(?im)^(?!\s*rem\b)[^\r\n]*?\bcl(\.exe)?"?\s[^\r\n]*'
+foreach ($bad in 'if defined OUT cl /LD x', 'call cl /LD x', '"%VC%\bin\cl.exe" /LD x', '%VC%cl.exe /LD x', 'echo x&cl /LD x') {
+    if ($bad -notmatch $clLine) { $fail++; "FAIL the cl pattern misses: $bad" }
+}
+$clLines = @([regex]::Matches($buildCmd, $clLine))
+if ($clLines.Count -ge 3 -and -not ($clLines | Where-Object { $_.Value -notmatch '^\s*cl(\.exe)?\s+%CFLAGS%\s' }) -and $buildCmd -notmatch '(?i)!CFLAGS') { 'ok   every cl line starts with %CFLAGS%' }
+else { $fail++; 'FAIL a cl line in build.cmd does not start with cl %CFLAGS%, there are fewer than three, or build.cmd uses !CFLAGS' }
+# cl also takes options from inherited CL and _CL_ variables (a workflow's env, say), so both are cleared before the first compile.
+$beforeCl = if ($clLines) { $buildCmd.Substring(0, $clLines[0].Index) } else { '' }
+if ($beforeCl -match '(?m)^set "CL="\r?$' -and $beforeCl -match '(?m)^set "_CL_="\r?$') { 'ok   build.cmd clears CL and _CL_ before the first compile' }
+else { $fail++; 'FAIL build.cmd does not clear CL and _CL_ before the first compile' }
 # Anchored to the x64 block: its body lines are indented and its closing ')' is not.
 if ($buildCmd -match '(?m)^if "%1"=="x64" \((\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+set CFLAGS=%CFLAGS%[^\r\n]*[ \t]/guard:ehcont[ \t]*\r?$') { 'ok   build.cmd adds /guard:ehcont to x64 CFLAGS' }
 else { $fail++; 'FAIL build.cmd x64 CFLAGS lack /guard:ehcont' }
-# cl lets a later off flag win (on any set CFLAGS line), and source can opt functions out of /GS, CFG (image flags stay set) or /Qspectre, so look everywhere.
+# cl lets a later off flag win (with / or -, on any set CFLAGS line, from the CL and _CL_ variables or in an @ response file), and source can opt functions out of /GS, CFG (image flags stay set) or /Qspectre, so look everywhere.
 $root = Split-Path $PSScriptRoot
-$gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern '/GS-|/sdl-|/Qspectre-|/guard:cf-|/guard:ehcont-') +
+$optOut = '[/-](GS|sdl|Qspectre|guard:cf|guard:ehcont)-|\bset\s+/[ap]\s+"?_?CL_?=|\bset\s+"?_?CL_?=(?!"?\s*$)|(\bcl|CFLAGS=).*\s"?@'
+foreach ($bad in '/GS-', '-GS-', '-sdl-', '-Qspectre-', '-guard:cf-', '-guard:ehcont-', 'set CL=-GS', '@set _CL_=%X%', 'if defined X set "_CL_=%X%"', 'set /p CL=<f', '<f set /p _CL_=', 'cl %CFLAGS% @"f.rsp"', 'set CFLAGS=%CFLAGS% @f.rsp') {
+    if ($bad -notmatch $optOut) { $fail++; "FAIL the opt-out pattern misses: $bad" }
+}
+foreach ($good in 'set "CL="', 'set "_CL_="', '@echo off') { if ($good -match $optOut) { $fail++; "FAIL the opt-out pattern refuses: $good" } }
+$gsOff = @(Select-String -Path (Join-Path $root 'build.cmd') -Pattern $optOut) +
          @(Get-ChildItem (Join-Path $root 'src') -Recurse -File | Select-String -Pattern 'safebuffers|strict_gs_check\s*\(\s*(push\s*,\s*)?off|guard\s*\(\s*(nocf|ignore)|spectre\s*\(\s*nomitigation')
 if ($gsOff) { $fail++; $gsOff | ForEach-Object { "FAIL hardening opt-out: $($_.Path):$($_.LineNumber)" } }
-else { 'ok   no /GS-, /sdl-, /Qspectre-, /guard:cf-, /guard:ehcont-, safebuffers, strict_gs_check(off), guard(nocf|ignore) or spectre(nomitigation)' }
+else { 'ok   no /GS-, /sdl-, /Qspectre-, /guard:cf-, /guard:ehcont- (or with a dash), CL or _CL_ value, response file, safebuffers, strict_gs_check(off), guard(nocf|ignore) or spectre(nomitigation)' }
 
 # version.h is the one place the version is set: its string and numbers agree, and both DLLs carry it.
 $vh = Get-Content (Join-Path $root 'src\version.h') -Raw

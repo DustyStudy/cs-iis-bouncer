@@ -25,7 +25,7 @@ Test apps (`testapps/`, packed by `build-apps.ps1` into `testapps.zip`, with `ap
 |---|---|---|
 | `/x.aspx`, `/params.ashx`, `/Svc.asmx`, `/Svc.svc` | DefaultAppPool (x64, .NET 4) | WebForms page, IHttpHandler, ASMX, WCF webHttp |
 | `/hash.ashx`, `/sess.ashx`, `/x.lane`, `/dd/`, `/ee/` | DefaultAppPool | length and SHA-256 of the body; a page with session state; classic ASP under another extension and as a default document; a 404 page with ExecuteURL |
-| `/cookies.asp`, `/dcjson.ashx` | DefaultAppPool | classic ASP that prints its cookies as it reads them; a `DataContractJsonSerializer` handler, which also reads UTF-16 |
+| `/cookies.asp`, `/dcjson.ashx` | DefaultAppPool | classic ASP that prints its cookies and form fields as it reads them; a `DataContractJsonSerializer` handler, which also reads UTF-16 |
 | `/rw-begin/`, `/rw-auth/`, `/rw-hash/`, `/rw-sess/` | DefaultAppPool | an HTTP module that moves the rest of the path to `id=` of one of these pages (`RewritePath`) |
 | `/x86/...` (same files) | CsX86 (32-bit) | as above, for test 21 |
 | `/core/home/json`, `/core/home/form`, `/core/min`, `/core/hash` | CsCore (No Managed Code) | ASP.NET Core 10 MVC + minimal API, in-process |
@@ -52,6 +52,8 @@ about, so its rows test the module alone:
 | 40h | a 1 MiB upload that pauses for 3.5 s finishes while three other clients fill the read buffers; one of theirs gets 408, or the row fails |
 | 40i | AppSec answers 500: a GET with 12 KB of cookies passes, with event 1002 |
 | 40j | UTF-16 JSON sent as binary data: one call has the value the page reads |
+| 40k | classic ASP reads `%uFF07` as `'`, `%uFF1C` as `<`, `%uFF53` as `s` and a lone surrogate (`%uD83D`) as `?`, in a cookie and a form (on a server whose ANSI code page is 1252), and AppSec gets those values |
+| 40l | classic ASP drops raw spaces, tabs and line breaks inside a cookie and form value (`UN` CRLF `ION` is `UNION`), and AppSec gets the joined words |
 
 `custom/cs-proof` turns off CRS rule 920420, which refuses content types outside a short list, `text/plain` among them:
 with it these tests would only show that rule. A server with the CRS as it comes blocks such requests.

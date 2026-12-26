@@ -73,8 +73,9 @@ tests so far, is in [Testing](testing.md#live-test-results).
   [copy limit](how-it-works.md#copy-limit) (131,072 bytes by default, after escaping) is shown as text, so a rule that
   looks only at attributes misses it.
   What an external DTD or entity adds is never inspected: fetching it would be a request to a URL the client chose.
-  Rules see that URL. Let the application refuse DTDs, and let a handler that reads the raw body accept only
-  `application/json` or `application/xml`.
+  Rules see that URL, and the text around a reference to it joined, as a parser reads it that does not fetch it. Let
+  the application refuse DTDs, and let a handler that reads the raw body accept only `application/json` or
+  `application/xml`.
 - **Other body formats** (MessagePack, protobuf, YAML, CSV, plain text and so on) reach AppSec as raw bytes: it has no
   parser for them, and most CRS rules look only at arguments.
 - **Long XML text:** AppSec gets the text of each element [joined over its child elements](how-it-works.md#json-and-xml-bodies),
@@ -87,6 +88,11 @@ tests so far, is in [Testing](testing.md#live-test-results).
   reverse proxy to a PHP server, is not recognised: nothing in IIS says what it is. Whether a default document (`/`
   that runs `index.php`) is recognised is not tested yet; link to the script by its name, or write rules that do not
   depend on such names.
+- **Classic ASP with another code page.** Classic ASP turns `%uXXXX` into the page's code page, and Windows then replaces
+  many characters with similar ASCII ones (`%uFF07`, a fullwidth apostrophe, becomes `'`). AppSec also gets the value as
+  the server's ANSI code page makes it (1252 when that is UTF-8). A site that sets another one (`codePage` in IIS,
+  `@CODEPAGE`, `Session.CodePage`) can read a few characters differently, and a rule can miss those. A UTF-8 page replaces
+  none.
 - **Cookies:** ASP.NET Core URL-decodes cookie values (`a=%3Cx%3E` reads as `<x>`), AppSec gets them as sent. CRS and
   the hub's cookie rules decode first; a custom rule keyed to a cookie needs a `urldecode` transform. Known session and
   tracking cookies (`ASP.NET_SessionId`, `PHPSESSID`, `_ga` and so on) are not shown to AppSec as arguments, because
@@ -226,6 +232,8 @@ about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; low
 - Go `mime/multipart`, Ruby `Net::HTTP` and Python `urllib3`/`requests` when a name contains `"` or `\` (they escape it
   with a backslash, which System.Web reads differently).
 - Apache HttpClient text parts with non-ASCII text in its default `ISO-8859-1` charset.
+- A client that sends a field name with an apostrophe without quotes (`name=it's`), such as .NET `HttpClient`: PHP reads `'`
+  as a quote there. Browsers and curl quote names. An apostrophe in a file name is fine.
 
 ### JSON and XML senders
 

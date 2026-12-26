@@ -128,7 +128,10 @@ std::string BuildAppsecHeaders(const RequestInfo& r, const Headers& original, co
 // "%uXXXX" (a UTF-16 unit or surrogate pair, as ASP.NET decodes it) becomes the %XX-encoded UTF-8
 // bytes, any other stray '%' becomes "%25", and '#' becomes "%23" (unless escapeHash is false, as for
 // a form body, which ASP.NET's Request.Form decodes the same way, %uXXXX included).
-std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true);
+// aspCodePage: not 0 for classic ASP's reading. asp.dll drops a stray '%' and raw whitespace (not '+' or %20), and converts
+// a %uXXXX to that code page with Windows' best fit: one that gives an ASCII character (U+FF07 a quote) goes as that,
+// and each surrogate, lone or in a pair, as '?'.
+std::string EscapeStrayPercent(std::string_view uri, bool escapeHash = true, unsigned aspCodePage = 0);
 
 // True when Content-Type makes ASP.NET parse the body as a form (Request.Form).
 bool IsFormUrlencoded(const std::string& contentType);
@@ -148,7 +151,7 @@ std::string ParamsArgs(std::string_view query, std::string_view form, const Head
 
 // The copy of a form body AppSec inspects: the body through EscapeStrayPercent (no '#' escape), its RepeatedArgs, the
 // ParamsArgs of its names (query: the raw query string), and the other names ASP.NET Core and MVC bind and, for script
-// (ScriptOf the cooked path), PHP's and classic ASP's reading of a stray '%'. When all that takes it over AppSec's limit of
+// (ScriptOf the cooked path), PHP's names and classic ASP's decoding. When all that takes it over AppSec's limit of
 // 1000 arguments or over limit, rest gets the form once more for each reading that did not fit, every name replaced by the
 // one read so. False, out untouched, when the body alone or one of those is over limit, or there are too many (or no rest).
 bool FormCopy(std::string_view body, std::string_view query, const Headers& headers, size_t limit, std::string* out,
@@ -186,8 +189,8 @@ bool XmlCopy(const std::string& contentType, std::string_view body, bool truncat
 // - what did not fit into the primary call's query and copy;
 // - a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy;
 // - any other body that starts as JSON under a type AppSec does not parse, a cut one and a form too: its values, as flat
-//   JSON documents of at most 1000 (lenient JSON, or over 1000 values), read as UTF-16 too when it starts as that;
-// - one that starts as XML: a document of all its values, with internal entities expanded and text joined as .NET's readers do,
+//   JSON documents of at most 1000 (lenient JSON, or over 1000 values), read as UTF-16 and UTF-32 too when it starts as that;
+// - one that starts as XML: a document of all its values, with internal entities expanded, others left out, and text joined as .NET's readers do,
 //   and of its DOCTYPE the quoted values.
 // False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body, 16x for JSON; the
 // cookies' arguments what kMaxReadings calls hold), or a DOCTYPE uses a parameter entity. Then copy is empty and out has the
@@ -243,7 +246,7 @@ bool UnsafeDevcapCharset(const Headers& headers);
 // more there): URL libraries send it whatever the body's charset. Pass contentType only for a request with a body.
 bool UnsafeAscii(const std::string& contentType, const Headers& headers, std::string_view body, std::string_view query);
 
-// True when the inspected body starts with a UTF-16/UTF-32 byte-order mark or XML's UTF-16/UTF-32
+// True when the inspected body starts with a UTF-16/UTF-32 byte-order mark or XML's UTF-16/UTF-32/EBCDIC
 // auto-detect pattern ("<\0?\0"...), or with an XML declaration whose encoding= is outside the
 // UnsafeBodyCharset list (or unreadable): .NET's StreamReader and XmlReader decode such a body with no
 // charset in Content-Type, AppSec reads raw bytes. A UTF-8 byte-order mark is fine; us-ascii with a byte >= 0x80 is not.
@@ -264,8 +267,8 @@ bool SpoofedAppsecHeader(const Headers& headers);
 // starts with "--B" CRLF; "--B" occurs only right after CRLF and is followed by CRLF or "--"; part headers
 // are CRLF lines (at most 8 KB) with exactly one Content-Disposition "form-data; name=N" (optionally
 // "; filename=F", then "; filename*=utf-8''F"; N and F quoted or tokens, no backslash or control byte, no
-// quoted value ending in a byte >= 0x80, N not empty, without '=' and nothing ASP.NET trims, F without
-// "=?"), at most one Content-Type with no parameter but charset utf-8, us-ascii or iso-8859-1, at most one
+// quoted value ending in a byte >= 0x80, N not empty, without '=' and nothing ASP.NET trims, and if a token
+// without a single quote, F without "=?"), at most one Content-Type with no parameter but charset utf-8, us-ascii or iso-8859-1, at most one
 // Content-Length (digits) and one Content-Transfer-Encoding (8bit or binary); no form field starts with a
 // byte-order mark or, under us-ascii/iso-8859-1, has a non-ASCII byte; nothing but one CRLF follows the
 // close. body is the inspected part of the body; truncated means it is only a prefix (no close needed).

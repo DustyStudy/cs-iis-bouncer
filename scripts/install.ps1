@@ -53,7 +53,9 @@ param(
 )
 # First, before any command: PowerShell looks up a cmdlet whose module is not loaded yet (Split-Path, Get-Service...)
 # on PATH before autoloading it, so a user-writable folder on the machine PATH would run its Split-Path.cmd as SYSTEM.
+# The same for a user-writable module folder listed before Windows' own.
 $env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
+$env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'
 $ErrorActionPreference = 'Stop'
 # A 32-bit host (Intune's default) sees Program Files (x86) and a System32 redirected to SysWOW64.
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
@@ -285,15 +287,16 @@ function Lock-CrowdsecFolder([string]$Root) {
 # What someone other than Administrators, SYSTEM or TrustedInstaller owns or can change of CrowdSec's folder itself and in the folders below
 # that cscli and crowdsec take settings, rules, lists and programs from (config.yaml.local can move the hub and data folders, say). Not in
 # bouncers and log, where other products may keep files of their own. The hub script gets this function too.
+# $LogFolder: only the log folder itself, not what is in it. CrowdSec writes there but takes nothing from it: a warning, not a stop.
 # Each comes with the command that fixes it, for PowerShell.
 # $Locked: also who may add files. Without the lock every user may, by default: then only the owner of an added file tells.
-# shortcut: folders moved with config_paths only get a warning; read config_paths here if installs move them.
-function Get-UntrustedItem([string]$Root, [bool]$Locked) {
+# shortcut: folders moved with config_paths or log_dir only get a warning; read those settings here if installs move them.
+function Get-UntrustedItem([string]$Root, [bool]$Locked, [switch]$LogFolder) {
     $trusted = 'S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
     if (-not (Get-Item -LiteralPath $Root -Force -ErrorAction SilentlyContinue)) { return }
     # In a shell at IIS:\ or HKLM:\ the cmdlets below would look for \\?\ paths there; naming the provider does not help Get-Acl in 5.1.
-    if ((Get-Location).Provider.Name -ne 'FileSystem') { Push-Location -LiteralPath $Root.Substring(0, 3); try { return Get-UntrustedItem $Root $Locked } finally { Pop-Location } }
-    # A CrowdSec service with an account of its own has to write its database: trusted in data only, since cscli runs as SYSTEM with the rest.
+    if ((Get-Location).Provider.Name -ne 'FileSystem') { Push-Location -LiteralPath $Root.Substring(0, 3); try { return Get-UntrustedItem $Root $Locked -LogFolder:$LogFolder } finally { Pop-Location } }
+    # A CrowdSec service with an account of its own has to write its database and logs: trusted in data and on the log folder only, since cscli runs as SYSTEM with the rest.
     $svcSid = $null
     try {
         $svc = (Get-CimInstance Win32_Service -Filter "Name='crowdsec'" -ErrorAction Stop).StartName
@@ -305,7 +308,7 @@ function Get-UntrustedItem([string]$Root, [bool]$Locked) {
     $hidden = '[\p{C}\p{Zl}\p{Zp}]'  # line separators, control characters and the like, which would change how a name looks in the list
     $todo = New-Object Collections.Stack
     $listed = New-Object 'Collections.Generic.Dictionary[string,object]'  # not @{}, which ignores case and, in 5.1, characters a user can put into a name
-    foreach ($r in @($Root) + $dirs) { if (Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue) { $todo.Push((Get-Item -LiteralPath "\\?\$r" -Force -ErrorAction Stop)) } }
+    foreach ($r in $(if ($LogFolder) { "$Root\log" } else { @($Root) + $dirs })) { if (Get-Item -LiteralPath $r -Force -ErrorAction SilentlyContinue) { $todo.Push((Get-Item -LiteralPath "\\?\$r" -Force -ErrorAction Stop)) } }
     while ($todo.Count) {
         $i = $todo.Pop()
         $p = $i.FullName
@@ -316,12 +319,13 @@ function Get-UntrustedItem([string]$Root, [bool]$Locked) {
         $link = $i.Attributes -band [IO.FileAttributes]::ReparsePoint
         $delete = "[IO.$(if ($i.PSIsContainer) { 'Directory' } else { 'File' })]::Delete($q)"
         # Never a new owner for a link: it would then be followed to where its creator pointed it.
-        $fix = if ($link) { $delete } else { "icacls $q /setowner *S-1-5-32-544" }
+        # The log folder is made anew: a service with its own account may not do that.
+        $fix = if ($link -and $LogFolder) { "$delete; `$null = [IO.Directory]::CreateDirectory($q)" } elseif ($link) { $delete } else { "icacls $q /setowner *S-1-5-32-544" }
         # The service keeps its right to write its data (and log), whatever else the command takes away.
         $inherit = if ($i.PSIsContainer) { '(OI)(CI)' }
         $inData = "$p\".StartsWith("$base\data\", [StringComparison]::OrdinalIgnoreCase)
         $ok = $trusted
-        if ($svcSid -and $inData) { $ok += $svcSid; if (-not $link) { $fix += "; icacls $q /grant '*${svcSid}:${inherit}M'" } }
+        if ($svcSid -and ($inData -or $LogFolder)) { $ok += $svcSid; if (-not $link -or $LogFolder) { $fix += "; icacls $q /grant '*${svcSid}:${inherit}M'" } }
         elseif ($svcSid -and $p -eq $base) { foreach ($d in 'data', 'log') { $fix += "; icacls $($q.TrimEnd("'"))\$d' /grant '*${svcSid}:(OI)(CI)M'" } }
         try {
             # Whoever owns it: a user who may write to an empty folder can make it a junction, and its owner stays. CrowdSec's own links lead into these folders.
@@ -332,19 +336,21 @@ function Get-UntrustedItem([string]$Root, [bool]$Locked) {
                 $to = $to -replace '\\\.(?=\\|$)', ''
                 for ($dots = [regex]'\\[^\\]+\\\.\.(?=\\|$)'; $dots.IsMatch($to)) { $to = $dots.Replace($to, '', 1) }
                 # Into data only from data when the service's account can write there: cscli would read as SYSTEM what that account chose.
-                $in = @($dirs | Where-Object { ($_ -ne "$Root\data" -or $inData -or -not $svcSid) -and "$to\".StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) })
+                # The log folder may lead nowhere: what CrowdSec writes and deletes in it would hit the other folder.
+                $in = @($dirs | Where-Object { -not $LogFolder -and ($_ -ne "$Root\data" -or $inData -or -not $svcSid) -and "$to\".StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) })
                 # A target may hold any text, line breaks and quotes too, and an administrator runs what this message says.
-                if (-not $in) { "$n (a link that leads to '$($to -replace '[^\w\\:. ~(){}$-]', '?' -replace '^(.{200}).+', '$1...')', out of the folders trusted here; to keep a folder elsewhere, name it under config_paths in CrowdSec's config.yaml)`n    $fix"; continue }
+                if (-not $in) { "$n (a link that leads to '$($to -replace '[^\w\\:. ~(){}$-]', '?' -replace '^(.{200}).+', '$1...')', out of the folders trusted here; to keep a folder elsewhere, name it $(if ($LogFolder) { 'as log_dir under common' } else { 'under config_paths' }) in CrowdSec's config.yaml)`n    $fix"; continue }
             }
-            # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, once locked also add file and folder. Files: also write and append.
-            $mask = if (-not $i.PSIsContainer) { 0x500D0006L } elseif ($Locked) { 0x500D0046L } else { 0x500D0040L }
+            # Folders: delete child, delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL/WRITE, once locked also add file and folder, and write
+            # attributes (enough to make an empty folder a junction). Files: also write and append.
+            $mask = if (-not $i.PSIsContainer) { 0x500D0006L } elseif ($Locked) { 0x500D0146L } else { 0x500D0040L }
             $acl = Get-Acl -LiteralPath $p  # of a link: the link's own
             $who = @(@($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) + @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
                 if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -ne 'S-1-3-0' -and ([int64]$r.FileSystemRights -band $mask)) { $r.IdentityReference.Value }
             }) | Where-Object { $_ -notin $ok } | Select-Object -Unique)
             # Inherited entries first become the item's own: /remove leaves inherited ones.
             if ($who) { "$n ($($who -join ', '))`n    $fix$(if (-not $link) { "; icacls $q /inheritance:d; icacls $q /remove:g *$($who -join ' *')$(if ($svcSid -in $who) { "; icacls $q /grant '*${svcSid}:${inherit}RX'" })" })" }
-            elseif ($i.PSIsContainer -and -not $link -and $p -ne $base) { foreach ($c in Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop) { $todo.Push($c) } }
+            elseif ($i.PSIsContainer -and -not $link -and $p -ne $base -and -not $LogFolder) { foreach ($c in Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop) { $todo.Push($c) } }
         } catch {
             $why = $_
             # CrowdSec's own temporary file, gone again, only when its folder (or the one above, if that went too) no longer lists it. Test-Path also
@@ -382,6 +388,9 @@ else {
         Write-Warning "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change files that CrowdSec takes settings and rules from, or a link there leads elsewhere:`n  $($bad -join "`n  ")`n$UntrustedHelp"
     }
 }
+$LogHelp = 'CrowdSec writes and deletes its logs there, as SYSTEM by default, so whoever can change this folder or made it a link chooses where. Run the command under it in an elevated PowerShell, then restart the server.'
+$bad = @(try { Get-UntrustedItem $CrowdsecRoot $locked -LogFolder } catch { "$_" })
+if ($bad) { Write-Warning "Accounts other than Administrators, SYSTEM and TrustedInstaller own or can change CrowdSec's log folder, or it is a link:`n  $($bad -join "`n  ")`n$LogHelp" }
 # A setting of CrowdSec's config.yaml, or of config.yaml.local, which CrowdSec merges over it. No cmdlet gets the text: it can hold a database password.
 # shortcut: one indented 'key: value' line; use a YAML parser if installs write these keys another way.
 function Get-CrowdsecSetting([string]$Key) {
@@ -394,7 +403,7 @@ function Get-CrowdsecSetting([string]$Key) {
         return $v.Trim('"''').Replace('/', '\').TrimEnd('\')
     }
 }
-$moved = @(foreach ($k in @(if (-not $planted) { 'config_dir', 'data_dir', 'hub_dir', 'plugin_dir', 'notification_dir' })) {
+$moved = @(foreach ($k in @(if (-not $planted) { 'config_dir', 'data_dir', 'hub_dir', 'plugin_dir', 'notification_dir', 'log_dir' })) {
     $p = Get-CrowdsecSetting $k
     if ($p -match '^([A-Za-z]:|\\)' -and -not "$p\".StartsWith("$CrowdsecRoot\", [StringComparison]::OrdinalIgnoreCase)) { "$p ($k)" } })
 if ($moved) { Write-Warning "CrowdSec uses folders outside ${CrowdsecRoot}: $($moved -join ', '). This script neither locks nor checks them: make sure that only SYSTEM and Administrators can change them." }
@@ -1071,8 +1080,9 @@ log_query: names
         # In single quotes there: a kept config's URL may hold one.
         $hubUrl = if (-not $AllowOtherAppsecProcess -and (Get-LocalAddress $AppsecUrl)) { [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($AppsecUrl) } else { '' }
         @"
-# System folders only on PATH (SYSTEM runs this daily; see install.ps1).
+# System folders only on PATH and for modules (SYSTEM runs this daily; see install.ps1).
 `$env:Path = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName([Environment]::SystemDirectory) + ';' + [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0'
+`$env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules'
 # Native stderr (cscli logs there) must never end the script, whatever the host's default.
 `$ErrorActionPreference = 'Continue'
 function Write-HubEvent([string]`$Message, [string]`$Type) {
@@ -1102,6 +1112,8 @@ function Test-Hub([string]`$What) {
 # Every night: a reinstalled CrowdSec may have made its folder anew.
 if (`$locked) { try { `$said = Lock-CrowdsecFolder '$CrowdsecRoot' 3>&1; if (`$said) { Write-HubEvent "any user could change CrowdSec's folder until now. `$said" Warning } } catch { Stop-WithEvent "skipped, CrowdSec's folder could not be locked: `$_" } }
 Assert-CrowdsecFile
+`$bad = @(try { Get-UntrustedItem '$CrowdsecRoot' `$locked -LogFolder } catch { "`$_" })
+if (`$bad) { Write-HubEvent "others than Administrators, SYSTEM and TrustedInstaller own or can change CrowdSec's log folder, or it is a link:``n  `$(`$bad -join "``n  ")``n$LogHelp The rules are updated all the same." Warning }
 & '$Cscli' hub update
 Test-Hub update
 Assert-CrowdsecFile

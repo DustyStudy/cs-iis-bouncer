@@ -244,7 +244,7 @@ goes as sent, not decoded, and each engine that may run adds its own reading:
   repeated key joined.
 - PHP: the value `%XX`-decoded (`+` stays), under the name PHP registers; and once more with the name decoded first, as
   PHP before 7.4.11 did.
-- Classic ASP: name and value decoded as in a query, and the values of `a=1&b=2` under the cookie's name.
+- Classic ASP: name and value decoded as in [a query](#other-names), and the values of `a=1&b=2` under the cookie's name.
 
 [Not all of this was tested on a real engine](limits.md#request-inspection). These arguments may take 384,000 bytes per
 request (8 calls of 48,000), repeats counted. Past that the request is a detection (reason `form_copy`): one cookie with a
@@ -263,8 +263,15 @@ one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the
 name it binds, and rules keyed to `x` see the value. ASP.NET MVC binds `ids[0]` to the collection `ids` and
 `items[0].cmd` to its elements, so AppSec also gets the name without the index, and `ids` for `ids[k]`, because a
 pair `ids.index=k` makes `k` an index. Where PHP runs, AppSec also gets the name PHP registers (`+cmd` as `cmd`,
-`my.param` as `my_param`), and where classic ASP runs, each pair without its stray `%` (`%S%E%LECT` is `SELECT` to
-classic ASP).
+`my.param` as `my_param`), and where classic ASP runs, each pair as it decodes it:
+
+- without stray `%` (`%S%E%LECT` is `SELECT`);
+- without raw spaces, tabs and line breaks (`UN` CRLF `ION` is `UNION`; `+`, `%20` and `%0A` stay);
+- with the ASCII character that Windows puts in place of a `%uXXXX` the code page does not have (`%uFF07` is `'`,
+  `%uFF1C` is `<`, half of a surrogate pair such as `%uD83D` is `?`). The pair as sent, with the original
+  character, goes to AppSec too.
+
+The last two come from reading the code of `asp.dll`; rows 40k and 40l of the live test check them.
 
 ### More than 1000 names
 
@@ -322,6 +329,7 @@ All of the following must hold:
   - at most one `Content-Length` (1 to 19 digits: OkHttp, Guzzle, Spring);
   - at most one `Content-Transfer-Encoding: 8bit` or `binary` (Apache HttpClient).
 - **Names:** N and F are double-quoted with no backslash or control byte, or unquoted tokens.
+  - An unquoted N has no `'`: PHP reads it as a quote, so `name='cmd'` is `cmd` and `name=a'; filename=b'` has no file name.
   - N is not empty, is all ASCII (System.Web finds `filename=` with a linguistic match in which
     U+FE66 counts as `=` and U+FB01 as `fi`, so a non-ASCII name could hold a fake filename), has
     no `=` and no leading or trailing whitespace (ASP.NET trims it, Go does not).
@@ -414,9 +422,10 @@ declared:
   After the first 1000 values, a string under 16 bytes that an array repeats goes once.
 - Of strings outside any object or list (`"a","b"`, as in a CSV file) the first goes as `json.0`, and later ones only when
   they hold an escape (`\u0077`), joined with commas.
-- JSON in UTF-16 without a byte-order mark (exactly one of its first two bytes is NUL) is converted to UTF-8 and then
-  treated in the same way.
-- Other XML goes as a new document of its values, with internal entities expanded: attributes, texts joined over comments,
+- JSON in UTF-16 without a byte-order mark (exactly one of its first two bytes is NUL), or in UTF-32 (three of its first
+  four, as Python's `json.loads` detects it), is converted to UTF-8 and then treated in the same way.
+- Other XML goes as a new document of its values, with internal entities expanded and references to external ones left out
+  (also to undeclared ones, when the DOCTYPE names an external DTD: libxml2 does so): attributes, texts joined over comments,
   CDATA sections and child elements, and the quoted values of the DOCTYPE (entity values, attribute defaults, ids except
   the W3C's four for XHTML 1.0 and 1.1, which the CRS takes for an attack). A value over the [copy limit](#copy-limit)
   goes whole, as text in one CDATA section (`]]>` as `]] >`, a byte that is not UTF-8 as `?`).
@@ -492,6 +501,7 @@ read`):
   - starts with a UTF-16 or UTF-32 byte-order mark;
   - has a `<` next to a NUL in its first 4 bytes (XML's UTF-16/UCS-4 auto-detect; no declaration
     needed);
+  - starts with `<?xm` in EBCDIC (`4C 6F A7 94`), which libxml2 (PHP) detects;
   - or has an XML declaration whose `encoding=` is outside that list, or no `?>` in its first 512
     bytes (for example a body cut short by `max_body_bytes` or the body deadline).
 

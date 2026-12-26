@@ -17,6 +17,9 @@ exit /b 0
 :build
 setlocal
 call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" %1 >nul || exit /b 1
+rem cl adds the options in CL and _CL_ to every compile, so inherited values could switch off the hardening below.
+set "CL="
+set "_CL_="
 set OUT=%ROOT%out\%1
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 rem _WIN32_WINNT 0x0603 = Windows 8.1 / Server 2012 R2: no newer Windows APIs get used by accident.

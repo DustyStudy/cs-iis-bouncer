@@ -47,6 +47,7 @@ enum class Mode {
     DripForbidden, // the same with 403
     Delay,         // reads the request, answers after X-Cost ms and keeps the connection, as AppSec does
     Engine,        // CrowdSec's AppSec, see Evaluate
+    Logon,         // reads the request, answers 401 and asks for a Windows logon (scheme), and keeps the connection
 };
 
 struct Server {
@@ -58,6 +59,8 @@ struct Server {
     std::vector<std::thread> conns;  // only the acceptor adds, joined after it ends
     bool keepHead = false;  // for a server with one connection: head gets its request line and headers
     std::string head;       // read after Stop
+    std::atomic<int> requests{0};
+    const char* scheme = "";  // Mode::Logon
     HANDLE runners = nullptr, cpus = nullptr, stopped = nullptr;  // Mode::Engine: semaphores, and an event
 };
 
@@ -118,6 +121,7 @@ static bool ServeOne(Server* sv, SOCKET s) {  // false: close the connection
         if (n <= 0) return false;
         req.append(buf.data(), n);
     }
+    ++sv->requests;
     if (sv->keepHead) sv->head = req.substr(0, end + 2);
     size_t want = 0, cl = req.find("Content-Length: ");
     if (cl != std::string::npos && cl < end) want = strtoul(req.c_str() + cl + 16, nullptr, 10);
@@ -129,6 +133,11 @@ static bool ServeOne(Server* sv, SOCKET s) {  // false: close the connection
         have += n;
     }
     const char ok[] = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    if (sv->mode == Mode::Logon) {
+        const std::string ask = std::string("HTTP/1.1 401 x\r\nWWW-Authenticate: ") + sv->scheme + "\r\nContent-Length: 0\r\n\r\n";
+        send(s, ask.c_str(), static_cast<int>(ask.size()), 0);
+        return true;
+    }
     if (sv->mode == Mode::DripResponse || sv->mode == Mode::DripForbidden) {
         const char* head = sv->mode == Mode::DripResponse ? "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"
                                                           : "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n";
@@ -275,6 +284,22 @@ static void TestEmptyHeaders() {
             CHECK(sent);
         }
     }
+}
+
+// Whoever answers on AppSec's port with a 401 must not get a Windows logon with the worker's identity. Without a body WinHTTP
+// would log on by itself and return the answer to that, with one it would fail the call.
+static void TestNoLogon() {
+    for (const char* scheme : {"NTLM", "Negotiate"})
+        for (DWORD bodyLen : {0ul, 100ul}) {
+            Server sv;
+            sv.keepHead = true;
+            sv.scheme = scheme;
+            Start(&sv, Mode::Logon);
+            Result r = Call("401 that asks for a logon", L"127.0.0.1", sv.port, bodyLen, 10000);
+            CHECK(r.status == 401 && r.err == 0);
+            Stop(&sv);
+            CHECK(sv.requests == 1 && sv.head.find("Authorization:") == std::string::npos);
+        }
 }
 
 static void TestBodySlots() {
@@ -1096,6 +1121,7 @@ int main() {
 
     TestRequestReading();
     TestEmptyHeaders();
+    TestNoLogon();
     TestBodySlots();
     TestBodyRead();
     TestBodyReads();

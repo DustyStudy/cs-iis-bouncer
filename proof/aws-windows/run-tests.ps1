@@ -1252,17 +1252,18 @@ try {
     }
 
     # ---- 40: what the module asks AppSec, and how often, with a stand-in for AppSec: no verdict here depends on rules ----
-    if (Test-Block @(97..105 | ForEach-Object { "40$([char]$_)" })) {
+    if (Test-Block @(97..108 | ForEach-Object { "40$([char]$_)" })) {
         $fake = New-Object FakeAppsec
         $asked = @{ appsec_url = "http://127.0.0.1:$($fake.Port)/"; appsec_timeout_ms = 30000; trusted_proxies = '127.0.0.0/8, ::1' }
         $phpDir = 'C:\inetpub\wwwroot\phpapp'
         $php = @('C:\tools\php\php-cgi.exe') + @(Get-Command php-cgi.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) |
             Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1  # GitHub's images may have it; nothing is installed for this
-        # One request, and what AppSec was asked about it.
-        function Invoke-Asked([string]$Path, [string[]]$Headers = @()) {
+        # One request, and what AppSec was asked about it. Post: a form to send, as it is; none makes it a GET.
+        function Invoke-Asked([string]$Path, [string[]]$Headers = @(), [string]$Post) {
             [void]$fake.Take()
             $script:mark40 = Get-Watermark
-            $r = [LiveClient]::Send((Get-Head $Path $Headers -Method GET), $null, $null, 0, 60000).Result
+            $head = if ($Post) { (Get-Head $Path ($Headers + $form + "Content-Length: $($Post.Length)")) + $Post } else { Get-Head $Path $Headers -Method GET }
+            $r = [LiveClient]::Send($head, $null, $null, 0, 60000).Result
             Start-Sleep -Milliseconds 300
             @{ code = $r.Code; body = $r.Body; calls = @($fake.Take()) }
         }
@@ -1271,10 +1272,11 @@ try {
             Write-Detail "[$Id] $Name -> $($R.code), $($R.calls.Count) calls; $Note"
             foreach ($e in Get-EventsSince $script:mark40) { Write-Detail "  event $($e.Id) $(Get-EventText $e)" }
         }
-        # The lines "name=value" a script printed for its cookies that AppSec was not shown as an argument.
+        # The lines "name=value" a script printed for its cookies and form that AppSec was not shown as an argument.
         function Get-Unseen($R) {
             $shown = foreach ($c in $R.calls) {
-                foreach ($pair in (($c -split "`n")[0] -replace '^[^?]*\?', '') -split '&') { [Uri]::UnescapeDataString($pair.Replace('+', ' ')) }
+                $line, $body = $c -split "`n", 2
+                foreach ($pair in @(($line -replace '^[^?]*\?', '') -split '&') + @($body -split '&')) { [Uri]::UnescapeDataString($pair.Replace('+', ' ')) }
             }
             @($R.body -split '\r?\n' | Where-Object { $_ -and $_ -notmatch '=$' -and $_ -cnotin $shown })
         }
@@ -1295,6 +1297,17 @@ try {
             $unseen = Get-Unseen $r
             Write-Detail "[40d] the page: $($r.body -replace '\s*\n', ' | ')"
             Add-AskedRow '40d' 'AppSec sees the cookies as classic ASP reads them' '200, all seen' $r (-not $unseen -and @($r.body -split "`n" | Where-Object { $_ }).Count -ge 9) "not seen: $($unseen -join ' | ')"
+            # Read from asp.dll's code, not documented by Microsoft: %uXXXX goes to the page's code page (1252 here) with Windows'
+            # best fit, and raw whitespace in a value is dropped. Each row fails when the page reads the values in another way.
+            foreach ($c in @('k', 'the ASCII characters classic ASP makes of %uFF07', 'c=1%uFF07x', 'q=%uFF1Cs%uFF1E&w=%uFF53elect&m=%u02BC&t=%uFF1C%uD83Dphp', @("c=1'x", 'q=<s>', 'w=select', "m='", 't=<?php')),
+                @('l', 'words classic ASP joins over raw whitespace', 'c=1+UN ION', "id=1+UN`r`nION+SEL`tECT+p w&x=%`n41&keep=a%20b", @('c=1 UNION', 'id=1 UNION SELECT pw', 'x=41', 'keep=a b'))) {
+                $r = Invoke-Asked '/cookies.asp' @("Cookie: $($c[2])") $c[3]
+                $unseen = Get-Unseen $r
+                $read = @($r.body -split '\r?\n' | Where-Object { $_ })
+                $other = @($c[4] | Where-Object { $_ -cnotin $read })
+                Write-Detail "[40$($c[0])] the page: $($read -join ' | ')"
+                Add-AskedRow "40$($c[0])" "AppSec sees $($c[1])" '200, all seen' $r (-not $unseen -and -not $other) "not seen: $($unseen -join ' | '); not read: $($other -join ' | ')"
+            }
             if ($php) {
                 New-Item -ItemType Directory -Force $phpDir | Out-Null
                 Set-Content -Encoding ASCII "$phpDir\web.config" "<?xml version=`"1.0`"?><configuration><system.webServer><handlers><add name=`"ProofPhp`" path=`"*.php`" verb=`"*`" modules=`"FastCgiModule`" scriptProcessor=`"$php`" resourceType=`"File`" /></handlers></system.webServer></configuration>"
