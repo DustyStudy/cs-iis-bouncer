@@ -82,7 +82,7 @@ and release pipeline (`.github/`). Bypasses of a CrowdSec rule itself belong to
   holds the install script you run as administrator), pinned to this repository's CI workflow, the ref it
   was built from (`refs/tags/<tag>` for a release, `refs/heads/main` for a `main` build) and a
   GitHub-hosted runner. The zips of v0.4.0 and older are not attested: verify both DLLs with the same
-  command, as [README.md](README.md#2-get-the-module) shows:
+  command, as [docs/installation.md](docs/installation.md#2-get-the-module) shows:
 
   ```
   gh attestation verify <zip> --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners

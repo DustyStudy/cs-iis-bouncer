@@ -22,7 +22,7 @@
 #  8. both scripts refuse IIS Shared Configuration before any appcmd call; install.ps1 keeps a larger Event Log MaxSize on a re-run.
 #  9. install.ps1's config checks (-ValidateConfig and a kept config), its config template, the plain-http refusal, exit codes,
 #     -NoHubTask, the kept previous DLLs, the other-bouncers warning; the hub script, run against stand-ins.
-# 10. README's release checks run as written, with a stand-in gh.
+# 10. The release checks of README and docs/installation.md run as written, with a stand-in gh.
 # 11. CrowdSec's folder is locked before it is scanned and before cscli runs, in all three scripts; who listens on the AppSec port is looked at
 #     before anything changes and before the key is sent; the registry copy of the config; appsec_routines; the WebSocket warning.
 # 12. The port guard: when it is made, its rollback, the native calls of both scripts, and its removal by uninstall.ps1.
@@ -1501,12 +1501,12 @@ else {
     else { $fail++; "FAIL uninstall.ps1 port guard removal (fails, works): $($got -join ',')" }
 }
 
-# 10. README's release check, run as written with a stand-in gh that refuses files holding 'evil': the zip (it brings the scripts that run
-#     elevated) before it is unzipped, and for v0.4.0 the two DLLs install.ps1 takes, with no hidden or extra one beside them.
-$readme = [IO.File]::ReadAllText((Join-Path $root 'README.md')) -replace '\r\n', "`n"
+# 10. The release checks of README and docs/installation.md (the zip's is in both and must be the same), run as written with a
+#     stand-in gh that refuses files holding 'evil': the zip (it brings the scripts that run elevated) before it is unzipped, and for v0.4.0 the two DLLs install.ps1 takes, with no hidden or extra one beside them.
+$readme = (@(foreach ($f in 'README.md', 'docs\installation.md') { [IO.File]::ReadAllText((Join-Path $root $f)) }) -join "`n") -replace '\r\n', "`n"
 $blocks = @([regex]::Matches($readme, '(?ms)^```powershell\n(.*?)^```') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -match 'gh attestation verify' })
-$zipBlk = @($blocks | Where-Object { $_ -match '(?m)^\$zip = ' }); $dllBlk = @($blocks | Where-Object { $_ -match '(?m)^\$out = ' })
-if ($zipBlk.Count -ne 1 -or $dllBlk.Count -ne 1) { $fail++; 'FAIL README.md: one block that verifies the zip and one that verifies the DLLs of v0.4.0' }
+$zipBlk = @($blocks | Where-Object { $_ -match '(?m)^\$zip = ' } | Select-Object -Unique); $dllBlk = @($blocks | Where-Object { $_ -match '(?m)^\$out = ' })
+if ($zipBlk.Count -ne 1 -or $dllBlk.Count -ne 1) { $fail++; 'FAIL README.md, docs/installation.md: one block that verifies the zip (the same in both) and one that verifies the DLLs of v0.4.0' }
 else {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "rd-$([guid]::NewGuid())"
     function gh { if ("$($args[0]) $($args[1])" -ne 'attestation verify') { throw "gh $args" }; $global:LASTEXITCODE = [int]([IO.File]::ReadAllText($args[2]) -match 'evil') }
@@ -1537,17 +1537,17 @@ else {
         "`n`$global:LASTEXITCODE = 0`n" + ($dllBlk[0] -replace '(?m)^\$out = .*$', "`$out = '$tmp\none'") + "`n'END'`n"
     $said = & { $ErrorActionPreference = 'Continue'; $typed -replace '(?m)^(\s*)gh ', '$1gh-not-installed ' | & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command - 2>&1 | Out-String -Width 4096 }
     $refused = @([regex]::Matches($said, '(?m)^(powershell\.exe : )?attestation check failed: ')).Count
-    if ($refused -eq 2 -and $said -match '(?m)^END' -and $said -notmatch 'UNZIPPED') { 'ok   README.md refuses the zip and the DLLs when gh is not installed' } else { $fail++; "FAIL README.md without gh: $refused of 2 blocks refused: $said" }
+    if ($refused -eq 2 -and $said -match '(?m)^END' -and $said -notmatch 'UNZIPPED') { 'ok   the documented check refuses the zip and the DLLs when gh is not installed' } else { $fail++; "FAIL documented check without gh: $refused of 2 blocks refused: $said" }
     Remove-Item -LiteralPath $tmp -Recurse -Force
-    if (($got -join ',') -eq 'ran \new\out True,refused False,ran,refused,refused,refused') { 'ok   README.md verifies the zip before unzipping it, and exactly the DLLs that get installed' }
-    else { $fail++; "FAIL README.md release check (zip good, evil; DLLs good, evil, hidden, moved): $($got -join ',')" }
+    if (($got -join ',') -eq 'ran \new\out True,refused False,ran,refused,refused,refused') { 'ok   the documented check verifies the zip before unzipping it, and exactly the DLLs that get installed' }
+    else { $fail++; "FAIL documented release check (zip good, evil; DLLs good, evil, hidden, moved): $($got -join ',')" }
 }
 # Every documented or tested check pins the workflow, the ref and a GitHub-hosted runner; the release job runs the zip's before it unzips.
 $ciText = [IO.File]::ReadAllText((Join-Path $root '.github\workflows\ci.yml'))
 $verify = @(foreach ($t in $readme, [IO.File]::ReadAllText((Join-Path $root 'SECURITY.md')), $ciText) { [regex]::Matches(($t -replace '\\\r?\n\s*', ''), '(?m)^\s*gh attestation verify.*$') | ForEach-Object { $_.Value } })
 $loose = @($verify | Where-Object { $_ -notmatch '--repo (DustyStudy/cs-iis-bouncer|"\$GH_REPO") --signer-workflow (DustyStudy/cs-iis-bouncer|"\$\{?GH_REPO\}?)/\.github/workflows/ci\.yml"? --source-ref "?refs/tags/(<tag>|\$\{?GITHUB_REF_NAME\}?)"? --deny-self-hosted-runners' })
 if ($verify.Count -ge 4 -and -not $loose -and $ciText.IndexOf('gh attestation verify "$base.zip"') -in 0..$ciText.IndexOf('unzip -q "$base.zip"')) { 'ok   every gh attestation verify pins workflow, ref and runner, and the release job runs the zip''s' }
-else { $fail++; "FAIL gh attestation verify in README.md, SECURITY.md and ci.yml: $($verify.Count) found, without all flags: $($loose -join ' ;; ')" }
+else { $fail++; "FAIL gh attestation verify in README.md, docs/installation.md, SECURITY.md and ci.yml: $($verify.Count) found, without all flags: $($loose -join ' ;; ')" }
 
 # test_appsec.cpp covers IoLimit itself; no unit test runs Init.
 if ([IO.File]::ReadAllText((Join-Path $root 'src\module.cpp')) -match 'csb::IoLimit limit\(\d+\);[^\r\n]*\r?\n\s*read = ReadConfigFile\(') { 'ok   the module reads its config file under a time limit' }
