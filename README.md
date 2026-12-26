@@ -377,7 +377,8 @@ Security fixes; upgrade from v0.5.0 by running the new `install.ps1`. If you blo
 - AppSec gets more requests the way the application reads them: classic ASP encodings and NUL bytes, XML entities,
   UTF-32 JSON.
 - The module no longer answers a logon request from AppSec's port with the app pool's Windows identity.
-- XML entities can no longer make a request take far more memory than its size.
+- XML entity expansion is refused while it grows. A crafted XML body can still take up to about 100 times its size
+  [for a moment](docs/limits.md#concurrency-and-memory).
 - Install scripts load PowerShell modules from system folders only and warn about an unsafe CrowdSec log folder.
 
 **Now blocked in enforce mode:** an unquoted multipart field name with an apostrophe, a classic ASP request whose
