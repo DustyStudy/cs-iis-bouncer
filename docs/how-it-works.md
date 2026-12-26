@@ -268,7 +268,7 @@ pair `ids.index=k` makes `k` an index. Where PHP runs, AppSec also gets the name
 - without stray `%` (`%S%E%LECT` is `SELECT`);
 - without raw spaces, tabs and line breaks (`UN` CRLF `ION` is `UNION`; `+`, `%20` and `%0A` stay);
 - with its name and its value each cut at the first decoded NUL (`cmd%00x=1%002` is `cmd=1`), in a cookie too. In a query
-  or form only `=` ends a name, so `cmd%00&x=1` is `cmd=1` as well;
+  or form only `=` ends a name, so `cmd%00&x=1` is `cmd=1` as well. A raw NUL byte (not `%00`) ends the whole form;
 - with the ASCII character that Windows puts in place of a `%uXXXX` the code page does not have (`%uFF07` is `'`,
   `%uFF1C` is `<`, half of a surrogate pair such as `%uD83D` is `?`). The pair as sent, with the original
   character, goes to AppSec too.
@@ -442,7 +442,9 @@ Reason `form_copy` when:
 - JSON values with their paths pass 16 times the body's size (or the copy limit, when that is larger), or are nested over
   1000 levels;
 - XML values pass 16 times the body's size (at least 16 KB), counted with `&`, `<` and `>` escaped, or one is still
-  over the copy limit in its CDATA section, because entities made it longer, for example;
+  over the copy limit in its CDATA section, because entities made it longer, for example. Reading stops as soon as the
+  text can no longer fit, or when entities open so many elements at once that the list of them passes 8 times the
+  body's size (at least 8 KB), so [memory](limits.md#concurrency-and-memory) stays bounded;
 - entities are nested over 16 levels, or a DOCTYPE uses a parameter entity (`%name;`), which could declare anything;
 - more than one DOCTYPE has an internal subset (`[...]`): .NET takes that only with `DtdProcessing.Ignore`.
 

@@ -177,8 +177,10 @@ tests so far, is in [Testing](testing.md#live-test-results).
     `max_concurrent_bodies` raises it to at most 1 GiB in an x86 pool, and to a quarter of the server's memory in an x64
     pool.
   - **While AppSec is asked,** a crafted body can add up to about 18 times `max_body_bytes` (its copy and 8 readings, each
-    at most twice as large), for each of the `max_concurrent_bodies` requests inspected at once. That is not part of the
-    limit above. Copies that cannot be allocated make the request a detection.
+    at most twice as large), and for a moment before that, while an XML body is read, up to about 100 times (the most
+    measured is 88, in a Linux build of the same code). Count that for each of the `max_concurrent_bodies` requests
+    inspected at once: 6 MB each with the default 64 KB, about 1.6 GB each at 16 MiB. That is not part of the limit above.
+    Copies that cannot be allocated make the request a detection.
 
   Work this out before you raise `max_body_bytes`, above all for 32-bit app pools.
 - **Windows client editions (Windows 10/11) are for testing only.** Their IIS serves only a few requests at once, so a

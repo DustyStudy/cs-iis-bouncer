@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <set>
 
 #include "../src/logic.h"
@@ -28,6 +30,16 @@ static double Seconds(F f) {
     f();
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
+
+// The largest single allocation since it was set to 0: a buffer that grows without a limit shows in it.
+static size_t g_largest = 0;
+void* operator new(size_t n) {
+    g_largest = (std::max)(g_largest, n);
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 static bool Has(const std::string& s, const std::string& sub) { return s.find(sub) != std::string::npos; }
 // True when some header line starts with name (so "X-Crowdsec-Appsec-Host:" does not count as "Host:").
@@ -608,6 +620,10 @@ int main() {
         CHECK(script("a=1&cmd%00&x=pay&b=2", kScriptAsp) == "a=1&cmd%00&x=pay&b=2&cmd=pay" && script("cmd%u0000&x&y=pay", kScriptAsp) == "cmd%00&x&y=pay&=cmd%00,x&cmd=pay");
         CHECK(script("cmd%00&x", kScriptAsp) == "cmd%00&x&=cmd%00,x&cmd" && script("a=1%00&x=2", kScriptAsp) == "a=1%00&x=2&a=1");
         CHECK(script("id%00x=un&id%00y=ion", kScriptAsp) == "id%00x=un&id%00y=ion&id=un&id=ion&id=un,ion" && script("cmd%00x=pay", 0) == "cmd%00x=pay");
+        // A raw NUL ends the whole form there, and only there.
+        const std::string nul("a=1&tok=saml2\0z&b=2", 19);
+        CHECK(FormCopy(nul, "", {}, 1 << 20, &out, kScriptAsp) && out == nul + "&tok=saml2");
+        CHECK(FormCopy(nul, "", {}, 1 << 20, &out, 0) && out == nul);
         // Classic ASP reads no multipart form: the text of its fields goes to AppSec once.
         const char* const fields = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nun ion\r\n--b--\r\n";
         std::string parts;
@@ -1673,6 +1689,24 @@ int main() {
                 }
                 CHECK(Seconds([&] { CHECK(refused(bomb + "]>" + use)); }) < 5);
             }
+        // Text, tags and an attribute that entities make long: refused while they grow, not after.
+        const size_t kBody = 1 << 18;
+        auto uses = [](int n) { std::string s; for (int k = 0; k < n; ++k) s += "&x;"; return s; };
+        std::string tags;
+        while (tags.size() < kBody / 2) tags += "<b>";
+        for (const std::string& body : {"<!DOCTYPE a [<!ENTITY x '" + std::string(kBody * 2 / 3, '&') + "'>]><a>" + uses(45) + "</a>",
+                                        "<!DOCTYPE a [<!ENTITY x '" + tags + "'>]><a>" + uses(84) + "</a>",
+                                        "<!DOCTYPE a [<!ENTITY x '" + std::string(kBody / 2, '&') + "'><!ATTLIST a b CDATA '" + uses(84) + "'>]><a/>"}) {
+            g_largest = 0;
+            CHECK(refused(body));
+            CHECK(g_largest < 40 * body.size());
+        }
+        std::string nested = "<!DOCTYPE r [<!ENTITY e \"Example\"><!ENTITY f \"a b\">]>";
+        for (int k = 0; k < 5; ++k) {
+            nested += "<ul><li>";
+            for (int m = 0; m < 13; ++m) nested += "&f; &e;";
+        }
+        CHECK(!refused(nested + "\n</li>x</ul></li>x</ul></li></ul></li></ul></li></ul>\n "));
         std::vector<Reading> out;
         std::string primary;
         // One value over the limit when escaped goes whole, unescaped, whatever pads it: "]]>" as "]] >".
