@@ -131,8 +131,9 @@ aws ssm get-command-invocation --instance-id $iid --command-id $cid --query '[St
 
 Repeat the last command until the status is `Success` (or `Failed`).
 
-`ssm-files.ps1 -Skip431` and `-Only 23d,24a,27` put the same options of `run-tests.ps1` into `run-tests.json`: skip test
-22, or run only the blocks that hold these test ids.
+`./ssm-files.ps1 -Skip431` and `./ssm-files.ps1 -Only '23d,24a,27'` put the same options of `run-tests.ps1` into
+`run-tests.json`: skip test 22, or run only the blocks that hold these test ids. Keep the quotes: unquoted, PowerShell
+reads `23d` as the number 23. For `40j` or `39za`, ask for `40a` or `39a`: those two ids are not in their blocks' lists.
 
 When done:
 
