@@ -119,12 +119,14 @@ and older hold only `out\`.
 > with the same name. Step 3 runs a script from the release zip as administrator: verify the zip against
 > the release tag first, and stop if the check fails.
 
-Replace `<tag>` with the release tag, and let `$dir` name a folder that does not exist yet:
+Replace `<tag>` with the release tag, and let `$dir` name a folder that does not exist yet. Keep both in a folder that
+other users cannot change, such as your profile: the check covers the zip, not the unzipped files, and every local user may
+be able to change a new folder directly under `C:\`. The check needs the [GitHub CLI](https://cli.github.com).
 
 ```powershell
-$zip = 'C:\path\to\crowdsec-iis-bouncer-<tag>.zip'
-$dir = 'C:\path\to\new-folder'
-Get-Command gh -ErrorAction Stop | Out-Null
+$zip = "$env:USERPROFILE\Downloads\crowdsec-iis-bouncer-<tag>.zip"
+$dir = "$env:USERPROFILE\crowdsec-iis-bouncer-<tag>"
+$global:LASTEXITCODE = 1  # stays 1 when gh is not installed
 gh attestation verify $zip --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners
 if ($LASTEXITCODE) { throw "attestation check failed: $zip" } else { Expand-Archive -LiteralPath $zip -DestinationPath $dir; $out = "$dir\out" }
 ```
@@ -133,8 +135,8 @@ The zips of v0.4.0 and older are not attested, only their DLLs. Unzip those firs
 that step 3 installs:
 
 ```powershell
-$out = 'C:\path\to\unzipped\out'
-Get-Command gh -ErrorAction Stop | Out-Null
+$out = "$env:USERPROFILE\crowdsec-iis-bouncer-<tag>\out"
+$global:LASTEXITCODE = 1  # stays 1 when gh is not installed
 if (@(Get-ChildItem -LiteralPath $out -Recurse -Force -Filter *.dll -ErrorAction Stop).Count -ne 2) { throw "expected only the x64 and x86 DLLs in $out" }
 foreach ($dll in "$out\x64\crowdsec-iis-bouncer.dll", "$out\x86\crowdsec-iis-bouncer.dll") {
     gh attestation verify $dll --repo DustyStudy/cs-iis-bouncer --signer-workflow DustyStudy/cs-iis-bouncer/.github/workflows/ci.yml --source-ref refs/tags/<tag> --deny-self-hosted-runners

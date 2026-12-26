@@ -1356,7 +1356,7 @@ exit $LASTEXITCODE
         @('a user''s config.yaml.local is there', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'),
         @('it lets hundreds of accounts write', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
     foreach ($c in $hubCases) {
-        Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+        Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
         if ($c[0] -like 'it lets hundreds*') {  # the message would be longer than an event can be
             $long = Get-Acl -LiteralPath "$tmp\cs\config\config.yaml.local"
             foreach ($n in 1..600) { $long.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]"S-1-5-21-1111111111-2222222222-3333333333-$(100000 + $n)", 'WriteData', 'Allow'))) }
@@ -1373,12 +1373,29 @@ exit $LASTEXITCODE
         [IO.File]::Delete($longFile)
         if ($c[0] -like 'log folder*') { [IO.Directory]::Delete("$tmp\cs\log"); [IO.Directory]::CreateDirectory("$tmp\cs\log") | Out-Null }
     }
+    # Several nights: a run that ended between the upgrade and the restart, whatever the reason, is made up for once, and only once.
+    [IO.File]::Delete("$tmp\cs\config\config.yaml.local")
+    $restart = 'STOP START EVENT 1005 Information CrowdSec was restarted'
+    foreach ($c in @(
+        @('a bad config on the night of the upgrade', @('none 1 1 ok', 'none 0 0 ok', 'none 0 0 ok'), "1 EVENT 1005 Error crowdsec -t rejects|0 $restart|0"),
+        @('an upgrade by hand', @('upgrade 0 0 ok', 'BYHAND', 'none 0 0 ok', 'none 0 0 ok'), "1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
+        @('CrowdSec did not start', @('none 1 0 dead', 'none 0 0 ok', 'none 0 0 ok'), "1 STOP START EVENT 1005 Error CrowdSec did not|0 $restart|0"),
+        @('no list for two nights', @('none 0 0 ok', 'list 1 0 ok', 'list 0 0 ok', 'none 0 0 ok', 'none 0 0 ok'), "0|1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list|1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list|0 $restart|0"))) {
+        Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
+        $got = foreach ($night in $c[1]) {
+            if ($night -eq 'BYHAND') { Set-Content "$tmp\new" 'x'; continue }
+            $a = $night -split ' '
+            $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" $a[0] $a[1] $a[2] $a[3] 2>$null }
+            (@("$LASTEXITCODE") + @($out | Where-Object { $_ -cmatch '^(STOP|START|WAITED|KILL|EVENT)\b' })) -join ' '
+        }
+        if (($got -join '|') -ceq $c[2]) { "ok   hub script, several nights: $($c[0])" } else { $fail++; "FAIL hub script, several nights, $($c[0]): got '$($got -join '|')', want '$($c[2])'" }
+    }
     # The first run has locked the folder. With -KeepCrowdsecAcl the script leaves it alone; the default entries are then no finding, and other files still are.
     $keepOk = -not (Get-Acl -LiteralPath "$tmp\cs").GetSecurityDescriptorSddlForm('Access').Contains('CO)')
     New-CrowdsecTree "$tmp\cs2"; $CrowdsecRoot = "$tmp\cs2"; $locked = $false; $hubUrl = ''
     $was = (Get-Acl -LiteralPath "$tmp\cs2").Sddl
     Set-Content "$tmp\hub.ps1" -Encoding UTF8 (& ([scriptblock]::Create($hubStr[0].Extent.Text)))
-    Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+    Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
     $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" none 1 0 squat 2>$null }
     if ($LASTEXITCODE -eq 0 -and $keepOk -and "$out" -cmatch 'EVENT 1005 Information' -and (Get-Acl -LiteralPath "$tmp\cs2").Sddl -ceq $was) { 'ok   hub script locks CrowdSec''s folder, and not with -KeepCrowdsecAcl' }
     else { $fail++; "FAIL hub script with -KeepCrowdsecAcl and -AllowOtherAppsecProcess (exit $LASTEXITCODE, locked before: $keepOk): $out" }
@@ -1506,8 +1523,16 @@ else {
         }
         & { try { . ([scriptblock]::Create(($dllBlk[0] -replace '(?m)^\$out = .*$', "`$out = '$o'"))); 'ran' } catch { 'refused' } }
     }
-    Remove-Item -LiteralPath $tmp -Recurse -Force
     Remove-Item function:gh
+    # Without gh, typed line by line into a prompt: an error ends only its own line there, and a missing command leaves
+    # $LASTEXITCODE as it was. The stand-in's name cannot exist, also where gh is installed.
+    New-Out "$tmp\none"
+    $typed = "function Expand-Archive { 'UNZIPPED' }`n`$global:LASTEXITCODE = 0`n" + ($zipBlk[0] -replace '(?m)^\$zip = .*$', "`$zip = '$tmp\none\r.zip'" -replace '(?m)^\$dir = .*$', "`$dir = '$tmp\none\new'") +
+        "`n`$global:LASTEXITCODE = 0`n" + ($dllBlk[0] -replace '(?m)^\$out = .*$', "`$out = '$tmp\none'") + "`n'END'`n"
+    $said = & { $ErrorActionPreference = 'Continue'; $typed -replace '(?m)^(\s*)gh ', '$1gh-not-installed ' | & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command - 2>&1 | Out-String -Width 4096 }
+    $refused = @([regex]::Matches($said, '(?m)^(powershell\.exe : )?attestation check failed: ')).Count
+    if ($refused -eq 2 -and $said -match '(?m)^END' -and $said -notmatch 'UNZIPPED') { 'ok   README.md refuses the zip and the DLLs when gh is not installed' } else { $fail++; "FAIL README.md without gh: $refused of 2 blocks refused: $said" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
     if (($got -join ',') -eq 'ran \new\out True,refused False,ran,refused,refused,refused') { 'ok   README.md verifies the zip before unzipping it, and exactly the DLLs that get installed' }
     else { $fail++; "FAIL README.md release check (zip good, evil; DLLs good, evil, hidden, moved): $($got -join ',')" }
 }

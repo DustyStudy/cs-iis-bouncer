@@ -38,6 +38,21 @@ inline bool NeverConnected(DWORD err) {
 // the module trusts (install.ps1 Assert-TrustedOwner and its protected ACL).
 bool TrustedConfigFile(HANDLE f);
 
+// While it exists, the calling thread's blocking file calls fail with ERROR_OPERATION_ABORTED once `ms` have passed. Opening
+// a file on which another process holds an oplock (read access is enough) otherwise waits for that process, without a limit.
+class IoLimit {
+public:
+    explicit IoLimit(DWORD ms);
+    ~IoLimit();
+    IoLimit(const IoLimit&) = delete;
+    IoLimit& operator=(const IoLimit&) = delete;
+
+private:
+    static DWORD WINAPI Watch(void* self);
+    const DWORD ms_;
+    HANDLE caller_ = nullptr, done_ = nullptr, watcher_ = nullptr;
+};
+
 // The copy of the config file install.ps1 keeps in the registry, where nobody can lock it and only administrators can
 // write: `root`\SOFTWARE\CrowdSec IIS Bouncer, 64-bit view, REG_BINARY value Config. False when it is absent, empty, of
 // another type or 1 MiB or more (what the module refuses of the file too). root: HKEY_LOCAL_MACHINE outside the tests.

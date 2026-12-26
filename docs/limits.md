@@ -107,6 +107,13 @@ tests so far, is in [Testing](testing.md#live-test-results).
   the CRS blocks session names there. They are still in the `Cookie` header.
   [How classic ASP and PHP read a cookie](how-it-works.md#repeated-names) is confirmed by the live test on Windows
   Server 2022 and 2025, but not for PHP before 7.4.11. If an engine reads a cookie in another way, a rule can miss it.
+- **Cookies in old ASP.NET Core versions:** 6, 7, 8.0 up to at least 8.0.16 and 9.0 up to at least 9.0.6 also start a new
+  cookie at a `,` and after a character that a cookie may not hold. `x=1,cmd=...` holds a cookie `cmd` there, which AppSec
+  sees as part of `x`, so a rule keyed to `cmd` misses it. 8.0.18, 9.0.8 and 10.0 do not (all read from their source code).
+  Update the runtime, or write such a rule over the whole `Cookie` header.
+- **OWIN (Katana):** its `Request.Query` splits at `;` too, and AppSec gets the query that way as well when System.Web runs
+  the request. Its form reader also drops blanks in front of a name (`a=1&%0D%0Acmd=...` sent raw, not encoded), which
+  AppSec keeps, so a rule keyed to that name misses it.
 - **AppSec stops reading a body after its `body_read_timeout`** (default 1 s) and inspects what arrived. An AppSec on
   this server gets a body of a few MiB well within that. With a remote or overloaded one, raise it, or the end of a
   large body may go uninspected.

@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <winioctl.h>
 #include <aclapi.h>
 #include <sddl.h>
 
@@ -1237,6 +1238,50 @@ int main() {
         // Unreachable host (TEST-NET-1, RFC 5737): no answer, or an immediate unreachable error.
         r = Call("unreachable host 192.0.2.1", L"192.0.2.1", 7422, 0, t);
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
+    }
+
+    // IoLimit: an open that waits for another handle's oplock ends; one that waits for nothing works; nothing is cancelled later.
+    {
+        wchar_t dir[MAX_PATH], tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, dir);
+        GetTempFileNameW(dir, L"csb", 0, tmp);
+        const DWORD all = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        auto open = [&](DWORD flags) { return CreateFileW(tmp, GENERIC_READ, all, nullptr, OPEN_EXISTING, flags, nullptr); };
+        HANDLE holder = open(FILE_FLAG_OVERLAPPED);
+        OVERLAPPED ov = {};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD n = 0;
+        // Pending means granted. A scanner that has the new file open can refuse it for a moment.
+        bool granted = false;
+        for (int i = 0; i < 50 && !granted; ++i) {
+            granted = !DeviceIoControl(holder, FSCTL_REQUEST_BATCH_OPLOCK, nullptr, 0, nullptr, 0, &n, &ov) && GetLastError() == ERROR_IO_PENDING;
+            if (!granted) Sleep(100);
+        }
+        CHECK(granted);
+        if (granted) {
+            const ULONGLONG start = GetTickCount64();
+            HANDLE h;
+            DWORD e;
+            {
+                csb::IoLimit limit(300);
+                h = open(FILE_FLAG_OPEN_REPARSE_POINT);
+                e = GetLastError();
+            }
+            const ULONGLONG took = GetTickCount64() - start;
+            std::printf("open behind an oplock, 300 ms limit: error %lu after %llu ms\n", h == INVALID_HANDLE_VALUE ? e : 0, took);
+            CHECK(h == INVALID_HANDLE_VALUE && e == ERROR_OPERATION_ABORTED && took >= 250 && took < 5000);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        CloseHandle(holder);
+        WaitForSingleObject(ov.hEvent, 5000);
+        CloseHandle(ov.hEvent);
+        {
+            csb::IoLimit limit(10000);
+            HANDLE h = open(FILE_FLAG_OPEN_REPARSE_POINT);
+            CHECK(h != INVALID_HANDLE_VALUE);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        DeleteFileW(tmp);
     }
 
     // Config file (L3-8): refused when owned by a plain user, when admin-owned but writable by others (also via
