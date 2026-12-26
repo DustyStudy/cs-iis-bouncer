@@ -112,7 +112,7 @@ tests so far, is in [Testing](testing.md#live-test-results).
   sees as part of `x`, so a rule keyed to `cmd` misses it. 8.0.18, 9.0.8 and 10.0 do not (all read from their source code).
   Update the runtime, or write such a rule over the whole `Cookie` header.
 - **OWIN (Katana):** its `Request.Query` splits at `;` too, and AppSec gets the query that way as well when System.Web runs
-  the request, without session ids (`;jsessionid=`), which the CRS would block. A query with over 1000 `name=value` pairs,
+  the request, without the names of session and tracking cookies (`;jsessionid=`), which the CRS would block. A query with over 1000 `name=value` pairs,
   counted at `&` and `;`, is over AppSec's argument limit then. Its form reader also drops blanks in front of a name (`a=1&%0D%0Acmd=...` sent raw, not encoded), which
   AppSec keeps, so a rule keyed to that name misses it.
 - **AppSec stops reading a body after its `body_read_timeout`** (default 1 s) and inspects what arrived. An AppSec on
@@ -198,8 +198,8 @@ tests so far, is in [Testing](testing.md#live-test-results).
 
 - **Every CrowdSec restart is a window.** AppSec refuses connections for about 17-19 s then (measured with v1.8.3 and
   the CRS in-band rules). With `ban` (the default) every request gets 403 in that time. With `passthrough`, requests of
-  16 KiB or less pass uninspected. The daily hub task restarts CrowdSec only when the rules are not those it last started it
-  with (so also once after the first install or upgrade that keeps that record), at a random time
+  16 KiB or less pass uninspected. The daily hub task restarts CrowdSec only when the hub's list of installed rules (names, versions,
+  descriptions) is not the one it last started it with (so also once after the first install or upgrade that keeps that record), at a random time
   between 03:00 and 07:00. To choose the time yourself, use `-NoHubTask` and update the hub by hand.
 - **No config file, or one without `api_key`: every request passes uninspected.** The module then has no policy to
   apply. Only event 1003 at the start of the app pool says so. Raise an alert on it.

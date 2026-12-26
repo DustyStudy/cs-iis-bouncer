@@ -1335,6 +1335,17 @@ int main() {
         // The closed value counts: past 8x the body's length AppSec would drop it, and past 1000 arguments refuse the copy.
         const std::string longList = "{\"" + std::string(1000, 'K') + "\":[1,1,1,1,1,1,1,1,";
         CHECK(!UnsafeStructuredBody("application/json", longList, true) && UnsafeStructuredBody("application/json", longList + "\"1' union", true));
+        const std::string tight = "{\"" + std::string(740, 'K') + "\":[1,1,1,1,1,1,1,1,\"" + std::string(80, 'p');  // 6811 of 6824, of 6744 without the escape
+        CHECK(UnsafeStructuredBody("application/json", tight + "\\ud83d\\ude0", true) && !UnsafeStructuredBody("application/json", tight + std::string(10, 'p'), true));
+        // An ordinary document is never refused, wherever it is cut.
+        std::string doc = "{\"customer\":{\"id\":42,\"name\":\"O'Neil \\u00e9 \\ud83d\\ude00\",\"tags\":[\"a\",\"b\"]},\"orders\":[";
+        for (int k = 0; k < 40; ++k)
+            doc += "{\"orderId\":" + std::to_string(k) + ",\"shippingAddress\":{\"street\":\"1 Main St\",\"zip\":\"0123\"},\"note\":\"line\\nnext \\\"q\\\"\",\"items\":[{\"sku\":\"A-1\",\"qty\":2.5,\"ok\":true,\"x\":null}]},";
+        doc += "{}],\"html\":\"" + std::string(500, 'h') + "\"}";
+        for (size_t k = 1; k <= doc.size(); ++k) {
+            CHECK(!UnsafeStructuredBody("application/json", std::string_view(doc).substr(0, k), true));
+            copy(doc.substr(0, k), true);  // checks the copy
+        }
         std::string thousand = "{\"$a\":{},\"$b\":{},\"v\":[";
         for (int k = 0; k < 998; ++k) thousand += "\"abcdef\",";
         CHECK(Has(copy(thousand + "\"pay", true), "{\"$a,$b\":\"\",\"$a\":{}"));

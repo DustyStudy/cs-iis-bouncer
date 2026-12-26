@@ -2223,8 +2223,9 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
             if (e == kCut) {
                 if (!truncated || !whole) return !truncated;
                 total += (stack.empty() ? 11 : path) + (whole - i - 1);  // JsonCopy closes it: it counts as a whole one
-                if (found) ++found->entries, found->cut = whole, found->merge = total + looked > budget;
-                return total > budget;
+                const size_t left = (std::max)((whole + 1) * 8, size_t{4096});  // the copy can be shorter by a partial escape
+                if (found) ++found->entries, found->cut = whole, found->merge = total + looked > left;
+                return total > left;
             }
             size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
             if (found) ++found->entries;
