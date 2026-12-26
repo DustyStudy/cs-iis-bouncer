@@ -1228,10 +1228,11 @@ std::string PhpView(std::string_view args) {
 
 // The pairs of args, as classic ASP decodes them (EscapeStrayPercent), with each name and value cut at its first NUL:
 // asp.dll stores them as zero-terminated strings. It ends a name only at '=', so "cmd%00&x=1" is cmd=1.
+// A raw NUL, not an escaped one, ends the whole form there.
 std::string AspPairs(std::string_view args) {
     std::string out;
     bool name = true, cut = false;
-    for (size_t i = 0; i < args.size(); ++i) {
+    for (size_t i = 0; i < args.size() && args[i]; ++i) {
         const char c = args[i];
         if (c == (name ? '=' : '&')) name = !name, cut = false;
         else if (args.substr(i, 3) == "%00") cut = true;
@@ -3042,6 +3043,9 @@ public:
                 if (cut_ && !Close()) return false;
             if (runs_ >= (all_ || pass_ == 3 ? 1u : 2u)) {
                 if (from_ == 0 && to_ == dense_.size()) values_.resize(at_);  // the root's, maybe only its edges
+                // The last Fits() below, before the text is built.
+                const size_t more = spaced_.size() != dense_.size() ? spaced_.size() + 7 : 0;
+                if (loose_.size() + values_.size() + 2 * dense_.size() + 7 + more > cap_) return false;
                 Text(dense_);
                 if (spaced_.size() != dense_.size()) Text(spaced_);
             }
@@ -3093,6 +3097,7 @@ private:
     // Appends s to *to, decoded and escaped. In text a known entity's replacement is walked as markup.
     bool Decode(std::string_view s, Kind kind, int depth, std::string* to) {
         for (size_t i = 0; i < s.size();) {
+            if (to->size() > cap_) return false;  // entities in an attribute
             unsigned long cp = 0;
             size_t end = 0;  // past a reference
             if (s[i] == '&' && kind != Kind::Literal) {
@@ -3111,7 +3116,7 @@ private:
                         if (!cp && !name.empty() && kind == Kind::Text && !depth) {
                             refs_ = true;
                             if (pass_ == 3) {
-                                Piece(to, false);
+                                if (!Piece(to, false)) return false;
                                 EndNode();
                                 ref_ = dense_.size() + 1;
                                 i = e + 1;
@@ -3127,7 +3132,7 @@ private:
                                 if (!Decode(value, kind, depth + 1, to)) return false;
                             } else {
                                 again_ = true;
-                                Piece(to, false);
+                                if (!Piece(to, false)) return false;
                                 if (pass_ != 1) EndNode();
                                 if (!Walk(it->second, depth + 1)) return false;
                                 if (pass_ != 1) EndNode();
@@ -3157,13 +3162,15 @@ private:
         return true;
     }
 
-    // Moves a piece of text, escaped, into the text node being read.
-    void Piece(std::string* text, bool cdata) {
-        if (text->empty()) return;
+    // Moves a piece of text, escaped, into the text node being read. False when it cannot fit: Write adds all the text to
+    // values_ at the end, in both readings, so the last Fits() would fail too, but only after entities had filled the memory.
+    bool Piece(std::string* text, bool cdata) {
+        if (text->empty()) return true;
         const bool preserve = pass_ != 3 && !open_.empty() && open_.back().preserve;  // blanks are no text node there either
         if (!cdata && !node_ && !preserve && text->find_first_not_of(" \t\r\n") == std::string::npos) {
             blank_ = true;
         } else {
+            if (loose_.size() + values_.size() + dense_.size() + spaced_.size() + 2 * text->size() > cap_) return false;
             again_ |= !node_ && text->find_first_not_of(" \t\r\n&#;01239") == std::string::npos && text->find("&#") != std::string::npos;
             if (gap_) spaced_ += ' ';
             if (blank_) dense_ += ' ', spaced_ += ' ';
@@ -3174,6 +3181,7 @@ private:
             spaced_ += *text;
         }
         text->clear();
+        return true;
     }
 
     void EndNode() {
@@ -3212,7 +3220,9 @@ private:
         if (sent_) return true;
         std::string text;
         if (!Decode(v, Kind::Attribute, 0, &text)) return false;
-        if (!text.empty()) loose_.append("<t v=\"").append(text).append("\"/>");
+        if (text.empty()) return Fits();
+        loose_.reserve(loose_.size() + text.size() + 10);  // else the last append can double it while text is still there
+        loose_.append("<t v=\"").append(text).append("\"/>");
         return Fits();
     }
 
@@ -3228,7 +3238,7 @@ private:
                 if (s[i] == '<' && i + 1 == n) return true;  // cut before its name
                 const size_t e = (std::min)(s.find('<', i + 1), n);
                 if (!Decode(s.substr(i, e - i), Kind::Text, depth, &text)) return false;
-                Piece(&text, false);
+                if (!Piece(&text, false)) return false;
                 i = e;
                 continue;
             }
@@ -3244,7 +3254,7 @@ private:
             } else if (s.substr(i, 9) == "<![CDATA[") {
                 const size_t b = i + 9, e = (std::min)(s.find("]]>", b), n);
                 Decode(s.substr(b, e - b), Kind::Literal, depth, &text);
-                Piece(&text, true);
+                if (!Piece(&text, true)) return false;
                 EndNode();
                 i = (std::min)(e + 3, n);
             } else if (depth || s.substr(i, 9) != "<!DOCTYPE") {
@@ -3310,6 +3320,8 @@ private:
                 if (all_ && !Attribute(v)) return false;
             }
             if (s[j - 1] != '/') {
+                // 24 bytes for "<a>" is 8 times the body: only tags from entities can be more.
+                if (open_.size() * sizeof(Open) > cap_ / 2) return false;
                 unsigned* count = &names_[element];
                 ++*count;
                 open_.push_back({static_cast<unsigned>(dense_.size()), static_cast<unsigned>(spaced_.size() + gap_),
@@ -3665,8 +3677,10 @@ static bool TypedReadings(const std::string& contentType, std::string_view body,
     if (StartsWithI(sent, "application/json") || StartsWithI(sent, "multipart")) return true;
     typed.remove_prefix(SkipBlanks(typed, 0));  // as a StreamReader and string.Trim() do
     if (typed.empty() || typed[0] != '<' || !XmlMarkup(typed, 0)) return FlatJson(typed, limit).Write(out);
+    if (IsXmlType(sent)) return true;
     std::string values;
-    return IsXmlType(sent) || (XmlValues(typed, true, bodyCut).Write(&values) && XmlReadings(values, limit, out));
+    if (!XmlValues(typed, true, bodyCut).Write(&values)) return false;  // its buffers are gone before the readings are made
+    return XmlReadings(values, limit, out);
 }
 
 bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_view body, bool bodyCut, size_t limit,
