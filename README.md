@@ -11,7 +11,7 @@ A free, open-source [CrowdSec AppSec](https://docs.crowdsec.net/docs/appsec/intr
 component for IIS. It gives IIS and classic ASP.NET (.NET Framework) servers that have no WAF in
 front of them CrowdSec's virtual-patching rules.
 
-**Status: v0.5.0.** Security-reviewed. Every PR that changes the module, scripts or test kit runs the live
+**Status: v0.5.1.** Security-reviewed. Every PR that changes the module, scripts or test kit runs the live
 IIS + CrowdSec test on Windows Server 2022 and 2025. [Test results](docs/testing.md#live-test-results) say what was
 not measured. Read the [Limits](#limits) before you rely on it.
 
@@ -367,6 +367,21 @@ one. Script checks, binary hardening checks, fuzzing, CI and live test results a
 `PATH`. In Claude Code cloud sessions a Stop hook (`.claude/settings.json`) runs it before Claude ends
 a turn. The build and every Windows check stay in CI. [REVIEW.md](REVIEW.md) says what code review
 treats as Important here.
+
+### What's new in v0.5.1
+
+Security fixes; upgrade from v0.5.0 by running the new `install.ps1`. If you block already, set `log_only: true` first.
+
+- **High:** classic ASP reads a form when `Content-Type` merely names the form type, and AppSec read no fields. Such a
+  request is now blocked.
+- AppSec gets more requests the way the application reads them: classic ASP encodings and NUL bytes, XML entities,
+  UTF-32 JSON.
+- The module no longer answers a logon request from AppSec's port with the app pool's Windows identity.
+- XML entities can no longer make a request take far more memory than its size.
+- Install scripts load PowerShell modules from system folders only and warn about an unsafe CrowdSec log folder.
+
+**Now blocked in enforce mode:** an unquoted multipart field name with an apostrophe, a classic ASP request whose
+`Content-Type` names the form type without being a form, XML whose entities hold open very many elements.
 
 ### What's new in v0.5.0
 
