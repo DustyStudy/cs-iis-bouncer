@@ -1483,8 +1483,18 @@ void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash
     };
     MvcViews(a->args, index, add);
     if (escapeHash && (script & kScriptNet) && a->args.find(';') != std::string::npos) {
-        std::string owin = a->args;
-        std::replace(owin.begin(), owin.end(), ';', '&');
+        // Katana skips a piece without '=', so a list in a value ("ids=1;2;3") stays one argument. "/cart.do;jsessionid=1" in a
+        // value is no parameter of this application, and CRS 943120 blocks an argument of that name.
+        std::string owin;
+        EachPair(a->args, [&](std::string_view pair, size_t) {
+            for (size_t b = 0, e; b <= pair.size(); b = e + 1) {
+                e = (std::min)(pair.find(';', b), pair.size());
+                const std::string_view piece = pair.substr(b, e - b);
+                if (piece.size() < pair.size() && (piece.find('=') == std::string_view::npos || (b && KnownCookie(DecodeName(ArgAt(piece, 0).name))))) continue;
+                if (!owin.empty()) owin += '&';
+                owin += piece;
+            }
+        });
         addJoined(owin);
     }
     if (script & kScriptAsp) addJoined(AspPairs(EscapeStrayPercent(raw, escapeHash, AspCodePage())));
@@ -1498,7 +1508,7 @@ void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash
 // Shares out what AppSec is shown of a list. All of it goes with the primary call when that fits (use(extra) is false when
 // args with extra does not). Else what does not fit goes to rest, for one more call each, as complete lists: a rule on two
 // arguments sees both under the names one framework reads, however many others pad the request. Such a list has no more
-// pairs than the client sent. jar: the query's pairs that are cookies.
+// pairs than the client sent (counting those behind a ';' for OWIN). jar: the query's pairs that are cookies.
 // shortcut: over 1000 or kMaxQuery with those, they are cut into several lists, where a rule on two of them can miss; browsers
 // keep fewer.
 template <class Use>
@@ -2211,8 +2221,10 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
             size_t e = c == '"' ? SkipJsonString(s, i, &whole) : SkipJsonScalar(s, i);
             if (e == kBad) return true;
             if (e == kCut) {
-                if (found) found->cut = whole;
-                return !truncated;
+                if (!truncated || !whole) return !truncated;
+                total += (stack.empty() ? 11 : path) + (whole - i - 1);  // JsonCopy closes it: it counts as a whole one
+                if (found) ++found->entries, found->cut = whole, found->merge = total + looked > budget;
+                return total > budget;
             }
             size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
             if (found) ++found->entries;

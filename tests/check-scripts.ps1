@@ -1302,7 +1302,7 @@ if ($hubStr.Count -ne 1) { $fail++; 'FAIL install.ps1: hub script text not found
 else {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "hub $([guid]::NewGuid())"
     New-Item -ItemType Directory $tmp | Out-Null
-    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%2"=="update" if "%HUBNEW%"=="plant" copy "%~dp0planted" "%~dp0cs\config\config.yaml.local" >nul & icacls "%~dp0cs\config\config.yaml.local" /grant *S-1-5-32-545:W >nul', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@exit /b 0'
+    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%2"=="update" if "%HUBNEW%"=="plant" copy "%~dp0planted" "%~dp0cs\config\config.yaml.local" >nul & icacls "%~dp0cs\config\config.yaml.local" /grant *S-1-5-32-545:W >nul', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@if "%2"=="list" if not exist "%~dp0new" if "%HUBNEW%"=="avail" (echo a,"enabled,update-available",1) else (echo a,enabled,1)', '@exit /b 0'
     Set-Content "$tmp\crowdsec.cmd" -Encoding Ascii '@echo level=fatal 1>&2', '@exit /b %BADCFG%'
     New-CrowdsecTree "$tmp\cs"
     Set-Content "$tmp\planted" 'x'
@@ -1357,7 +1357,7 @@ exit $LASTEXITCODE
         @('it lets hundreds of accounts write', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
     foreach ($c in $hubCases) {
         Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
-        [IO.File]::WriteAllText("$tmp\hub-loaded.txt", '')  # CrowdSec runs the rules that are there
+        [IO.File]::WriteAllText("$tmp\hub-loaded.txt", "a,enabled,1`r`n")  # CrowdSec runs the rules that are there
         if ($c[0] -like 'it lets hundreds*') {  # the message would be longer than an event can be
             $long = Get-Acl -LiteralPath "$tmp\cs\config\config.yaml.local"
             foreach ($n in 1..600) { $long.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]"S-1-5-21-1111111111-2222222222-3333333333-$(100000 + $n)", 'WriteData', 'Allow'))) }
@@ -1379,6 +1379,8 @@ exit $LASTEXITCODE
     $restart = 'STOP START EVENT 1005 Information CrowdSec was restarted'
     foreach ($c in @(
         @('the first after an install, nobody knows what CrowdSec runs', @('none 0 0 ok', 'none 0 0 ok'), "0 $restart|0"),
+        @('an upgrade that fails', @('none 0 0 ok', 'upgrade avail 0 ok', 'none 1 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
+        @('the record cannot be written', @('none 0 0 ok', 'READONLY', 'none 1 0 ok', 'none 0 0 ok', 'WRITABLE', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error CrowdSec was not|1 EVENT 1005 Error CrowdSec was not|0 $restart|0"),
         @('AppSec did not listen', @('none 1 0 silent', 'none 0 0 ok', 'none 0 0 ok'), "1 STOP START EVENT 1005 Error CrowdSec was restarted,|0 $restart|0"),
         @('a bad config on the night of the upgrade', @('none 1 1 ok', 'none 0 0 ok', 'none 0 0 ok'), "1 EVENT 1005 Error crowdsec -t rejects|0 $restart|0"),
         @('an upgrade by hand', @('none 0 0 ok', 'upgrade 0 0 ok', 'BYHAND', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
@@ -1387,6 +1389,7 @@ exit $LASTEXITCODE
         Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
         $got = foreach ($night in $c[1]) {
             if ($night -eq 'BYHAND') { Set-Content "$tmp\new" 'x'; continue }
+            if ($night -in 'READONLY', 'WRITABLE') { [IO.File]::SetAttributes("$tmp\hub-loaded.txt", $(if ($night -eq 'READONLY') { 'ReadOnly' } else { 'Normal' })); continue }
             $a = $night -split ' '
             $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" $a[0] $a[1] $a[2] $a[3] 2>$null }
             (@("$LASTEXITCODE") + @($out | Where-Object { $_ -cmatch '^(STOP|START|WAITED|KILL|EVENT)\b' })) -join ' '
@@ -1545,6 +1548,10 @@ $verify = @(foreach ($t in $readme, [IO.File]::ReadAllText((Join-Path $root 'SEC
 $loose = @($verify | Where-Object { $_ -notmatch '--repo (DustyStudy/cs-iis-bouncer|"\$GH_REPO") --signer-workflow (DustyStudy/cs-iis-bouncer|"\$\{?GH_REPO\}?)/\.github/workflows/ci\.yml"? --source-ref "?refs/tags/(<tag>|\$\{?GITHUB_REF_NAME\}?)"? --deny-self-hosted-runners' })
 if ($verify.Count -ge 4 -and -not $loose -and $ciText.IndexOf('gh attestation verify "$base.zip"') -in 0..$ciText.IndexOf('unzip -q "$base.zip"')) { 'ok   every gh attestation verify pins workflow, ref and runner, and the release job runs the zip''s' }
 else { $fail++; "FAIL gh attestation verify in README.md, SECURITY.md and ci.yml: $($verify.Count) found, without all flags: $($loose -join ' ;; ')" }
+
+# test_appsec.cpp covers IoLimit itself; no unit test runs Init.
+if ([IO.File]::ReadAllText((Join-Path $root 'src\module.cpp')) -match 'csb::IoLimit limit\(\d+\);[^\r\n]*\r?\n\s*read = ReadConfigFile\(') { 'ok   the module reads its config file under a time limit' }
+else { $fail++; 'FAIL src/module.cpp: Init must hold an IoLimit while it reads the config file, or a lock on it blocks every worker process start' }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'

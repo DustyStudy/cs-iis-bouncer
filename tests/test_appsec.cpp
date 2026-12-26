@@ -1240,7 +1240,7 @@ int main() {
         CHECK(r.status == 0 && r.err == ERROR_WINHTTP_CANNOT_CONNECT && InBounds(r, t));
     }
 
-    // IoLimit: an open that waits for another handle's oplock ends; one that waits for nothing works; nothing is cancelled later.
+    // IoLimit: an open that waits for another handle's oplock ends; one that waits for nothing works.
     {
         wchar_t dir[MAX_PATH], tmp[MAX_PATH];
         GetTempPathW(MAX_PATH, dir);

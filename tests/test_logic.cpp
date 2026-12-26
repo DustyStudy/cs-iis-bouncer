@@ -1332,6 +1332,12 @@ int main() {
         CHECK(copy("{\"id\":\"\\ud83d\\ude00", true) == "{\"id\":\"\\ud83d\\ude00\"" && copy("{\"id\":\"a\\\"", true) == "{\"id\":\"a\\\"\"");
         CHECK(copy("{\"$ne\":{},\"id\":\"pay", true) == "{\"$ne\":\"\",\"$ne\":{},\"id\":\"pay\"");
         CHECK(copy("{\"id\":\"x\",\"na", true).empty() && copy("{\"id\":\"x\"", true).empty() && copy("{\"id\":12", true).empty());
+        // The closed value counts: past 8x the body's length AppSec would drop it, and past 1000 arguments refuse the copy.
+        const std::string longList = "{\"" + std::string(1000, 'K') + "\":[1,1,1,1,1,1,1,1,";
+        CHECK(!UnsafeStructuredBody("application/json", longList, true) && UnsafeStructuredBody("application/json", longList + "\"1' union", true));
+        std::string thousand = "{\"$a\":{},\"$b\":{},\"v\":[";
+        for (int k = 0; k < 998; ++k) thousand += "\"abcdef\",";
+        CHECK(Has(copy(thousand + "\"pay", true), "{\"$a,$b\":\"\",\"$a\":{}"));
         {
             std::string full;  // never over the limit, though the cut body alone fills it
             CHECK(JsonCopy("application/json", "{\"id\":\"abcd", true, 11, &full) && full == "{\"id\":\"abc\"" + std::string());
@@ -2047,6 +2053,9 @@ int main() {
         CHECK(uri("") == "/p.ashx?x=1;cmd=pay&x=1&cmd=pay");
         ri.uri = "/p.ashx?x=1;id=a/*;id=*/b";
         CHECK(Has(uri(""), "&id=a/*,*/b"));
+        // Only what is a parameter to it: no piece without '=', and no session id of a URL in a value (CRS 943120).
+        ri.uri = "/p.ashx?ids=1;2;3&u=/c.do;jsessionid=1A&amp;SessionID=5&b=2";
+        CHECK(uri("") == "/p.ashx?ids=1;2;3&u=/c.do;jsessionid=1A&amp;SessionID=5&b=2&ids=1&u=/c.do");
         ri.uri = "/p.ashx?x=1%3Bcmd=pay";
         CHECK(uri("") == "/p.ashx?x=1%3Bcmd=pay");
         ri.script = 0, ri.uri = "/p.ashx?x=1;cmd=pay";

@@ -112,7 +112,8 @@ tests so far, is in [Testing](testing.md#live-test-results).
   sees as part of `x`, so a rule keyed to `cmd` misses it. 8.0.18, 9.0.8 and 10.0 do not (all read from their source code).
   Update the runtime, or write such a rule over the whole `Cookie` header.
 - **OWIN (Katana):** its `Request.Query` splits at `;` too, and AppSec gets the query that way as well when System.Web runs
-  the request. Its form reader also drops blanks in front of a name (`a=1&%0D%0Acmd=...` sent raw, not encoded), which
+  the request, without session ids (`;jsessionid=`), which the CRS would block. A query with over 1000 `name=value` pairs,
+  counted at `&` and `;`, is over AppSec's argument limit then. Its form reader also drops blanks in front of a name (`a=1&%0D%0Acmd=...` sent raw, not encoded), which
   AppSec keeps, so a rule keyed to that name misses it.
 - **AppSec stops reading a body after its `body_read_timeout`** (default 1 s) and inspects what arrived. An AppSec on
   this server gets a body of a few MiB well within that. With a remote or overloaded one, raise it, or the end of a

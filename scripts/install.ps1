@@ -1124,6 +1124,7 @@ Assert-CrowdsecFile
 `$after = & '$Cscli' hub list -o raw | Out-String
 `$listed = `$LASTEXITCODE -eq 0
 Test-Hub list
+`$after = `$after -replace ',update-available|"'  # a failed upgrade changes no rule (the quotes are only there with a comma)
 # Every night, also when nothing changed: a config CrowdSec cannot load is reported until someone fixes it.
 Assert-CrowdsecFile
 & '$Crowdsec' -c '$CrowdsecConfig' -t *> `$null
@@ -1133,6 +1134,8 @@ if (`$LASTEXITCODE -ne 0) { Stop-WithEvent 'crowdsec -t rejects the config; Crow
 # restart, or an admin upgraded by hand. No file yet: nobody knows, so once. No list: not every night, but once it works again.
 `$loaded = "`$PSScriptRoot\hub-loaded.txt"
 if (-not `$listed -or ([IO.File]::Exists(`$loaded) -and [IO.File]::ReadAllText(`$loaded) -ceq `$after)) { exit `$failed }
+# Before the restart: if it cannot be written, every night would restart CrowdSec. Should this run end early, the next one restarts it.
+try { [IO.File]::WriteAllText(`$loaded, 'restart due') } catch { Stop-WithEvent "CrowdSec was not restarted and runs the old rules, because `$loaded cannot be written: `$_ Fix that, and restart CrowdSec to load the new rules now." }
 # Not Restart-Service: CrowdSec's stop can hang, and it would wait forever. After 60 s its own process (by PID) is killed.
 `$svc = Get-Service crowdsec
 try { if (`$svc.Status -notin 'Stopped', 'StopPending') { `$svc.Stop() } } catch { `$null = `$_ }  # no answer to the stop: wait, then kill
