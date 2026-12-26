@@ -11,7 +11,7 @@ For Each n In Request.Cookies
         Response.Write n & "=" & Request.Cookies(n) & vbLf
     End If
 Next
-' Every form field the same way (rows 40k and 40l).
+' Every form field the same way (rows 40k to 40m).
 For Each n In Request.Form
     Response.Write n & "=" & Request.Form(n) & vbLf
 Next

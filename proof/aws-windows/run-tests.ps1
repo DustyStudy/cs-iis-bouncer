@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Runs the live tests (blocks 0-40) on the proof instance.
+  Runs the live tests (blocks 0-41) on the proof instance.
 .DESCRIPTION
   Sends every request to http://localhost (no laptop proxy in the way), reads the bouncer's events that each
   request produced, and prints one compact PASS/FAIL/OBSERVE/SKIP table (small enough for SSM's 24,000-char
@@ -1252,7 +1252,7 @@ try {
     }
 
     # ---- 40: what the module asks AppSec, and how often, with a stand-in for AppSec: no verdict here depends on rules ----
-    if (Test-Block @(97..108 | ForEach-Object { "40$([char]$_)" })) {
+    if (Test-Block @(97..109 | ForEach-Object { "40$([char]$_)" })) {
         $fake = New-Object FakeAppsec
         $asked = @{ appsec_url = "http://127.0.0.1:$($fake.Port)/"; appsec_timeout_ms = 30000; trusted_proxies = '127.0.0.0/8, ::1' }
         $phpDir = 'C:\inetpub\wwwroot\phpapp'
@@ -1308,6 +1308,13 @@ try {
                 Write-Detail "[40$($c[0])] the page: $($read -join ' | ')"
                 Add-AskedRow "40$($c[0])" "AppSec sees $($c[1])" '200, all seen' $r (-not $unseen -and -not $other) "not seen: $($unseen -join ' | '); not read: $($other -join ' | ')"
             }
+            # asp.dll looks for the form type anywhere in the header. First in log_only, which shows that the page reads the form.
+            $asForm = @('Content-Type: text/plain; application/x-www-form-urlencoded'), (New-Body '40m.txt' 'id=1%27+union')
+            Set-BouncerConfig @{ log_only = 'true' }
+            $read = (Invoke-Req '/cookies.asp' POST $asForm[0] $asForm[1]).body -replace '\s+', ' '
+            Set-BouncerConfig @{ log_only = 'false' }
+            Test-Req '40m' 'text/plain; ...form-urlencoded: Request.Form reads it' '/cookies.asp' POST $asForm[0] $asForm[1] -Want 403 -EventId 1000 -EventText 'or a form to classic ASP alone reason=body_type'
+            Set-LastRow ($read -ceq "id=1' union ") "in log_only the page read '$read'"
             if ($php) {
                 New-Item -ItemType Directory -Force $phpDir | Out-Null
                 Set-Content -Encoding ASCII "$phpDir\web.config" "<?xml version=`"1.0`"?><configuration><system.webServer><handlers><add name=`"ProofPhp`" path=`"*.php`" verb=`"*`" modules=`"FastCgiModule`" scriptProcessor=`"$php`" resourceType=`"File`" /></handlers></system.webServer></configuration>"
@@ -1379,6 +1386,16 @@ try {
                 Remove-Item -Recurse -Force $phpDir
             }
         }
+    }
+
+    # ---- 41: the text of a 403 must not reach the client as the start of the next answer on the connection ----
+    if (Test-Block @('41')) {
+        $two = (Get-Head $XssQuery -Method HEAD).Replace("Connection: close`r`n", '') + (Get-Head '/x.aspx' -Method GET)
+        $r = [LiveClient]::Send($two, $null, $null, 0, 60000).Result
+        # Body: all that follows the headers of the first answer.
+        $next = ($r.Body -split "`r`n")[0]
+        Add-Row '41' 'HEAD that gets 403, then a GET on the same connection' '403, then 200' "$($r.Code), then $next" $(if ($r.Code -eq 403 -and $next -cmatch '^HTTP/1\.1 200 ') { 'PASS' } else { 'FAIL' }) $r.Error
+        Write-Detail "[41] $($r.Code) $($r.Error); after its headers: $($r.Body)"
     }
 
     # ---- 27: CrowdSec restart probe (bounded stop) ----

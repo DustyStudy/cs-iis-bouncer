@@ -81,6 +81,9 @@ tests so far, is in [Testing](testing.md#live-test-results).
 - **Long XML text:** AppSec gets the text of each element [joined over its child elements](how-it-works.md#json-and-xml-bodies),
   but of a text over 2 KB only the first and last 1 KB as a value of its own. The whole text is part of the document's
   text. A rule that must match exactly the whole of such a value misses it.
+- **Entity references in XML attributes:** a loop over `XmlTextReader.ReadAttributeValue` that adds up the text parts reads
+  `a="un&x;ion"` as `union`, while AppSec sees the reference. AppSec gets only the
+  [text of elements](how-it-works.md#json-and-xml-bodies) without such references. `GetAttribute` keeps them.
 - **Names of empty JSON members** that do not fit into the 1000 arguments go as one argument, joined with commas. A
   rule that compares a whole name then misses them.
 - **PHP and classic ASP under another name.** Their way to read names, `%` and cookies is shown to AppSec when the path
@@ -93,6 +96,11 @@ tests so far, is in [Testing](testing.md#live-test-results).
   the server's ANSI code page makes it (1252 when that is UTF-8). A site that sets another one (`codePage` in IIS,
   `@CODEPAGE`, `Session.CodePage`) can read a few characters differently, and a rule can miss those. A UTF-8 page replaces
   none.
+- **Classic ASP with a Chinese, Japanese or Korean code page** (932, 936, 949 or 950, of the server or set by the site).
+  There a lead byte such as `%81` takes the next byte with it, so classic ASP reads a `&` or `=` behind it (and a `;` in a
+  cookie) as part of the value: `id=1/*%81&*/union` is one value. AppSec splits there and sees `id=1/*%81` and an argument
+  named `*/union`. Rules over all arguments and names still see each piece; one keyed to `id`, or that needs both pieces,
+  misses. This comes from reading the code of `asp.dll`.
 - **Cookies:** ASP.NET Core URL-decodes cookie values (`a=%3Cx%3E` reads as `<x>`), AppSec gets them as sent. CRS and
   the hub's cookie rules decode first; a custom rule keyed to a cookie needs a `urldecode` transform. Known session and
   tracking cookies (`ASP.NET_SessionId`, `PHPSESSID`, `_ga` and so on) are not shown to AppSec as arguments, because

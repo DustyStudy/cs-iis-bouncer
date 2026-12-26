@@ -175,7 +175,8 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out);
 
 // The copy of an XML body AppSec inspects, when UnsafeStructuredBody is false for it. InnerText and XElement.Value join an
-// element's text across its child elements ("<q>un<x/>ion</q>" is "union"), while AppSec keeps each piece apart: the joined
+// element's text across its child elements ("<q>un<x/>ion</q>" is "union"), and a loop over XmlTextReader's text nodes across
+// an entity reference ("un&x;ion"), while AppSec keeps each piece apart: the joined
 // texts go in front of the body, as "<t>...</t>" (in front, as a cut body can end inside a comment), or into rest when the
 // copy would be longer than limit. A start tag at the end of a cut body is completed, else AppSec drops its attributes.
 // *out stays empty when there is nothing to change. False when the texts pass 8x the body or kMaxReadings.
@@ -190,7 +191,8 @@ bool XmlCopy(const std::string& contentType, std::string_view body, bool truncat
 // - a body SniffBodyType recognises, as that type, with its JsonCopy or XmlCopy;
 // - any other body that starts as JSON under a type AppSec does not parse, a cut one and a form too: its values, as flat
 //   JSON documents of at most 1000 (lenient JSON, or over 1000 values), read as UTF-16 and UTF-32 too when it starts as that;
-// - one that starts as XML: a document of all its values, with internal entities expanded, others left out, and text joined as .NET's readers do,
+// - one that starts as XML: a document of all its values, with internal entities expanded, others left out, and text joined as .NET's readers do
+//   (once more without any reference to an entity, as an XmlTextReader loop over the text nodes reads it),
 //   and of its DOCTYPE the quoted values.
 // False is a detection (form_copy): the copy or the readings pass their limits (the values 8x the body, 16x for JSON; the
 // cookies' arguments what kMaxReadings calls hold), or a DOCTYPE uses a parameter entity. Then copy is empty and out has the
@@ -229,7 +231,9 @@ bool FailureBlocks(const Policy& p, size_t appsecBytes, bool timedOut = false);
 // (prefix match) and JSON or XML to ASP.NET Core (application/x-www-form-urlencoded+json), or JSON to
 // classic MVC (prefix "application/json") and XML to ASP.NET Core (application/json+xml). AppSec can parse
 // the body only one way.
-bool AmbiguousBodyType(const std::string& contentType);
+// With kScriptAsp in script also any other type that names application/x-www-form-urlencoded anywhere, a parameter or a
+// multipart boundary too: asp.dll looks for that text in the whole lower-cased header and then fills Request.Form.
+bool AmbiguousBodyType(const std::string& contentType, unsigned script = 0);
 
 // True when Content-Type names a charset other than utf-8, us-ascii, iso-8859-1 or windows-1252, or
 // names one more than once: ASP.NET decodes the body with it (ibm037, utf-16, utf-7...), AppSec does not.

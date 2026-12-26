@@ -845,7 +845,10 @@ bool IsFormUrlencoded(const std::string& contentType) {
     return StartsWithI(Trim(AppsecContentType(contentType)), "application/x-www-form-urlencoded");
 }
 
-bool AmbiguousBodyType(const std::string& contentType) {
+bool AmbiguousBodyType(const std::string& contentType, unsigned script) {
+    if ((script & kScriptAsp) && !IsFormUrlencoded(contentType) &&
+        Lower(contentType).find("application/x-www-form-urlencoded") != std::string::npos)
+        return true;
     std::string sent = AppsecContentType(contentType);
     if (StartsWithI(Trim(contentType), "application/x-www-form-urlencoded"))  // a form to System.Web
         return !StartsWithI(sent, "application/x-www-form-urlencoded");
@@ -1223,6 +1226,20 @@ std::string PhpView(std::string_view args) {
     return out;
 }
 
+// The pairs of args, as classic ASP decodes them (EscapeStrayPercent), with each name and value cut at its first NUL:
+// asp.dll stores them as zero-terminated strings. It ends a name only at '=', so "cmd%00&x=1" is cmd=1.
+std::string AspPairs(std::string_view args) {
+    std::string out;
+    bool name = true, cut = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const char c = args[i];
+        if (c == (name ? '=' : '&')) name = !name, cut = false;
+        else if (args.substr(i, 3) == "%00") cut = true;
+        if (!cut) out += c;
+    }
+    return out;
+}
+
 // Cookies no application reads as a parameter: session ids, on whose names CRS 943110 and 943120 block an argument, and
 // those of common trackers, which CRS leaves out of its cookie rules.
 bool KnownCookie(const std::string& decoded) {
@@ -1313,11 +1330,12 @@ void CookieArgs(std::string_view name, std::string_view value, unsigned script, 
         PctKeep(&out, s);
         return out;
     };
-    auto asp = [&php](std::string_view s) {  // as in a query, '+' too: last, since a raw space is dropped
+    auto aspText = [](std::string_view s) {  // as in a query, '+' too: last, since a raw space is dropped
         std::string out = EscapeStrayPercent(s, false, AspCodePage());
         std::replace(out.begin(), out.end(), '+', ' ');
-        return php(out);
+        return out;
     };
+    auto asp = [&](std::string_view s) { return AspPairs(php(aspText(s))); };  // a single name or value: php leaves no '&' or '='
     auto keys = [&](auto read) {
         if (value.find('=') == std::string_view::npos) return;
         std::string list;
@@ -1346,7 +1364,7 @@ void CookieArgs(std::string_view name, std::string_view value, unsigned script, 
         view(php(old) + "=" + php(value));
     }
     if (script & kScriptAsp) {
-        add(asp(name), asp(value));
+        add(asp(name), php(AspPairs(aspText(value))));  // each key's name and value cut on its own
         keys(asp);
     }
 }
@@ -1438,7 +1456,7 @@ std::string Without(std::string_view args, std::vector<size_t> joined) {
 }
 
 // Fills views: MVC's names and, for its scripts (see ScriptOf), PHP's, and for classic ASP the pairs as it decodes them:
-// without stray '%' and raw whitespace ("%S%E%LE\nCT"). raw: args before EscapeStrayPercent. index: see MvcViews.
+// without stray '%' and raw whitespace ("%S%E%LE\nCT"), cut at a NUL. raw: args before EscapeStrayPercent. index: see MvcViews.
 void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash, bool index, size_t limit) {
     auto add = [a](std::string v) {
         if (!NewPairs(v, a->args).empty() && std::find(a->views.begin(), a->views.end(), v) == a->views.end())
@@ -1446,7 +1464,7 @@ void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash
     };
     MvcViews(a->args, index, add);
     if (script & kScriptAsp) {
-        const std::string asp = EscapeStrayPercent(raw, escapeHash, AspCodePage());
+        const std::string asp = AspPairs(EscapeStrayPercent(raw, escapeHash, AspCodePage()));
         std::vector<size_t> joined;
         const std::string joins = asp == a->args ? std::string() : JoinRepeated({asp}, 1, 1, &joined);
         if (Pairs(asp) + Pairs(joins) < kMaxArgs && joins.size() <= limit - (std::min)(limit, asp.size())) {
@@ -2020,7 +2038,7 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
         l->joins += JoinParams(queryArgs, l->args, headers, 0, 2, &l->joined);
     }
     a.joins += NewPairs(classic.joins, a.joins);
-    AddViews(&a, a.args, script & ~kScriptAsp, false, HasIndex(queryArgs), limit);  // classic ASP reads no multipart form
+    AddViews(&a, a.args, script & ~kScriptAsp, false, HasIndex(queryArgs), limit);  // classic ASP reads no multipart form (but see AmbiguousBodyType)
     std::string parts;
     const size_t room = limit - (std::min)(limit, body.size());
     auto use = [&](const std::string& extra) {
@@ -2999,6 +3017,8 @@ size_t Boundary(std::string_view s, size_t i) {
 // more pieces of text, so that a rule on a value's start, end or word boundary sees it. Over 2 KB only its first and last
 // 1 KB: what is further inside has the same neighbours in the body's own value. Each join goes out twice when the two
 // differ: without the whitespace-only pieces (XmlDocument's default) and with each run of them as one space.
+// Text with a reference to an entity goes out once more without the reference, declared or not: XmlTextReader gives it as a
+// node of its own and never checks its declaration, so a loop over the text nodes reads "un&x;ion" as "union".
 class XmlValues {
 public:
     // all: also the attributes, each piece of text, entities expanded, and the DOCTYPE's quoted values, for a body AppSec's reader
@@ -3020,7 +3040,7 @@ public:
             if (!Segment()) return false;
             for (; !open_.empty(); Pop())
                 if (cut_ && !Close()) return false;
-            if (runs_ >= (all_ ? 1u : 2u)) {
+            if (runs_ >= (all_ || pass_ == 3 ? 1u : 2u)) {
                 if (from_ == 0 && to_ == dense_.size()) values_.resize(at_);  // the root's, maybe only its edges
                 Text(dense_);
                 if (spaced_.size() != dense_.size()) Text(spaced_);
@@ -3029,8 +3049,9 @@ public:
             // XmlDocument drops the blank in "&a; &b;" and keeps "&#32;" (not "&#x20;") alone between two tags (mostly: not after an entity),
             // XElement does the opposite: once more its way, and with entities once with neither kept.
             sent_ = true;
-            if (again_ && pass_ < (entities_.empty() ? 1 : 2)) {
-                ++pass_;
+            const int next = again_ && pass_ < (entities_.empty() ? 1 : 2) ? pass_ + 1 : 3;
+            if (next < 3 || (refs_ && pass_ < 3 && !repeat_)) {
+                pass_ = next;
                 doctype_ = false;
             } else if (ignored_ != std::string_view::npos) {
                 body_ = body_.substr(ignored_);
@@ -3039,7 +3060,8 @@ public:
                 entities_.clear();
                 spaces_.clear();
                 external_ = false;
-                sent_ = again_ = false;
+                sent_ = again_ = refs_ = false;
+                repeat_ = same_;
                 pass_ = 0;
             } else {
                 break;
@@ -3048,6 +3070,7 @@ public:
             runs_ = segRuns_ = segDense_ = segSpaced_ = work_ = 0;
             gap_ = false;
             from_ = to_ = std::string::npos;
+            ref_ = 0;
         }
         *out = loose_ + values_;
         return true;
@@ -3085,6 +3108,16 @@ private:
                         cp = name == "lt" ? '<' : name == "gt" ? '>' : name == "amp" ? '&' : name == "quot" ? '"' : name == "apos" ? '\'' : 0;
                         const auto it = cp ? entities_.end() : entities_.find(name);
                         if (cp) end = e + 1;
+                        if (!cp && !name.empty() && kind == Kind::Text && !depth) {
+                            refs_ = true;
+                            if (pass_ == 3) {
+                                Piece(to, false);
+                                EndNode();
+                                ref_ = dense_.size() + 1;
+                                i = e + 1;
+                                continue;
+                            }
+                        }
                         if (it != entities_.end()) {
                             work_ += it->second.size() + 1;
                             if (depth >= 16 || work_ > cap_) return false;
@@ -3102,7 +3135,7 @@ private:
                             i = e + 1;
                             continue;
                         }
-                        // Undeclared: libxml2 leaves it out when an external DTD could declare it; .NET refuses the document.
+                        // Undeclared: libxml2 leaves it out when an external DTD could declare it; XmlDocument refuses the document.
                         if (!cp && external_ && !name.empty()) {
                             i = e + 1;
                             continue;
@@ -3127,7 +3160,7 @@ private:
     // Moves a piece of text, escaped, into the text node being read.
     void Piece(std::string* text, bool cdata) {
         if (text->empty()) return;
-        const bool preserve = !open_.empty() && open_.back().preserve;
+        const bool preserve = pass_ != 3 && !open_.empty() && open_.back().preserve;  // blanks are no text node there either
         if (!cdata && !node_ && !preserve && text->find_first_not_of(" \t\r\n") == std::string::npos) {
             blank_ = true;
         } else {
@@ -3155,21 +3188,22 @@ private:
         Text(all.substr(Boundary(s, s.size() - 1024)));
     }
 
-    // The text since these offsets, unless it is what went out last (an element whose text is all in one child).
+    // The text since these offsets, unless it is what went out last (an element whose text is all in one child), or pass 3
+    // left no reference out of it.
     bool Emit(size_t dense, size_t spaced) {
-        if (dense == from_ && dense_.size() == to_) return true;
+        if ((dense == from_ && dense_.size() == to_) || (pass_ == 3 && ref_ <= dense)) return true;
         from_ = dense, to_ = dense_.size(), at_ = values_.size();
         Edges(dense_, dense);
         if (spaced_.size() - spaced != dense_.size() - dense) Edges(spaced_, spaced);
         return Fits();
     }
-    bool Close() { return runs_ - open_.back().runs < 2 || Emit(open_.back().dense, open_.back().spaced); }
+    bool Close() { return runs_ - open_.back().runs < (pass_ == 3 ? 1u : 2u) || Emit(open_.back().dense, open_.back().spaced); }
     void Pop() {
         --*open_.back().name;
         open_.pop_back();
     }
     // The text between two tags: one value to a reader, whatever comments and CDATA sections it is made of.
-    bool Segment() { return !all_ || runs_ == segRuns_ || Emit(segDense_, segSpaced_); }
+    bool Segment() { return (!all_ && pass_ != 3) || runs_ == segRuns_ || Emit(segDense_, segSpaced_); }
 
     // .NET leaves out the '&' or CR at the end of an entity's replacement text in the default of an attribute.
     static bool Lossy(std::string_view replacement) { return !replacement.empty() && (replacement.back() == '&' || replacement.back() == '\r'); }
@@ -3377,6 +3411,7 @@ private:
             }
         }
         *at = i = (std::min)(i + 1, n);
+        same_ |= ignored_ == i;
         // It ends there to that reader too, which then differs only in having no default xml:space.
         if (ignored_ == i && std::none_of(spaces_.begin(), spaces_.end(), [](const auto& e) { return e.second; })) ignored_ = std::string_view::npos;
         if (!all_ || sent_) return true;
@@ -3450,6 +3485,9 @@ private:
     bool blank_ = false, node_ = false;                      // the text node so far is whitespace only, is in the text
     int pass_ = 0;                                           // 1, 2: another reading of blanks; again_: it can differ
     bool again_ = false;
+    bool refs_ = false;                                      // the text has a reference to an entity: pass 3 leaves them out
+    size_t ref_ = 0;                                         // in pass 3: one past the last one's place in dense_, 0: none
+    bool same_ = false, repeat_ = false;                     // the document goes on at ignored_ in both walks: one pass 3 will do
     bool sent_ = false;                                      // loose_ is complete
     bool lossy_ = false, drop_ = false;                      // see Lossy: an entity is, leave it out
     bool doctype_ = false;                                   // one with an internal subset was read
