@@ -50,8 +50,8 @@ out\fuzz\fuzz_logic.exe -dict=tests\fuzz\fuzz.dict -max_total_time=60 -timeout=1
 ```
 
 A crash is written as `crash-<sha1>` in the current folder; pass that file to the exe to reproduce
-it. CI fuzzes for 5 minutes on pull requests, pushes to main and `v*` tags (not a required check
-on pull requests; releases wait for it).
+it. CI fuzzes for 5 minutes on pull requests, pushes to main and `v*` tags (a required check
+on pull requests; releases wait for it too).
 
 ## CI
 

@@ -306,11 +306,15 @@ void Init() {
     g_eventSource = RegisterEventSourceW(nullptr, kEventSource);
     std::string text;
     DWORD err;
-    bool read = ReadConfigFile(&text, &err);
-    // A writer (install.ps1, an editor) may hold the file for a moment: wait up to 2 s for it.
-    for (int i = 0; !read && (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) && i < 20; ++i) {
-        Sleep(100);
+    bool read;
+    {
+        csb::IoLimit limit(10000);  // for a slow disk; an oplock holder would block the start of every worker process
         read = ReadConfigFile(&text, &err);
+        // A writer (install.ps1, an editor) may hold the file for a moment: wait up to 2 s for it.
+        for (int i = 0; !read && (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) && i < 20; ++i) {
+            Sleep(100);
+            read = ReadConfigFile(&text, &err);
+        }
     }
     std::string copy;
     const bool haveCopy = csb::ReadConfigCopy(HKEY_LOCAL_MACHINE, &copy);

@@ -256,6 +256,30 @@ bool TrustedConfigFile(HANDLE f) {
     return trusted;
 }
 
+IoLimit::IoLimit(DWORD ms) : ms_(ms) {
+    // Without one of these there is no limit, as for any other program that opens the file.
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &caller_, THREAD_TERMINATE, FALSE, 0) &&
+        (done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr)) != nullptr)
+        watcher_ = CreateThread(nullptr, 0, Watch, this, 0, nullptr);
+}
+
+IoLimit::~IoLimit() {
+    if (watcher_) {  // joined, so it cancels nothing the thread does later
+        SetEvent(done_);
+        WaitForSingleObject(watcher_, INFINITE);
+        CloseHandle(watcher_);
+    }
+    if (done_) CloseHandle(done_);
+    if (caller_) CloseHandle(caller_);
+}
+
+DWORD WINAPI IoLimit::Watch(void* self) {
+    const IoLimit& l = *static_cast<IoLimit*>(self);
+    // Again and again: a cancel between two calls hits nothing.
+    for (DWORD wait = l.ms_; WaitForSingleObject(l.done_, wait) == WAIT_TIMEOUT; wait = 50) CancelSynchronousIo(l.caller_);
+    return 0;
+}
+
 bool ReadConfigCopy(HKEY root, std::string* out) {
     std::string copy(1024 * 1024 - 1, '\0');  // read in one call, so install.ps1 cannot change the size in between
     HKEY key = nullptr;

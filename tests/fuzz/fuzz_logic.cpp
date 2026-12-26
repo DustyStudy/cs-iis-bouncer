@@ -200,7 +200,8 @@ void Run(uint8_t sel, std::string_view d) {
         std::string out;
         if (!JsonCopy("application/json", d, (sel & 0x80) != 0, 2 * d.size(), &out)) abort();  // never over 2x
         if (out.empty()) break;
-        if (out.size() <= d.size() || out.size() > 2 * d.size()) abort();
+        // Shorter only when a cut body lost a partial escape at its end.
+        if ((!(sel & 0x80) && out.size() <= d.size()) || out.size() > 2 * d.size()) abort();
         for (std::string_view b : {d, std::string_view(out)})  // a refused body has no copy, and AppSec reads the copy
             if (UnsafeStructuredBody("application/json", b, (sel & 0x80) != 0)) abort();
         break;

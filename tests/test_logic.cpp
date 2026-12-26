@@ -1316,7 +1316,7 @@ int main() {
         auto copy = [](const std::string& b, bool cut = false) {
             std::string out;
             CHECK(JsonCopy("application/json; charset=utf-8", b, cut, 1 << 21, &out));
-            CHECK(out.empty() || (out.size() > b.size() && out.size() <= 2 * b.size() && !UnsafeStructuredBody("application/json", out, cut)));
+            CHECK(out.empty() || ((cut || out.size() > b.size()) && out.size() <= 2 * b.size() && !UnsafeStructuredBody("application/json", out, cut)));
             return out;
         };
         CHECK(copy("{\"username\":\"admin\",\"password\":{\"$ne\":{}}}") == "{\"username\":\"admin\",\"password\":{\"$ne\":\"\",\"$ne\":{}}}");
@@ -1325,6 +1325,36 @@ int main() {
         CHECK(copy("{\"a.b\":{\"c\":{}}}") == "{\"a.b\":{\"c\":\"\",\"c\":{}}}");  // the unusual name is a parent's
         CHECK(copy("{\"__proto__\":{\"isAdmin\":{}}}") == "{\"__proto__\":{\"isAdmin\":\"\",\"isAdmin\":{}}}");
         CHECK(copy("{\"a'\":{},\"b", true) == "{\"a'\":\"\",\"a'\":{},\"b" && copy("{\"a'\":{", true).empty());
+        // A body cut inside a string value: gjson drops a string without its end, so AppSec's copy gets one. Not in a name.
+        CHECK(copy("{\"id\":\"1' union", true) == "{\"id\":\"1' union\"" && copy("{\"id\":\"", true) == "{\"id\":\"\"" && copy("\"ab", true) == "\"ab\"");
+        for (const char* part : {"\\", "\\u", "\\u00", "\\ud83d", "\\ud83d\\", "\\ud83d\\ude0"})
+            CHECK(copy(std::string("{\"a\":[1,{\"id\":\"x\\\\") + part, true) == "{\"a\":[1,{\"id\":\"x\\\\\"");
+        CHECK(copy("{\"id\":\"\\ud83d\\ude00", true) == "{\"id\":\"\\ud83d\\ude00\"" && copy("{\"id\":\"a\\\"", true) == "{\"id\":\"a\\\"\"");
+        CHECK(copy("{\"$ne\":{},\"id\":\"pay", true) == "{\"$ne\":\"\",\"$ne\":{},\"id\":\"pay\"");
+        CHECK(copy("{\"id\":\"x\",\"na", true).empty() && copy("{\"id\":\"x\"", true).empty() && copy("{\"id\":12", true).empty());
+        // The closed value counts: past 8x the body's length AppSec would drop it, and past 1000 arguments refuse the copy.
+        const std::string longList = "{\"" + std::string(1000, 'K') + "\":[1,1,1,1,1,1,1,1,";
+        CHECK(!UnsafeStructuredBody("application/json", longList, true) && UnsafeStructuredBody("application/json", longList + "\"1' union", true));
+        const std::string tight = "{\"" + std::string(740, 'K') + "\":[1,1,1,1,1,1,1,1,\"" + std::string(80, 'p');  // 6811 of 6824, of 6744 without the escape
+        CHECK(UnsafeStructuredBody("application/json", tight + "\\ud83d\\ude0", true) && !UnsafeStructuredBody("application/json", tight + std::string(10, 'p'), true));
+        // An ordinary document is never refused, wherever it is cut.
+        std::string doc = "{\"customer\":{\"id\":42,\"name\":\"O'Neil \\u00e9 \\ud83d\\ude00\",\"tags\":[\"a\",\"b\"]},\"orders\":[";
+        for (int k = 0; k < 40; ++k)
+            doc += "{\"orderId\":" + std::to_string(k) + ",\"shippingAddress\":{\"street\":\"1 Main St\",\"zip\":\"0123\"},\"note\":\"line\\nnext \\\"q\\\"\",\"items\":[{\"sku\":\"A-1\",\"qty\":2.5,\"ok\":true,\"x\":null}]},";
+        doc += "{}],\"html\":\"" + std::string(500, 'h') + "\"}";
+        for (size_t k = 1; k <= doc.size(); ++k) {
+            CHECK(!UnsafeStructuredBody("application/json", std::string_view(doc).substr(0, k), true));
+            copy(doc.substr(0, k), true);  // checks the copy
+        }
+        std::string thousand = "{\"$a\":{},\"$b\":{},\"v\":[";
+        for (int k = 0; k < 998; ++k) thousand += "\"abcdef\",";
+        CHECK(Has(copy(thousand + "\"pay", true), "{\"$a,$b\":\"\",\"$a\":{}"));
+        {
+            std::string full;  // never over the limit, though the cut body alone fills it
+            CHECK(JsonCopy("application/json", "{\"id\":\"abcd", true, 11, &full) && full == "{\"id\":\"abc\"" + std::string());
+            full.clear();
+            CHECK(JsonCopy("application/json", "{\"id\":\"abcd", true, 12, &full) && full.size() <= 12);
+        }
         // Ordinary JSON goes as it is: plain names, names AppSec sees anyway, no empty container.
         CHECK(copy("{\"id\":1,\"tags\":[],\"meta-data_2\":{},\"rows\":[{\"x\":[]},{}]}").empty() && copy("{}").empty() && copy("[[],{}]").empty());
         CHECK(copy("{\"$ne\":1,\"$in\":[{},[]],\"$or\":[{\"a\":\"b\"}],\"n'\":null}").empty());
@@ -1994,6 +2024,10 @@ int main() {
         CHECK(ExtraReadings(ri, {{"Content-Type", "multipart/form-data; boundary=b"}}, "--b\r\nContent-Disposition: form-data; name=\"lists.index\"\r\n\r\nk\r\n--b--", false,
                             1 << 20, 0, &copy, &out) && out.size() == 1 && out[0].query == "lists=whoami&x=1");
         CHECK(ExtraReadings(ri, hd, "x=1", false, 1 << 20, 0, &copy, &out) && out.empty());
+        // System.Web decodes %uXXXX in both.
+        CHECK(ExtraReadings(ri, hd, "lists%u002eindex=k", false, 1 << 20, 0, &copy, &out) && out.size() == 1 && out[0].query == "lists=whoami&x=1");
+        ri.uri = "/a?lists[k%u005d[0]=whoami&x=1";
+        CHECK(ExtraReadings(ri, hd, "lists.index=k", false, 1 << 20, 0, &copy, &out) && out.size() == 1 && out[0].query == "lists=whoami&x=1");
         ri.uri = "/a?lists.index=k";
         CHECK(ExtraReadings(ri, hd, "lists[k][0]=whoami", false, 1 << 20, 0, &copy, &out) && out.empty() && Has(copy, "&lists=whoami"));
         // allow=structured: no joins for a body declared as XML.
@@ -2022,6 +2056,22 @@ int main() {
         // Cookies["p"]["b"]: undecoded, repeated keys joined (each run with System.Web 4.8).
         CHECK(uri("p=a=x&b=pay%27&c") == "/p.ashx?id=1&p=a%3Dx%26b%3Dpay%2527%26c&p=x&p=pay%2527&p=c");
         CHECK(uri("p=a=un&A=ion") == "/p.ashx?id=1&p=a%3Dun%26A%3Dion&p=un&p=ion&p=un,ion" && uri("p=YWJj&d") == "/p.ashx?id=1&p=YWJj%26d");
+        // One '&' at the end of a value is dropped, one in front only with keys behind it.
+        CHECK(uri("p=pay&") == "/p.ashx?id=1&p=pay%26&p=pay" && uri("p=pay&&") == "/p.ashx?id=1&p=pay%26%26&p=pay%26" && uri("p=&") == "/p.ashx?id=1&p=%26");
+        CHECK(uri("p=&pay") == "/p.ashx?id=1&p=%26pay" && Has(uri("p=&a=1&"), "&p=%26a%3D1%26&p=a%3D1&p=1"));
+        // OWIN (Katana) splits a query at ';' too, and joins the values of a name.
+        ri.uri = "/p.ashx?x=1;cmd=pay";
+        CHECK(uri("") == "/p.ashx?x=1;cmd=pay&x=1&cmd=pay");
+        ri.uri = "/p.ashx?x=1;id=a/*;id=*/b";
+        CHECK(Has(uri(""), "&id=a/*,*/b"));
+        // Only what is a parameter to it: no piece without '=', and no session id of a URL in a value (CRS 943120).
+        ri.uri = "/p.ashx?ids=1;2;3&u=/c.do;jsessionid=1A&amp;SessionID=5&b=2";
+        CHECK(uri("") == "/p.ashx?ids=1;2;3&u=/c.do;jsessionid=1A&amp;SessionID=5&b=2&ids=1&u=/c.do");
+        ri.uri = "/p.ashx?x=1%3Bcmd=pay";
+        CHECK(uri("") == "/p.ashx?x=1%3Bcmd=pay");
+        ri.script = 0, ri.uri = "/p.ashx?x=1;cmd=pay";
+        CHECK(uri("") == "/p.ashx?x=1;cmd=pay");
+        ri.uri = "/p.ashx?id=1";
         // PHP: values %XX-decoded ('+' kept), names not since 7.4.11, "." and " " and an open "[" as "_".
         ri.script = kScriptPhp;
         CHECK(uri("my.param=pay%27+1%zz") == "/p.ashx?id=1&my.param=pay%2527%2B1%25zz&my_param=pay%27%2B1%25zz" && n == 52);

@@ -170,7 +170,8 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 // for {"password":{"$ne":{}}} no rule sees "$ne": such a member gets "name":"", in front of it (last wins in .NET's
 // parsers and schema checks), once per path (array indexes aside), when its path has a name that is not plain: letters,
 // digits, '-' and single '_'. When those members would take the body over AppSec's limit of 1000 arguments or 8x its size
-// flattened, one member carries all the unusual names, joined with ','. *out stays empty when there is nothing to add.
+// flattened, one member carries all the unusual names, joined with ','. A string value a cut body ends in is closed, else
+// AppSec drops it. *out stays empty when there is nothing to add.
 // False when the copy would be over limit.
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out);
 

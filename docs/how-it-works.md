@@ -224,7 +224,8 @@ ASP.NET's `Request.Form["id"]` and `Request.QueryString["id"]` (ASP.NET Core's `
 `1/*,*/union` to the application while AppSec sees each value alone. So for each name given more
 than once in the query string or form body, AppSec also gets one more `name=v1,v2` pair at the end
 (names compared decoded and ignoring case; where Go and .NET disagree on case, as for U+0130 and the Kelvin
-sign, AppSec gets the join for both). Pairs without `=` are one nameless value to System.Web
+sign, AppSec gets the join for both). Where System.Web runs, a query with a `;` goes once more split there too, as OWIN
+(Katana) reads it. Pairs without `=` are one nameless value to System.Web
 (`Request.QueryString[null]`), so two or more are sent joined as `=v1,v2`. AppSec's `REQUEST_URI` and the URI in
 its alerts then end with those pairs.
 
@@ -241,7 +242,8 @@ URI, also when its name is repeated or is in the query too. Known session and tr
 goes as sent, not decoded, and each engine that may run adds its own reading:
 
 - System.Web: the values of a cookie `p=a=1&b=2` (`Cookies["p"]["a"]`) one by one under the cookie's name, those of a
-  repeated key joined.
+  repeated key joined; and the value without the one `&` that System.Web drops at its end (`pay&` reads as `pay`), or in
+  front of keys.
 - PHP: the value `%XX`-decoded (`+` stays), under the name PHP registers; and once more with the name decoded first, as
   PHP before 7.4.11 did.
 - Classic ASP: name and value decoded as in [a query](#other-names), and the values of `a=1&b=2` under the cookie's name.
@@ -399,7 +401,8 @@ AppSec makes no argument of a JSON member whose value is `{}` or `[]`, so a name
 `{"password":{"$ne":{}}}` would go unseen. When the path to such a member holds a name with anything but
 letters, digits, `-` and single `_`, AppSec gets a copy of the body with `"$ne":"",` in front of the member
 (once per path). When these would take the body over 1000 arguments or Coraza's budget, one member carries all
-unusual names. The application gets the original body.
+unusual names. A body cut at `max_body_bytes` inside a string value goes with that string closed, since AppSec drops a string
+without its end. The application gets the original body.
 
 `InnerText` and `XElement.Value` join the text of an element over its child elements (`<q>1' union <x/>select</q>`),
 while AppSec sees each piece alone. So AppSec gets the joined texts in front of the XML body, for the whole document and
@@ -587,8 +590,9 @@ access for IIS_IUSRS. The module reads it only if it is not a link, is owned by 
 TrustedInstaller, and nobody else may change it. If you edit the ACL by hand, keep it that way.
 
 The installer also writes the exact bytes of the file to `HKLM\SOFTWARE\CrowdSec IIS Bouncer`, with the same
-permissions. The module uses that copy when the file exists but cannot be used: still locked after 2 s, access denied,
-not trusted as above, or 1 MiB or larger. So site code that holds the file open does not switch inspection off. Event
+permissions. The module uses that copy when the file exists but cannot be used: still locked after 2 s, not opened after 10 s (a program
+with an opportunistic lock on it can make every open wait), access denied, not trusted as above, or 1 MiB or larger. So site
+code that holds the file open does not switch inspection off. Event
 1003 names the reason. The copy is as old as the last run of `install.ps1`: run it again after every edit, a new API key
 included. [When requests pass uninspected](limits.md#failure-handling).
 

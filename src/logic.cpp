@@ -1353,7 +1353,14 @@ void CookieArgs(std::string_view name, std::string_view value, unsigned script, 
         });
     };
     add(net(name), net(value));
-    if (script & kScriptNet) keys(net);
+    if (script & kScriptNet) {
+        // Cookies["x"].Value and Request["x"] lack one '&' at the end, and one in front of a value with keys (run with 4.8).
+        std::string_view v = value;
+        if (!v.empty() && v.back() == '&') v.remove_suffix(1);
+        if (v.size() > 1 && v[0] == '&' && v[1] != '&' && v.find('=') != std::string_view::npos) v.remove_prefix(1);
+        if (!v.empty() && v.size() != value.size()) add(net(name), net(v));
+        keys(net);
+    }
     if (script & kScriptPhp) {
         const auto view = [&](const std::string& pair) {
             const std::string v = PhpView(pair);
@@ -1456,25 +1463,41 @@ std::string Without(std::string_view args, std::vector<size_t> joined) {
     return out;
 }
 
-// Fills views: MVC's names and, for its scripts (see ScriptOf), PHP's, and for classic ASP the pairs as it decodes them:
-// without stray '%' and raw whitespace ("%S%E%LE\nCT"), cut at a NUL. raw: args before EscapeStrayPercent. index: see MvcViews.
+// Fills views: MVC's names and, for its scripts (see ScriptOf), PHP's, for classic ASP the pairs as it decodes them:
+// without stray '%' and raw whitespace ("%S%E%LE\nCT"), cut at a NUL, and for System.Web a query as OWIN (Katana) reads it,
+// which splits at ';' too. raw: args before EscapeStrayPercent. index: see MvcViews. escapeHash: args is a query.
 void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash, bool index, size_t limit) {
     auto add = [a](std::string v) {
         if (!NewPairs(v, a->args).empty() && std::find(a->views.begin(), a->views.end(), v) == a->views.end())
             a->views.push_back(std::move(v));
     };
-    MvcViews(a->args, index, add);
-    if (script & kScriptAsp) {
-        const std::string asp = AspPairs(EscapeStrayPercent(raw, escapeHash, AspCodePage()));
+    auto addJoined = [&](const std::string& list) {
         std::vector<size_t> joined;
-        const std::string joins = asp == a->args ? std::string() : JoinRepeated({asp}, 1, 1, &joined);
-        if (Pairs(asp) + Pairs(joins) < kMaxArgs && joins.size() <= limit - (std::min)(limit, asp.size())) {
-            add(asp + joins);
+        const std::string joins = list == a->args ? std::string() : JoinRepeated({list}, 1, 1, &joined);
+        if (Pairs(list) + Pairs(joins) < kMaxArgs && joins.size() <= limit - (std::min)(limit, list.size())) {
+            add(list + joins);
         } else {
-            add(asp);
-            add(Without(asp, joined) + joins);
+            add(list);
+            add(Without(list, joined) + joins);
         }
+    };
+    MvcViews(a->args, index, add);
+    if (escapeHash && (script & kScriptNet) && a->args.find(';') != std::string::npos) {
+        // Katana skips a piece without '=', so a list in a value ("ids=1;2;3") stays one argument. "/cart.do;jsessionid=1" in a
+        // value is no parameter of this application, and CRS 943120 blocks an argument of that name.
+        std::string owin;
+        EachPair(a->args, [&](std::string_view pair, size_t) {
+            for (size_t b = 0, e; b <= pair.size(); b = e + 1) {
+                e = (std::min)(pair.find(';', b), pair.size());
+                const std::string_view piece = pair.substr(b, e - b);
+                if (piece.size() < pair.size() && (piece.find('=') == std::string_view::npos || (b && KnownCookie(DecodeName(ArgAt(piece, 0).name))))) continue;
+                if (!owin.empty()) owin += '&';
+                owin += piece;
+            }
+        });
+        addJoined(owin);
     }
+    if (script & kScriptAsp) addJoined(AspPairs(EscapeStrayPercent(raw, escapeHash, AspCodePage())));
     if (script & kScriptPhp) {
         const std::string php = PhpView(a->args);
         add(php);
@@ -1485,7 +1508,7 @@ void AddViews(ArgList* a, std::string_view raw, unsigned script, bool escapeHash
 // Shares out what AppSec is shown of a list. All of it goes with the primary call when that fits (use(extra) is false when
 // args with extra does not). Else what does not fit goes to rest, for one more call each, as complete lists: a rule on two
 // arguments sees both under the names one framework reads, however many others pad the request. Such a list has no more
-// pairs than the client sent. jar: the query's pairs that are cookies.
+// pairs than the client sent (counting those behind a ';' for OWIN). jar: the query's pairs that are cookies.
 // shortcut: over 1000 or kMaxQuery with those, they are cut into several lists, where a rule on two of them can miss; browsers
 // keep fewer.
 template <class Use>
@@ -2064,10 +2087,12 @@ bool MultipartCopy(const std::string& contentType, std::string_view body, bool t
 namespace {
 constexpr size_t kBad = std::string_view::npos, kCut = kBad - 1;  // a token that is invalid, or ends with the input
 
-// Past the JSON string at s[i] ('"'): no control byte, only RFC 8259 escapes.
-size_t SkipJsonString(std::string_view s, size_t i) {
+// Past the JSON string at s[i] ('"'): no control byte, only RFC 8259 escapes. *whole: when s ends in it (kCut), where its
+// last complete character or escape does.
+size_t SkipJsonString(std::string_view s, size_t i, size_t* whole = nullptr) {
     for (++i; i < s.size(); ++i) {
         unsigned char c = static_cast<unsigned char>(s[i]);
+        if (whole) *whole = i;
         if (c == '"') return i + 1;
         if (c < 0x20) return kBad;
         if (c != '\\') continue;
@@ -2094,6 +2119,7 @@ size_t SkipJsonString(std::string_view s, size_t i) {
             return kBad;
         }
     }
+    if (whole) *whole = s.size();
     return kCut;
 }
 
@@ -2138,6 +2164,7 @@ struct JsonNames {
     std::vector<std::string_view> odd;              // every name that is not plain, without its quotes
     size_t entries = 0;                             // values and arrays: at least what counts towards SecArgumentsLimit
     bool merge = false;                             // with a member per path the copy could exceed Coraza's budget
+    size_t cut = 0;                                 // a cut body that ends inside a string value: where its last whole character ends
 };
 bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) {
     const size_t n = s.size(), budget = (std::max)(n * 8, size_t{4096});
@@ -2190,9 +2217,16 @@ bool UnsafeJson(std::string_view s, bool truncated, JsonNames* found = nullptr) 
                 }
             }
         } else {
-            size_t e = c == '"' ? SkipJsonString(s, i) : SkipJsonScalar(s, i);
+            size_t whole = 0;
+            size_t e = c == '"' ? SkipJsonString(s, i, &whole) : SkipJsonScalar(s, i);
             if (e == kBad) return true;
-            if (e == kCut) return !truncated;
+            if (e == kCut) {
+                if (!truncated || !whole) return !truncated;
+                total += (stack.empty() ? 11 : path) + (whole - i - 1);  // JsonCopy closes it: it counts as a whole one
+                const size_t left = (std::max)((whole + 1) * 8, size_t{4096});  // the copy can be shorter by a partial escape
+                if (found) ++found->entries, found->cut = whole, found->merge = total + looked > left;
+                return total > left;
+            }
             size_t len = c == '"' ? e - i - 2 : c == 'n' ? 0 : e - i;
             if (found) ++found->entries;
             total += (stack.empty() ? 11 : path) + len;  // a scalar root is "json.0" plus a length entry "json"=1
@@ -3561,10 +3595,18 @@ size_t Utf8CutLength(std::string_view s) {
 
 bool JsonCopy(const std::string& contentType, std::string_view body, bool truncated, size_t limit, std::string* out) {
     JsonNames found;
-    if (!StartsWithI(Trim(AppsecContentType(Trim(contentType))), "application/json") || UnsafeJson(body, truncated, &found) ||
-        found.hidden.empty())
-        return true;
+    if (truncated) body = body.substr(0, limit - 1);  // room for the quote below
+    if (!StartsWithI(Trim(AppsecContentType(Trim(contentType))), "application/json") || UnsafeJson(body, truncated, &found)) return true;
+    std::string closed;
+    if (found.cut) {
+        closed.assign(body.substr(0, found.cut)).append("\"");
+        body = closed;
+    }
     const auto& hidden = found.hidden;
+    if (hidden.empty()) {
+        if (found.cut) *out = std::move(closed);
+        return true;
+    }
     if (found.merge || found.entries + hidden.size() > 1000) {
         // Apart they would take the body over SecArgumentsLimit or the budget: every unusual name once, in one member.
         std::sort(found.odd.begin(), found.odd.end());
@@ -3695,9 +3737,9 @@ bool ExtraReadings(const RequestInfo& ri, const Headers& headers, std::string_vi
     size_t jarBytes = 0;
     bool spent = false;
     QueryCopy(query, headers, ri.script, &lists, &jarBytes, &spent);
-    if (DecodeName(query).find("][") != std::string::npos) {
+    if (DecodeName(EscapeStrayPercent(query)).find("][") != std::string::npos) {
         // MVC's "x.index" pair in the body also names pairs of the query.
-        bool index = IsFormUrlencoded(contentType) && HasIndex(body);
+        bool index = IsFormUrlencoded(contentType) && HasIndex(EscapeStrayPercent(body, false));
         Fields fields;
         if (!UnsafeMultipart(contentType, body, bodyCut, &fields))
             for (const Field& f : fields) index = index || IndexName(f.name);

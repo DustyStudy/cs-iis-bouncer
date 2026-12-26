@@ -1151,7 +1151,7 @@ $got = foreach ($s in @('install', $ast, '^& \$CmdExe .*Cscli|ProcessStartInfo \
     "$($s[0]) $($null -ne $lock -and $lock -lt @($scan | Where-Object { $_ -gt $lock })[0] -and @($scan | Where-Object { $_ -gt $lock })[0] -lt $run[0]) $each $($run.Count)"
 }
 $lockIf = @($top | Where-Object { $_.Extent.Text -match '^if \(\$locked\) \{ Lock-CrowdsecFolder \$CrowdsecRoot \}' })
-if (($got -join ',') -eq 'install True True 3,uninstall True True 2,hub True True 5' -and $lockIf.Count -eq 1 -and $iText -match '(?m)^\$locked = -not \$KeepCrowdsecAcl\r?$') { 'ok   all three scripts lock and scan CrowdSec''s folder before cscli or crowdsec, and scan again before each call' }
+if (($got -join ',') -eq 'install True True 3,uninstall True True 2,hub True True 4' -and $lockIf.Count -eq 1 -and $iText -match '(?m)^\$locked = -not \$KeepCrowdsecAcl\r?$') { 'ok   all three scripts lock and scan CrowdSec''s folder before cscli or crowdsec, and scan again before each call' }
 else { $fail++; "FAIL lock, scan, run (script, lock and scan first, scan before each, calls): $($got -join ',')" }
 # Who listens on the AppSec port: only the running CrowdSec service may get the key. A stopped service has PID 0, as have some rows.
 if ($fns['Get-AppsecListener'] -and $fns['Get-LocalAddress']) {
@@ -1302,7 +1302,7 @@ if ($hubStr.Count -ne 1) { $fail++; 'FAIL install.ps1: hub script text not found
 else {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "hub $([guid]::NewGuid())"
     New-Item -ItemType Directory $tmp | Out-Null
-    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%2"=="update" if "%HUBNEW%"=="plant" copy "%~dp0planted" "%~dp0cs\config\config.yaml.local" >nul & icacls "%~dp0cs\config\config.yaml.local" /grant *S-1-5-32-545:W >nul', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@exit /b 0'
+    Set-Content "$tmp\cscli.cmd" -Encoding Ascii '@echo level=info 1>&2', '@if "%2"=="update" if "%HUBNEW%"=="plant" copy "%~dp0planted" "%~dp0cs\config\config.yaml.local" >nul & icacls "%~dp0cs\config\config.yaml.local" /grant *S-1-5-32-545:W >nul', '@if "%HUBFAIL%"=="%2" exit /b 1', '@if "%2"=="upgrade" if "%HUBNEW%"=="1" echo x>"%~dp0new"', '@if "%2"=="list" if exist "%~dp0new" echo new', '@if "%2"=="list" if not exist "%~dp0new" if "%HUBNEW%"=="avail" (echo a,"enabled,update-available",1) else (echo a,enabled,1)', '@exit /b 0'
     Set-Content "$tmp\crowdsec.cmd" -Encoding Ascii '@echo level=fatal 1>&2', '@exit /b %BADCFG%'
     New-CrowdsecTree "$tmp\cs"
     Set-Content "$tmp\planted" 'x'
@@ -1348,7 +1348,7 @@ exit $LASTEXITCODE
         @('AppSec does not listen', 'none 1 0 silent', '1 STOP START EVENT 1005 Error CrowdSec was restarted,'),
         @('no egress', 'update 0 0 ok', '1 EVENT 1005 Error cscli hub update'),
         @('upgrade fails', 'upgrade 0 0 ok', '1 EVENT 1005 Error cscli hub upgrade'),
-        @('list fails', 'list 0 0 ok', '1 EVENT 1005 Error cscli hub list EVENT 1005 Error cscli hub list'),
+        @('list fails', 'list 0 0 ok', '1 EVENT 1005 Error cscli hub list'),
         @('bad config, no change', 'none 0 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
         @('bad config, new rules', 'none 1 1 ok', '1 EVENT 1005 Error crowdsec -t rejects'),
         @('a user''s file with a path over 260 characters', 'none 1 0 nolong', '1 EVENT 1005 Error skipped, because others'),
@@ -1357,6 +1357,7 @@ exit $LASTEXITCODE
         @('it lets hundreds of accounts write', 'none 1 0 ok', '1 EVENT 1005 Error skipped, because others'))
     foreach ($c in $hubCases) {
         Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText("$tmp\hub-loaded.txt", "a,enabled,1`r`n")  # CrowdSec runs the rules that are there
         if ($c[0] -like 'it lets hundreds*') {  # the message would be longer than an event can be
             $long = Get-Acl -LiteralPath "$tmp\cs\config\config.yaml.local"
             foreach ($n in 1..600) { $long.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]"S-1-5-21-1111111111-2222222222-3333333333-$(100000 + $n)", 'WriteData', 'Allow'))) }
@@ -1373,12 +1374,34 @@ exit $LASTEXITCODE
         [IO.File]::Delete($longFile)
         if ($c[0] -like 'log folder*') { [IO.Directory]::Delete("$tmp\cs\log"); [IO.Directory]::CreateDirectory("$tmp\cs\log") | Out-Null }
     }
+    # Several nights: a run that ended between the upgrade and the restart, whatever the reason, is made up for once, and only once.
+    [IO.File]::Delete("$tmp\cs\config\config.yaml.local")
+    $restart = 'STOP START EVENT 1005 Information CrowdSec was restarted'
+    foreach ($c in @(
+        @('the first after an install, nobody knows what CrowdSec runs', @('none 0 0 ok', 'none 0 0 ok'), "0 $restart|0"),
+        @('an upgrade that fails', @('none 0 0 ok', 'upgrade avail 0 ok', 'none 1 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
+        @('the record cannot be written', @('none 0 0 ok', 'READONLY', 'none 1 0 ok', 'none 0 0 ok', 'WRITABLE', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error CrowdSec was not|1 EVENT 1005 Error CrowdSec was not|0 $restart|0"),
+        @('AppSec did not listen', @('none 1 0 silent', 'none 0 0 ok', 'none 0 0 ok'), "1 STOP START EVENT 1005 Error CrowdSec was restarted,|0 $restart|0"),
+        @('a bad config on the night of the upgrade', @('none 1 1 ok', 'none 0 0 ok', 'none 0 0 ok'), "1 EVENT 1005 Error crowdsec -t rejects|0 $restart|0"),
+        @('an upgrade by hand', @('none 0 0 ok', 'upgrade 0 0 ok', 'BYHAND', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub upgrade|0 $restart|0"),
+        @('CrowdSec did not start', @('none 1 0 dead', 'none 0 0 ok', 'none 0 0 ok'), "1 STOP START EVENT 1005 Error CrowdSec did not|0 $restart|0"),
+        @('no list for two nights', @('none 0 0 ok', 'list 1 0 ok', 'list 0 0 ok', 'none 0 0 ok', 'none 0 0 ok'), "0 $restart|1 EVENT 1005 Error cscli hub list|1 EVENT 1005 Error cscli hub list|0 $restart|0"))) {
+        Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
+        $got = foreach ($night in $c[1]) {
+            if ($night -eq 'BYHAND') { Set-Content "$tmp\new" 'x'; continue }
+            if ($night -in 'READONLY', 'WRITABLE') { [IO.File]::SetAttributes("$tmp\hub-loaded.txt", $(if ($night -eq 'READONLY') { 'ReadOnly' } else { 'Normal' })); continue }
+            $a = $night -split ' '
+            $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" $a[0] $a[1] $a[2] $a[3] 2>$null }
+            (@("$LASTEXITCODE") + @($out | Where-Object { $_ -cmatch '^(STOP|START|WAITED|KILL|EVENT)\b' })) -join ' '
+        }
+        if (($got -join '|') -ceq $c[2]) { "ok   hub script, several nights: $($c[0])" } else { $fail++; "FAIL hub script, several nights, $($c[0]): got '$($got -join '|')', want '$($c[2])'" }
+    }
     # The first run has locked the folder. With -KeepCrowdsecAcl the script leaves it alone; the default entries are then no finding, and other files still are.
     $keepOk = -not (Get-Acl -LiteralPath "$tmp\cs").GetSecurityDescriptorSddlForm('Access').Contains('CO)')
     New-CrowdsecTree "$tmp\cs2"; $CrowdsecRoot = "$tmp\cs2"; $locked = $false; $hubUrl = ''
     $was = (Get-Acl -LiteralPath "$tmp\cs2").Sddl
     Set-Content "$tmp\hub.ps1" -Encoding UTF8 (& ([scriptblock]::Create($hubStr[0].Extent.Text)))
-    Remove-Item "$tmp\new" -ErrorAction SilentlyContinue
+    Remove-Item "$tmp\new", "$tmp\hub-loaded.txt" -ErrorAction SilentlyContinue
     $out = & { $ErrorActionPreference = 'Continue'; & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp\run.ps1" none 1 0 squat 2>$null }
     if ($LASTEXITCODE -eq 0 -and $keepOk -and "$out" -cmatch 'EVENT 1005 Information' -and (Get-Acl -LiteralPath "$tmp\cs2").Sddl -ceq $was) { 'ok   hub script locks CrowdSec''s folder, and not with -KeepCrowdsecAcl' }
     else { $fail++; "FAIL hub script with -KeepCrowdsecAcl and -AllowOtherAppsecProcess (exit $LASTEXITCODE, locked before: $keepOk): $out" }
@@ -1506,8 +1529,16 @@ else {
         }
         & { try { . ([scriptblock]::Create(($dllBlk[0] -replace '(?m)^\$out = .*$', "`$out = '$o'"))); 'ran' } catch { 'refused' } }
     }
-    Remove-Item -LiteralPath $tmp -Recurse -Force
     Remove-Item function:gh
+    # Without gh, typed line by line into a prompt: an error ends only its own line there, and a missing command leaves
+    # $LASTEXITCODE as it was. The stand-in's name cannot exist, also where gh is installed.
+    New-Out "$tmp\none"
+    $typed = "function Expand-Archive { 'UNZIPPED' }`n`$global:LASTEXITCODE = 0`n" + ($zipBlk[0] -replace '(?m)^\$zip = .*$', "`$zip = '$tmp\none\r.zip'" -replace '(?m)^\$dir = .*$', "`$dir = '$tmp\none\new'") +
+        "`n`$global:LASTEXITCODE = 0`n" + ($dllBlk[0] -replace '(?m)^\$out = .*$', "`$out = '$tmp\none'") + "`n'END'`n"
+    $said = & { $ErrorActionPreference = 'Continue'; $typed -replace '(?m)^(\s*)gh ', '$1gh-not-installed ' | & "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command - 2>&1 | Out-String -Width 4096 }
+    $refused = @([regex]::Matches($said, '(?m)^(powershell\.exe : )?attestation check failed: ')).Count
+    if ($refused -eq 2 -and $said -match '(?m)^END' -and $said -notmatch 'UNZIPPED') { 'ok   README.md refuses the zip and the DLLs when gh is not installed' } else { $fail++; "FAIL README.md without gh: $refused of 2 blocks refused: $said" }
+    Remove-Item -LiteralPath $tmp -Recurse -Force
     if (($got -join ',') -eq 'ran \new\out True,refused False,ran,refused,refused,refused') { 'ok   README.md verifies the zip before unzipping it, and exactly the DLLs that get installed' }
     else { $fail++; "FAIL README.md release check (zip good, evil; DLLs good, evil, hidden, moved): $($got -join ',')" }
 }
@@ -1517,6 +1548,10 @@ $verify = @(foreach ($t in $readme, [IO.File]::ReadAllText((Join-Path $root 'SEC
 $loose = @($verify | Where-Object { $_ -notmatch '--repo (DustyStudy/cs-iis-bouncer|"\$GH_REPO") --signer-workflow (DustyStudy/cs-iis-bouncer|"\$\{?GH_REPO\}?)/\.github/workflows/ci\.yml"? --source-ref "?refs/tags/(<tag>|\$\{?GITHUB_REF_NAME\}?)"? --deny-self-hosted-runners' })
 if ($verify.Count -ge 4 -and -not $loose -and $ciText.IndexOf('gh attestation verify "$base.zip"') -in 0..$ciText.IndexOf('unzip -q "$base.zip"')) { 'ok   every gh attestation verify pins workflow, ref and runner, and the release job runs the zip''s' }
 else { $fail++; "FAIL gh attestation verify in README.md, SECURITY.md and ci.yml: $($verify.Count) found, without all flags: $($loose -join ' ;; ')" }
+
+# test_appsec.cpp covers IoLimit itself; no unit test runs Init.
+if ([IO.File]::ReadAllText((Join-Path $root 'src\module.cpp')) -match 'csb::IoLimit limit\(\d+\);[^\r\n]*\r?\n\s*read = ReadConfigFile\(') { 'ok   the module reads its config file under a time limit' }
+else { $fail++; 'FAIL src/module.cpp: Init must hold an IoLimit while it reads the config file, or a lock on it blocks every worker process start' }
 
 if ($fail) { "$fail check(s) failed"; exit 1 }
 'all script checks passed'
