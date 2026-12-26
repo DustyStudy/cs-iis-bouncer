@@ -38,6 +38,9 @@ stand-ins; `-Lint` adds PSScriptAnalyzer.
 Verifies the DLL hardening (CFG, ASLR, DEP, CET, EH continuation, static CRT) with dumpbin, and that the DLLs
 carry the version in `src/version.h`.
 
+`bash scripts/check.sh` runs the fast portable checks (actionlint and shellcheck); it needs both on
+`PATH`. The build and every Windows check run in CI.
+
 ## Fuzzing
 
 `tests\fuzz\fuzz.cmd` builds `out\fuzz\fuzz_logic.exe`, a libFuzzer + ASan harness (x64, MSVC

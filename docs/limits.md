@@ -320,13 +320,13 @@ about 6.5 KB/s, at 1 MB slower than about 100 KB/s. No `allow` changes that; low
 ## Unsigned DLLs and scripts
 
 The DLLs and PowerShell scripts have no Authenticode signature, so Windows shows no publisher for them. The
-[attestation check](../README.md#2-get-the-module) proves that the zip comes from this repository's CI, but Windows
+[attestation check](installation.md#2-get-the-module) proves that the zip comes from this repository's CI, but Windows
 itself does not look at it. This matters on a server that allows only signed code. Nothing in this section is tested with
 the module; the commands follow Microsoft's documentation. Try the policy in audit mode first.
 
 - **App Control for Business (WDAC) and AppLocker DLL rules** need a hash rule for each DLL, and new ones for every
   release. They compare the Authenticode hash, not the file hash in `SHA256SUMS`, so let Windows make the rules from the
-  DLLs you verified (`$out` as in the README):
+  DLLs you verified (`$out` as in that check):
 
   ```powershell
   $dlls = "$out\x64\crowdsec-iis-bouncer.dll", "$out\x86\crowdsec-iis-bouncer.dll"
