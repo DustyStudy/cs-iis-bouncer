@@ -50,9 +50,34 @@ not measured. Read the [Limits](#limits) before you rely on it.
 
 ## How it works
 
-A 50-second walkthrough (narrated, with captions):
+A 108-second film (narrated):
 
-https://github.com/user-attachments/assets/84b66e2e-23b9-4f11-bf08-03c9c929a5d8
+https://github.com/user-attachments/assets/ac856799-4450-4de0-a7d5-ca6a5f1c93d6
+
+<details>
+<summary>Transcript</summary>
+
+Your IIS server is doing its job. Requests come in. Pages go out. Then an exploit for your app goes public. And the patch isn't installed yet. Nothing stands in front of the server. So it goes straight through. Unless something is in the way.
+
+This is the CrowdSec IIS Bouncer: a free, native module that runs inside IIS, and looks at each request before your app does.
+
+It takes the client IP, the URI, the headers, and the start of the body. Then it asks the CrowdSec AppSec engine, on the same server.
+
+A normal request gets a 200, and continues. The exploit matches a virtual-patching rule. The attacker gets a 403.
+
+So attackers wear a disguise. Odd encodings. Repeated parameters. Strange character sets. Compressed bodies. The module undoes the tricks it knows, or blocks them outright. So the rule still matches.
+
+You start in log-only mode. It records what it would block, and lets it pass. When the logs are clean, you turn on blocking.
+
+From then on, it fails closed by default. If AppSec times out, or goes down, requests are refused. And a circuit breaker protects IIS until the engine is back.
+
+Set policies per site. See real client IP addresses behind a proxy. Verify signed build provenance. And every release is live-tested on Windows Server 2022 and 2025.
+
+It won't stop every attack, and it doesn't replace the patch. It buys you time to install it. The CrowdSec IIS Bouncer. Free, and open source.
+
+The requests, events and test counts on screen are from v0.5.2; see [Testing](docs/testing.md).
+
+</details>
 
 For each request the module calls the local CrowdSec AppSec engine and acts on its answer:
 
