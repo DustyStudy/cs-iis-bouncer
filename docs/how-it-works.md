@@ -259,7 +259,7 @@ process, so MVC and Web API URLs without an extension count.
 ### Other names
 
 AppSec keeps one spelling of a form name that differs only in case, chosen at random, so
-`cmd=whoami&CMD=b` lost the payload most of the time. The form copy therefore writes each name in
+`cmd=whoami&CMD=b` can lose the payload. The form copy therefore writes each name in
 one spelling (`K=x` goes as `k=x`). ASP.NET Core binds jQuery-style names to the plain name
 (`x[]=` and `[x]=` to `x`, `x[y]=` to `x.y`), so the query string and the form copy also carry the
 name it binds, and rules keyed to `x` see the value. ASP.NET MVC binds `ids[0]` to the collection `ids` and
