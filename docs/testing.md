@@ -78,7 +78,7 @@ by hand on the AWS proof stack. Results of the manual runs are below.
 ### v0.5.2 on Windows Server 2022 and 2025 runners (2026-12-26)
 
 The same test as for v0.5.1: 214 PASS, 0 FAIL on each
-([PR 56](https://github.com/DustyStudy/cs-iis-bouncer/pull/56)). The fixes in v0.5.2 have unit and script tests, but
+([PR 56](https://github.com/DustyStudy/cs-iis-bouncer/pull/56)). The changes in v0.5.2 have unit and script tests, but
 no rows of their own in this test.
 
 ### v0.5.1 on Windows Server 2022 and 2025 runners (2026-12-26)
@@ -146,16 +146,16 @@ runner covers WebForms, `.ashx`, ASMX, WCF, MVC 5 and ASP.NET Core on 64-bit and
 - **Parser differentials** (Content-Type spellings, charsets, repeated names, `Request.Params`
   query+form+cookie joins, oversized form copies) are blocked, and clean requests to every app pass.
 - **Timeouts end at the deadline:** a 1 MB form at `appsec_timeout_ms` 200 failed closed at
-  `appsec_us` 205,339 (v0.2.1: about 4 s); at 5000, at 5,029,563 (v0.2.1: 8.0 s). Six slow 1 MB
+  `appsec_us` 205,339; at 5000, at 5,029,563. Six slow 1 MB
   forms at once were all blocked within 641 ms.
 - **`log_only`** let the blocked cases it was tested with through and logged them (events 1001 and
   1002).
 - Event 1003 appears for `appsec_url` `http://localhost:7422/` and not for the default IP.
 - Not measured: AppSec's 431 for oversized headers (http.sys resets the connection first).
 
-### Security-review retest on Windows Server 2022
+### Request and installer checks on Windows Server 2022
 
-A fresh instance after the security review rounds, using the CI build of PR #9 (`a1a5ece`). Over
+A fresh instance, using the CI build of PR #9 (`a1a5ece`). Over
 TLS from outside:
 
 - **Passed (200):** a plain GET, a form POST, a browser-shaped multipart upload and an empty
